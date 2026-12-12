@@ -92,6 +92,14 @@ function harness(options: {
 
   const ctx: any = {
     native,
+    backend: {
+      call: async (method: string, params: any) => {
+        const route = `/side-chat/${method}`;
+        calls.push({ path: route, body: params });
+        return options.post?.(route, params)
+          ?? { status: "ok", source_id: params?.source_id, content: options.source || "" };
+      },
+    },
     get enhancementsEnabled() { return context.enhancementsEnabled !== false; },
     get disposed() { return disposed; },
     toast(message: string, toastOptions?: any) {
@@ -772,11 +780,13 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
   assert.equal(treeCalls.at(-1).action, "restore");
 });
 
-test("清单声明 native 权限与四条路由，并登记侧聊选择器", () => {
+test("清单声明 native 权限与删除路由、自带后台，并登记侧聊选择器", () => {
   assert.deepEqual(manifest.permissions, {
     native: true,
-    routes: ["/side-chat/source", "/side-chat/save", "/side-chat/tree", "/delete"],
+    routes: ["/delete"],
   });
+  assert.deepEqual(manifest.backend, { script: "backend/main.mjs" });
+  assert.equal(manifest.version, "1.1.0");
   const h = harness();
   assert.deepEqual(h.registrations, [
     '[data-codex-plus-ext="side-chat-save"]',

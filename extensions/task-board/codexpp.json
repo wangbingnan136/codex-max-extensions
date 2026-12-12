@@ -1,8 +1,8 @@
 {
   "id": "task-board",
   "name": "任务面板",
-  "version": "1.0.0",
-  "description": "管理任务、状态与关联的 Codex 对话。任务数据保存在本机，每个任务一个 Markdown 文件。",
+  "version": "1.1.0",
+  "description": "管理任务、状态与关联的 Codex 对话。任务数据保存在本机，每个任务一个 Markdown 文件；正常卸载会保留这些文件，只有明确清除拓展数据时才会删除。",
   "engines": {
     "codexpp": 1
   },
@@ -11,9 +11,7 @@
     "page.js",
     "main.js"
   ],
-  "permissions": {
-    "routes": [
-      "/task-board"
-    ]
+  "backend": {
+    "script": "backend/main.mjs"
   }
 }

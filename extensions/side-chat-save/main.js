@@ -4,6 +4,7 @@ codexPlus.extension((ctx) => {
   const native = ctx.native;
   if (!native) throw Error("需要声明 permissions.native 的宿主");
 
+  backendCall = (...args) => ctx.backend.call(...args);
   codexHostServices = native.services;
   codexServiceTierDispatcherFromModule = native.serviceTierDispatcherFromModule;
   confirmDelete = native.confirmDelete;

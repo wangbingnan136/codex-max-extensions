@@ -5,12 +5,11 @@
    * 改状态：详情里的状态菜单，或者把列表里的任务拖到侧栏的某个状态上。
    *
    * 分工：
-   *   - 存储在 core `task_board`：每个任务一个 Markdown 文件（<状态目录>/tasks/N.md），编号对外写作 T-N。
-   *     本页经 bridge 路由 `/task-board` `{ action, ...args }` 调用，每个动作都返回整个面板。
-   *   - 拓展通过清单声明任务读写权限。
+   *   - 存储在本拓展自己的后台进程：每个任务一个 Markdown 文件（<数据目录>/tasks/N.md），编号对外写作 T-N。
+   *     本页经 `ctx.backend.call(action, args)` 调用，每个动作都返回整个面板。
    *   - 任务文件可能被编辑器或 Agent 直接改：页面开着时定时重读，有变化才重画。
-   *   - 「在 Codex 中开始」由 core 打开 `codex://threads/new` 链接：新对话预填 `[T-N] 标题`，用户自己发送。
-   *     core 按首条消息里的 `[T-N]` 把对话认回任务（返回里的 runs），并按对话进展推状态：
+   *   - 「在 Codex 中开始」由后台打开 `codex://threads/new` 链接：新对话预填 `[T-N] 标题`，用户自己发送。
+   *     后台按首条消息里的 `[T-N]` 把对话认回任务（返回里的 runs），并按对话进展推状态：
    *     开始跑 → 进行中，跑完 → 待验收。点对话行跳到那条对话。
    *
    * 页面 DOM 每次打开重建，状态只放在 codexPlusTaskBoardState 里（见 01-registry 的生命周期约定）。
@@ -183,7 +182,7 @@
   }
 
   async function codexPlusTaskRequest(action, args = {}) {
-    const result = await ctx.call("/task-board", { action, ...args });
+    const result = await ctx.backend.call(action, args);
     if (result?.status !== "ok") throw new Error(result?.message || "任务面板操作失败");
     return result;
   }

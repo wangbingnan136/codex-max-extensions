@@ -1,4 +1,5 @@
   // 宿主函数由拓展入口在装上时填入；模块顶层不调用。
+  let backendCall;
   let codexHostServices;
   let codexServiceTierDispatcherFromModule;
   let confirmDelete;
@@ -322,7 +323,7 @@ display: block;
   }
 
   async function sideChatSource(sourceId, boundary = {}) {
-    const result = await postJson("/side-chat/source", { host_id: "local", source_id: sourceId, ...boundary });
+    const result = await backendCall("source", { host_id: "local", source_id: sourceId, ...boundary });
     if (result?.status !== "ok" || (!result.source_ref && typeof result.content !== "string")) {
       throw Error(result?.message || "无法读取主会话历史");
     }
@@ -355,7 +356,7 @@ display: block;
   }
 
   async function postSideChatTree(payload) {
-    const result = await postJson("/side-chat/tree", payload);
+    const result = await backendCall("tree", payload);
     if (result?.status === "ok") {
       if (result.links || result.foldedParents) applySideChatTreeSnapshot(result);
       else sideChatSaveState.tree.loaded = true;
@@ -922,7 +923,7 @@ display: block;
         }
       }
       if (!entry.written) {
-        const result = await postJson("/side-chat/save", {
+        const result = await backendCall("save", {
           host_id: "local", side_id: id, source_id: source.source_id,
           ...(source.source_ref ? { source_ref: source.source_ref } : { source_content: source.content }),
           save_id: entry.saveId, saved_at: entry.savedAt, turns,

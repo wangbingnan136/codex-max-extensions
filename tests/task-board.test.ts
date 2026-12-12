@@ -13,12 +13,14 @@ const api = new Function(`${page}\nreturn { codexPlusTaskStatuses, codexPlusTask
 type Task = { id: number; title: string; status: string; project?: string | null; body: string; createdAt: number; updatedAt: number; statusAt: number };
 const task = (id: number, patch: Partial<Task> = {}): Task => ({ id, title: `任务 ${id}`, status: "backlog", project: null, body: "", createdAt: id, updatedAt: id, statusAt: id, ...patch });
 
-test("清单声明独立包、权限与全部渲染分片", () => {
+test("清单声明独立包、后台与全部渲染分片", () => {
   assert.equal(manifest.id, "task-board");
-  assert.equal(manifest.version, "1.0.0");
+  assert.equal(manifest.version, "1.1.0");
   assert.deepEqual(manifest.renderer, ["styles.js", "page.js", "main.js"]);
-  assert.deepEqual(manifest.permissions.routes, ["/task-board"]);
+  assert.deepEqual(manifest.backend, { script: "backend/main.mjs" });
+  assert.equal(manifest.permissions, undefined, "业务逻辑在拓展自己的后台里，不再注册宿主路由");
   for (const name of manifest.renderer) assert.ok(readFileSync(path.join(folder, name), "utf8"));
+  assert.ok(readFileSync(path.join(folder, manifest.backend.script), "utf8"));
   assert.doesNotMatch(page, /postJson|__codexPlus|openCodexPlus|markCodexPlus|positionCodexPlus|applyCodexPlus|setCodexPlus/);
 });
 
@@ -38,8 +40,8 @@ test("状态、搜索、分组、摘要和项目候选保持原行为", () => {
   assert.deepEqual(api.codexPlusTaskProjectChoices(current, { tasks: [current, task(9, { project: "/code/b" })], projects: ["/code/a", "/code/c"] }), ["/code/a/", "/code/b", "/code/c"]);
 });
 
-test("所有数据动作经公开 ctx.call，保留删除确认和对话导航", () => {
-  assert.match(page, /ctx\.call\("\/task-board", \{ action, \.\.\.args \}\)/);
+test("所有数据动作经拓展后台，保留删除确认和对话导航", () => {
+  assert.match(page, /ctx\.backend\.call\(action, args\)/);
   for (const action of ["list", "create", "update", "delete", "pickProject", "start"]) assert.ok(page.includes(`codexPlusTaskRun("${action}"`), action);
   assert.match(page, /const answer = await ctx\.ask\(\{/);
   assert.match(page, /ctx\.storage\.set\("filter", state\.filter\)/);
@@ -91,7 +93,7 @@ test("关页与卸载清掉页面、全局监听、轮询和延迟焦点，重�
     setInterval(handler: Function) { intervals.add(handler); return () => intervals.delete(handler); },
     setTimeout(handler: Function) { timeouts.add(handler); return () => timeouts.delete(handler); },
     effect(fn: Function) { const dispose = fn(); if (dispose) effects.push(dispose); return dispose; },
-    call: async (route: string) => { assert.equal(route, "/task-board"); return { status: "ok", tasks: [], runs: [] }; },
+    backend: { call: async (method: string, params: unknown) => { assert.ok(["list", "create", "update", "delete", "start", "pickProject"].includes(method)); assert.deepEqual(params, {}); return { status: "ok", tasks: [], runs: [] }; } },
   };
   context.extensionApply(ctx);
   context.page.render({ container: { appendChild() {} }, close() {} });
