@@ -1,0 +1,124 @@
+  function normalizeCodexSshGuardMaxFailures(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 3;
+    return Math.max(1, Math.min(20, Math.round(num)));
+  }
+
+  function isCodexSshRemoteHostId(id) {
+    return typeof id === "string" && /^remote-ssh(?:-discovered|-codex-managed)?:[^\s]+$/.test(id);
+  }
+
+  // 计数归属主机，不能随原生 app-server 的 stop_process 清零。
+  function createCodexSshConnectionGuard({ failures, maxFailures, getState, setAutoConnect, onPaused, onConnected, onError, onChange }) {
+    let disposed = false;
+    let hosts = new Map();
+    const attempts = new Map();
+    const liveStates = new Map();
+    const sshHost = isCodexSshRemoteHostId;
+    const threshold = () => normalizeCodexSshGuardMaxFailures(typeof maxFailures === "function" ? maxFailures() : maxFailures);
+    const notify = () => {
+      if (disposed || typeof onChange !== "function") return;
+      try { onChange(); } catch {}
+    };
+    const notifyConnected = (id) => {
+      if (disposed || typeof onConnected !== "function") return;
+      const host = hosts.get(id);
+      if (!host) return;
+      try { onConnected(id, host); } catch {}
+    };
+    const reset = (id) => {
+      failures.delete(id);
+      const attempt = attempts.get(id);
+      if (attempt) { attempt.armed = false; attempt.state = null; attempt.revision += 1; }
+    };
+    const pause = async (id, attempt, limit) => {
+      if (attempt.stopping) return;
+      attempt.stopping = true;
+      const revision = attempt.revision;
+      const current = () => !disposed && hosts.get(id)?.autoConnect === true
+        && attempts.get(id) === attempt && attempt.revision === revision && (failures.get(id) || 0) >= threshold();
+      try {
+        const snapshot = await getState(id);
+        // 核对原生最新状态，避免最后一次失败之后已经连上的主机被断开。
+        if (!current()) return;
+        if (snapshot?.state === "connected") { reset(id); notify(); return; }
+        if (!["error", "disconnected"].includes(snapshot?.state)) return;
+        const result = await setAutoConnect({ hostId: id, autoConnect: false });
+        const saved = result?.remoteConnections?.find((host) => host.hostId === id);
+        if (saved?.autoConnect !== false) throw Error("SSH 自动连接关闭结果未确认");
+        if (!disposed && hosts.has(id) && (attempt.revision === revision || hosts.get(id).autoConnect === false)) {
+          const host = hosts.get(id);
+          hosts.set(id, { ...host, autoConnect: false });
+          reset(id);
+          notify();
+          onPaused(host.displayName || id, limit);
+        }
+      } catch (error) {
+        if (!disposed) onError(error);
+      } finally { attempt.stopping = false; }
+    };
+    return {
+      catalog(snapshot) {
+        if (disposed || !Array.isArray(snapshot?.ssh)) return;
+        const next = new Map(snapshot.ssh
+          .filter((host) => sshHost(host?.hostId) && typeof host.autoConnect === "boolean")
+          .map((host) => [host.hostId, { autoConnect: host.autoConnect, displayName: host.displayName }]));
+        for (const [id, host] of next) {
+          if (!host.autoConnect || (hosts.has(id) && hosts.get(id).autoConnect !== host.autoConnect)) reset(id);
+        }
+        for (const id of hosts.keys()) {
+          if (!next.has(id)) { reset(id); attempts.delete(id); liveStates.delete(id); }
+        }
+        hosts = next;
+        for (const [id, host] of hosts) {
+          if (host.autoConnect && liveStates.get(id) === "connected") notifyConnected(id);
+        }
+        notify();
+      },
+      state(id, snapshot) {
+        if (disposed || !sshHost(id)) return;
+        if (snapshot?.state) liveStates.set(id, snapshot.state);
+        else liveStates.delete(id);
+        if (snapshot?.state === "connected") {
+          reset(id);
+          notifyConnected(id);
+          notify();
+          return;
+        }
+        if (hosts.get(id)?.autoConnect !== true) { notify(); return; }
+        let attempt = attempts.get(id);
+        if (!attempt) {
+          attempt = { state: null, armed: false, revision: 0, stopping: false };
+          attempts.set(id, attempt);
+        }
+        const previous = attempt.state;
+        attempt.state = snapshot?.state ?? null;
+        if (snapshot?.state === "connecting" && previous !== "connecting") {
+          attempt.armed = true;
+          attempt.revision += 1;
+        } else if (snapshot?.state === "error" && attempt.armed) {
+          attempt.armed = false;
+          const limit = threshold();
+          const count = Math.min(limit, (failures.get(id) || 0) + 1);
+          failures.set(id, count);
+          if (count >= limit) void pause(id, attempt, limit);
+        } else if (snapshot == null || snapshot.state === "disconnected") {
+          // 原生清理连接既不是成功，也不是新的失败；保留已经累计的次数。
+          attempt.armed = false;
+        }
+        notify();
+      },
+      snapshot() {
+        return {
+          maxFailures: threshold(),
+          hosts: Object.fromEntries([...hosts.entries()].map(([id, host]) => [id, {
+            autoConnect: host.autoConnect,
+            displayName: host.displayName,
+            state: liveStates.get(id) || null,
+            failures: failures.get(id) || 0,
+          }])),
+        };
+      },
+      dispose() { disposed = true; attempts.clear(); hosts.clear(); liveStates.clear(); },
+    };
+  }

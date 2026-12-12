@@ -2,7 +2,7 @@
 // 卸载 / 停用清理入口：`node cleanup.mjs`。
 //
 // 宿主通过环境变量 CODEX_MAX_EXTENSION_DATA_DIR 指向 <config>/extension-data/relay-fast，
-// CODEX_HOME 保持原始值。只读取 config.toml 当前生效的 model_catalog_json，不遍历其它文件。
+// CODEX_HOME 保持原始值。只处理记录中的模型目录，不扫描其他 JSON 文件。
 
 import { cleanupRelayFastCatalog } from "./lib/catalog-sync.mjs";
 

@@ -1,0 +1,9 @@
+{
+  "id": "sidebar-env-filter",
+  "name": "侧栏环境切换器",
+  "version": "1.0.0",
+  "description": "按本机、远程环境或指定 SSH 服务器筛选侧栏项目与会话。",
+  "engines": { "codexpp": 1 },
+  "renderer": ["main.js"],
+  "permissions": { "routes": ["/connections/catalog"] }
+}

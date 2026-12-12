@@ -1,0 +1,20 @@
+{
+  "id": "ssh-connection-guard",
+  "name": "SSH 连接守护",
+  "version": "1.0.0",
+  "description": "连续失败达到阈值后暂停已保存主机的自动连接。首次连通且没有远程项目时添加默认项目。停用后停止监控，已有项目和暂停状态保留。",
+  "engines": {
+    "codexpp": 1
+  },
+  "renderer": [
+    "guard.js",
+    "main.js"
+  ],
+  "permissions": {
+    "routes": [
+      "/connections/catalog",
+      "/connections/pause",
+      "/connections/project"
+    ]
+  }
+}

@@ -1,0 +1,253 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+const source = readFileSync(new URL("../extensions/ssh-connection-guard/guard.js", import.meta.url), "utf8");
+const { create } = new Function(`${source}\nreturn { create: createCodexSshConnectionGuard };`)();
+const A = "remote-ssh-discovered:alpha";
+const B = "remote-ssh-codex-managed:beta";
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+const host = (id: string, autoConnect = true) => ({ hostId: id, displayName: id, autoConnect });
+
+function harness(options: { failures?: Map<string, number>; getState?: (id: string) => Promise<unknown>; setAutoConnect?: (request: any) => Promise<unknown> } = {}) {
+  const failures = options.failures ?? new Map<string, number>();
+  const writes: any[] = [];
+  const paused: string[] = [];
+  const errors: unknown[] = [];
+  const guard = create({
+    failures,
+    getState: options.getState ?? (async () => ({ state: "disconnected" })),
+    setAutoConnect: options.setAutoConnect ?? (async (request: any) => {
+      writes.push(request);
+      return { remoteConnections: [host(request.hostId, false)] };
+    }),
+    onPaused: (id: string) => paused.push(id),
+    onError: (error: unknown) => errors.push(error),
+  });
+  guard.catalog({ ssh: [host(A), host(B)] });
+  const state = (id: string, value: string | null) => guard.state(id, value === null ? null : { state: value });
+  const fail = (id = A) => {
+    state(id, "connecting");
+    state(id, "error");
+    state(id, "disconnected");
+  };
+  return { guard, failures, writes, paused, errors, state, fail };
+}
+
+test("真实连接事件序列：第三次失败才关闭，进程清理不清零，同一错误不重复计数", async () => {
+  const h = harness();
+  h.state(A, "error"); // 订阅时的旧快照不是一次新失败。
+  h.fail();
+  h.state(A, "error");
+  h.state(A, "error");
+  h.state(A, null);
+  h.fail();
+  await flush();
+  assert.equal(h.failures.get(A), 2);
+  assert.deepEqual(h.writes, []);
+  h.fail();
+  await flush();
+  assert.deepEqual(h.writes, [{ hostId: A, autoConnect: false }]);
+  assert.deepEqual(h.paused, [A]);
+  h.fail();
+  await flush();
+  assert.equal(h.writes.length, 1);
+});
+
+test("不同主机独立计数，成功连接清零，手动重新启用有新的三次机会", async () => {
+  const h = harness();
+  h.fail(A); h.fail(B); h.fail(A);
+  h.state(A, "connected");
+  assert.equal(h.failures.has(A), false);
+  h.fail(A); h.fail(A);
+  await flush();
+  assert.equal(h.writes.length, 0);
+  assert.equal(h.failures.get(B), 1);
+  h.fail(A);
+  await flush();
+  h.guard.catalog({ ssh: [host(A, false), host(B)] });
+  h.guard.catalog({ ssh: [host(A), host(B)] });
+  h.fail(A); h.fail(A);
+  await flush();
+  assert.equal(h.writes.length, 1);
+  h.fail(A);
+  await flush();
+  assert.equal(h.writes.length, 2);
+});
+
+test("不处理本地、WSL、手机远控、已停用或不在SSH目录内的主机", async () => {
+  const h = harness();
+  const ignored = ["local", "remote-wsl:ubuntu", "remote-control:phone", "remote-ssh:missing", B];
+  h.guard.catalog({ ssh: [host(A), host(B, false), ...ignored.slice(0, 3).map((id) => host(id))] });
+  for (const id of ignored) for (let i = 0; i < 4; i++) h.fail(id);
+  await flush();
+  assert.equal(h.writes.length, 0);
+  assert.equal(h.failures.size, 0);
+});
+
+test("重注入保留主机次数；暂停时仍核对最新状态", async () => {
+  const h = harness();
+  h.fail(); h.fail(); h.guard.dispose();
+  const next = harness({ failures: h.failures });
+  next.fail();
+  await flush();
+  assert.equal(next.writes.length, 1);
+  const recovered = harness({ getState: async () => ({ state: "connected" }) });
+  recovered.fail(); recovered.fail(); recovered.fail();
+  await flush();
+  assert.equal(recovered.writes.length, 0);
+  assert.equal(recovered.failures.has(A), false);
+});
+
+test("异步核对期间成功、手动开关、卸载或新一轮连接时，不执行过期的暂停", async () => {
+  for (const action of ["connected", "manual-toggle", "dispose", "connecting"]) {
+    let resolve!: (snapshot: unknown) => void;
+    const h = harness({ getState: () => new Promise((r) => { resolve = r; }) });
+    h.fail(); h.fail(); h.fail();
+    if (action === "manual-toggle") {
+      h.guard.catalog({ ssh: [host(A, false), host(B)] });
+      h.guard.catalog({ ssh: [host(A), host(B)] });
+    } else if (action === "dispose") h.guard.dispose();
+    else h.state(A, action);
+    resolve({ state: "disconnected" });
+    await flush();
+    assert.deepEqual(h.writes, [], action);
+  }
+});
+
+test("关闭失败或回执不确认时不报成功；下一次真实失败可以重试关闭", async () => {
+  let calls = 0;
+  const h = harness({ setAutoConnect: async () => {
+    calls += 1;
+    if (calls === 1) throw Error("RPC unavailable");
+    return { remoteConnections: [host(A, calls === 2)] };
+  } });
+  h.fail(); h.fail(); h.fail(); await flush();
+  assert.equal(h.paused.length, 0);
+  h.fail(); await flush();
+  assert.equal(h.paused.length, 0);
+  h.fail(); await flush();
+  assert.equal(h.errors.length, 2);
+  assert.deepEqual(h.paused, [A]);
+});
+
+test("关闭请求返回前先收到目录变化，仍只通知一次；随后手动开启不被旧回执覆盖", async () => {
+  for (const reenable of [false, true]) {
+    let resolve!: (result: unknown) => void;
+    const h = harness({ setAutoConnect: () => new Promise((r) => { resolve = r; }) });
+    h.fail(); h.fail(); h.fail(); await flush();
+    h.guard.catalog({ ssh: [host(A, false), host(B)] });
+    if (reenable) h.guard.catalog({ ssh: [host(A), host(B)] });
+    resolve({ remoteConnections: [host(A, false)] });
+    await flush();
+    assert.equal(h.paused.length, reenable ? 0 : 1);
+    assert.equal(h.failures.has(A), false);
+  }
+});
+
+test("支持自定义连接守护失败次数并向外暴露实时主机快照", async () => {
+  let limit = 2;
+  const writes: any[] = [];
+  const paused: Array<[string, number]> = [];
+  let changes = 0;
+  const guard = create({
+    failures: new Map(),
+    maxFailures: () => limit,
+    getState: async () => ({ state: "disconnected" }),
+    setAutoConnect: async (request: any) => {
+      writes.push(request);
+      return { remoteConnections: [host(request.hostId, false)] };
+    },
+    onPaused: (id: string, count: number) => paused.push([id, count]),
+    onError: () => {},
+    onChange: () => { changes += 1; },
+  });
+  guard.catalog({ ssh: [host(A), host(B)] });
+  guard.state(A, { state: "connecting" });
+  guard.state(A, { state: "error" });
+  guard.state(A, { state: "disconnected" });
+  await flush();
+  assert.equal(writes.length, 0);
+  assert.equal(guard.snapshot().hosts[A].failures, 1);
+  assert.equal(guard.snapshot().maxFailures, 2);
+
+  guard.state(A, { state: "connecting" });
+  guard.state(A, { state: "error" });
+  await flush();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(paused, [[A, 2]]);
+  assert.equal(guard.snapshot().hosts[A].autoConnect, false);
+  assert.ok(changes > 0);
+
+  // 动态调高阈值到 5 后，B 在第 2 次不会暂停，第 5 次才暂停。
+  limit = 5;
+  for (let i = 0; i < 4; i += 1) {
+    guard.state(B, { state: "connecting" });
+    guard.state(B, { state: "error" });
+    guard.state(B, { state: "disconnected" });
+  }
+  await flush();
+  assert.equal(writes.length, 1);
+  guard.state(B, { state: "connecting" });
+  guard.state(B, { state: "error" });
+  await flush();
+  assert.equal(writes.length, 2);
+  assert.deepEqual(paused[1], [B, 5]);
+});
+
+test("仅在目录中的 SSH 主机连接成功后触发项目检查", () => {
+  // 6. 与 SSH 连接守护联动：state 变为 connected 时自动触发 onConnected。
+  const connectedIds: string[] = [];
+  const guard = create({
+    failures: new Map(),
+    getState: async () => ({ state: "disconnected" }),
+    setAutoConnect: async () => ({ remoteConnections: [] }),
+    onPaused: () => {},
+    onConnected: (id: string) => connectedIds.push(id),
+    onError: () => {},
+  });
+  guard.catalog({ ssh: [host(A), host(B)] });
+  guard.state(A, { state: "connected" });
+  guard.state("local", { state: "connected" });
+  assert.deepEqual(connectedIds, [A]);
+});
+
+test("真实包只在设置加载后启动，关闭与卸载释放窗口锁、计数和订阅",async()=>{
+  const main = readFileSync(new URL("../extensions/ssh-connection-guard/main.js", import.meta.url), "utf8");
+  const handlers = new Map<string,Function>();
+  const cleanup:Function[]=[];
+  const errors:any[]=[];
+  const created:string[]=[];
+  let update:Function=()=>{}, locks=0, released=0, pauses=0, unlocks=0, counts:any={};
+  const scope = {
+    enhancementsEnabled:true,
+    connections:{
+      ready:false,failureLimit:2,
+      subscribe(fn:Function) {update=fn;fn({hosts:{[A]:host(A)}},{type:"catalog"});return ()=>{released++;};},
+      reportFailures(value:any) {counts=value;},
+      state:async()=>({state:"error"}),
+      pause:async(id:string)=>{assert.equal(id,A);pauses++;return true;},
+      ensureProject:async(id:string)=>{created.push(id);return null;},
+    },
+    toast(){},fail(e:any){errors.push(e);},
+    on(event:string,fn:Function){handlers.set(event,fn);},
+    effect(fn:Function){cleanup.push(fn());},
+  };
+  const navigator={locks:{request:async(_id:string,_args:any,fn:Function)=>{locks++;try{await fn();}finally{unlocks++;}}}};
+  new Function("codexPlus","navigator",source+"\n"+main)({extension:(fn:Function)=>fn(scope)},navigator);
+  const emit=(state:string)=>update({hosts:{[A]:host(A)}},{type:"state",hostId:A,state});
+  assert.equal(locks,0); scope.connections.ready=true;
+  handlers.get("settings/loaded")!(); handlers.get("settings/loaded")!();
+  assert.equal(locks,1);
+  emit("connected");await flush();assert.deepEqual(created,[A]);
+  emit("connecting");emit("error");assert.equal(counts[A],1);assert.equal(pauses,0);
+  emit("connecting");emit("error");await flush();assert.equal(pauses,1);
+  scope.enhancementsEnabled=false;handlers.get("settings/changed")!();await flush();
+  assert.deepEqual(counts,{});assert.equal(released,1);assert.equal(unlocks,1);
+  scope.enhancementsEnabled=true;handlers.get("settings/changed")!();await flush();
+  assert.equal(locks,2);
+  emit("connecting");emit("error");emit("connecting");emit("error");
+  cleanup.forEach(fn=>fn()); await flush();
+  emit("connecting");emit("error");
+  assert.equal(pauses,1);assert.equal(released,2);assert.equal(unlocks,2);assert.deepEqual(errors,[]);
+});

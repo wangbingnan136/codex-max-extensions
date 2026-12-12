@@ -23,7 +23,9 @@ const RESERVED_OFFICIAL_PROVIDERS = new Set(["", "openai", "amazon-bedrock", "am
 const FAST_TIER = { id: "priority", name: "Fast", description: "1.5x speed, increased usage" };
 const ULTRA_TIER = { id: "ultrafast", name: "Ultrafast", description: "Ultrafast coding tier" };
 const PATCH_RECORD_NAME = "catalog-patch.json";
-const PATCH_SCHEMA = 1;
+const LEGACY_PATCH_SCHEMA = 1;
+const PATCH_SCHEMA = 2;
+const PATCH_OWNER = "relay-fast";
 
 export function stripProviderPrefix(modelId) {
   const value = String(modelId || "").trim();
@@ -260,25 +262,71 @@ export function patchCatalogPayload(payload, { modelPattern, extraModelSlug = ""
   return { changed, patchedModels };
 }
 
-function normalizeAdditions(record) {
+function isPlainObject(value) {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function assertKnownKeys(value, allowed, label) {
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) throw new Error(`${label}包含未知字段 ${key}`);
+  }
+}
+
+function normalizeAdditions(record, label = "补丁记录") {
+  if (!isPlainObject(record)) throw new Error(`${label}不是对象`);
+  assertKnownKeys(record, new Set(["models"]), label);
+  if (!isPlainObject(record.models)) throw new Error(`${label}.models 不是对象`);
   const out = { models: {} };
-  const models = record?.models && typeof record.models === "object" ? record.models : {};
-  for (const slug of Object.keys(models)) {
-    const entry = models[slug];
-    if (!entry || typeof entry !== "object") continue;
-    const next = {};
-    if (Array.isArray(entry.addedTiers)) {
-      const tiers = entry.addedTiers.filter((id) => id === "priority" || id === "ultrafast");
-      if (tiers.length > 0) next.addedTiers = [...new Set(tiers)];
+  for (const slug of Object.keys(record.models)) {
+    const entry = record.models[slug];
+    if (!slug || slug === "__proto__" || slug === "constructor" || slug === "prototype") {
+      throw new Error(`${label}包含非法模型键`);
     }
-    if (entry.addedFastFlag === true) next.addedFastFlag = true;
-    if (typeof entry.addedModel === "string" && entry.addedModel) next.addedModel = entry.addedModel;
-    if (typeof entry.createdDigest === "string") next.createdDigest = entry.createdDigest;
-    if (entry.createdTiers) next.createdTiers = true;
-    if (entry.createdSpeed) next.createdSpeed = true;
-    if (Object.keys(next).length === 0) continue;
+    if (!isPlainObject(entry)) throw new Error(`${label}.${slug} 不是对象`);
+    assertKnownKeys(
+      entry,
+      new Set(["addedTiers", "addedFastFlag", "addedModel", "createdDigest", "createdTiers", "createdSpeed"]),
+      `${label}.${slug}`,
+    );
+    const next = {};
+    if (Object.hasOwn(entry, "addedTiers")) {
+      if (!Array.isArray(entry.addedTiers) || entry.addedTiers.length === 0) {
+        throw new Error(`${label}.${slug}.addedTiers 非法`);
+      }
+      if (entry.addedTiers.some((id) => id !== "priority" && id !== "ultrafast")) {
+        throw new Error(`${label}.${slug}.addedTiers 含未知档位`);
+      }
+      next.addedTiers = [...new Set(entry.addedTiers)];
+    }
+    if (Object.hasOwn(entry, "addedFastFlag")) {
+      if (entry.addedFastFlag !== true) throw new Error(`${label}.${slug}.addedFastFlag 非法`);
+      next.addedFastFlag = true;
+    }
+    if (Object.hasOwn(entry, "addedModel")) {
+      if (entry.addedModel !== slug) throw new Error(`${label}.${slug}.addedModel 非法`);
+      next.addedModel = slug;
+    }
+    if (Object.hasOwn(entry, "createdDigest")) {
+      if (typeof entry.createdDigest !== "string" || !/^[a-f0-9]{64}$/.test(entry.createdDigest)) {
+        throw new Error(`${label}.${slug}.createdDigest 非法`);
+      }
+      next.createdDigest = entry.createdDigest;
+    }
+    for (const flag of ["createdTiers", "createdSpeed"]) {
+      if (!Object.hasOwn(entry, flag)) continue;
+      if (entry[flag] !== true) throw new Error(`${label}.${slug}.${flag} 非法`);
+      next[flag] = true;
+    }
+    if (next.addedModel) {
+      if (!next.createdDigest || next.addedTiers || next.addedFastFlag || next.createdTiers || next.createdSpeed) {
+        throw new Error(`${label}.${slug} 的新增模型记录不完整`);
+      }
+    } else if (!next.addedTiers && !next.addedFastFlag) {
+      throw new Error(`${label}.${slug} 没有可撤回的新增内容`);
+    }
     out.models[slug] = next;
   }
+  if (Object.keys(out.models).length === 0) throw new Error(`${label}为空`);
   return out;
 }
 
@@ -301,9 +349,52 @@ function emptyAdditions() {
   return { models: {} };
 }
 
+function cloneAdditions(additions) {
+  return normalizeAdditions(structuredClone(additions));
+}
+
+function lstatIfExists(targetPath) {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function assertOrdinaryFile(targetPath, label) {
+  const stat = lstatIfExists(targetPath);
+  if (!stat) throw new Error(`${label}不存在`);
+  if (stat.isSymbolicLink()) throw new Error(`${label}是链接，拒绝访问`);
+  if (!stat.isFile()) throw new Error(`${label}不是普通文件`);
+  if (stat.nlink !== 1) throw new Error(`${label}存在硬链接，归属不清`);
+  return stat;
+}
+
+function normalizeCatalogPath(rawPath, label = "模型目录") {
+  const value = String(rawPath || "").trim();
+  if (!value || !path.isAbsolute(value)) throw new Error(`${label}不是绝对路径`);
+  const normalized = path.resolve(value);
+  if (normalized !== value) throw new Error(`${label}路径未规范化`);
+  if (!normalized.toLowerCase().endsWith(".json")) throw new Error(`${label}不是 JSON 文件`);
+  return normalized;
+}
+
+function inspectCatalogFile(catalogPath, expectedRealPath = "") {
+  const normalized = normalizeCatalogPath(catalogPath);
+  assertOrdinaryFile(normalized, "模型目录");
+  const realPath = fs.realpathSync(normalized);
+  if (expectedRealPath && realPath !== expectedRealPath) {
+    throw new Error(`模型目录真实路径已变更，原记录为 ${expectedRealPath}`);
+  }
+  return { catalogPath: normalized, realPath };
+}
+
 function atomicWriteText(targetPath, content) {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
+  const existing = lstatIfExists(targetPath);
+  if (existing) assertOrdinaryFile(targetPath, "待写入文件");
   const tempPath = path.join(dir, `.${path.basename(targetPath)}.relay-fast-${process.pid}-${Date.now()}.tmp`);
   fs.writeFileSync(tempPath, content, "utf8");
   fs.renameSync(tempPath, targetPath);
@@ -338,25 +429,83 @@ function fileURLToPathSafely(moduleUrl) {
   }
 }
 
-// 不跨模型目录复用归属记录。更换目录后即使有相同的模型和档位也不能误删。
-function readPatchRecord(dataDir, catalogPath) {
-  if (!dataDir || !catalogPath) return emptyAdditions();
-  const file = path.join(dataDir, PATCH_RECORD_NAME);
-  if (!fs.existsSync(file)) return emptyAdditions();
-  const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-  if (parsed.schema !== PATCH_SCHEMA || parsed.catalog !== path.resolve(catalogPath)) return emptyAdditions();
-  return normalizeAdditions(parsed.record);
+function emptyPatchStore() {
+  return { schema: PATCH_SCHEMA, entries: [], legacy: false };
 }
 
-function writePatchRecord(dataDir, additions, catalogPath) {
-  if (!dataDir) return;
+function validatePatchStore(parsed) {
+  if (!isPlainObject(parsed)) throw new Error("补丁记录不是对象");
+  if (parsed.schema === LEGACY_PATCH_SCHEMA) {
+    assertKnownKeys(parsed, new Set(["schema", "catalog", "record"]), "旧补丁记录");
+    const catalogPath = normalizeCatalogPath(parsed.catalog, "旧补丁记录模型目录");
+    return {
+      schema: LEGACY_PATCH_SCHEMA,
+      legacy: true,
+      entries: [{
+        catalogPath,
+        realPath: "",
+        additions: normalizeAdditions(parsed.record, "旧补丁记录"),
+        legacy: true,
+      }],
+    };
+  }
+  if (parsed.schema !== PATCH_SCHEMA) throw new Error(`不支持的补丁记录版本 ${String(parsed.schema)}`);
+  assertKnownKeys(parsed, new Set(["schema", "owner", "catalogs"]), "补丁记录");
+  if (parsed.owner !== PATCH_OWNER) throw new Error("补丁记录归属无法验证");
+  if (!isPlainObject(parsed.catalogs)) throw new Error("补丁记录.catalogs 不是对象");
+  const entries = [];
+  for (const [rawPath, value] of Object.entries(parsed.catalogs)) {
+    const catalogPath = normalizeCatalogPath(rawPath, "补丁记录模型目录");
+    if (!isPlainObject(value)) throw new Error(`补丁记录 ${catalogPath} 不是对象`);
+    assertKnownKeys(value, new Set(["realPath", "record"]), `补丁记录 ${catalogPath}`);
+    const realPath = normalizeCatalogPath(value.realPath, `补丁记录 ${catalogPath} 真实路径`);
+    entries.push({
+      catalogPath,
+      realPath,
+      additions: normalizeAdditions(value.record, `补丁记录 ${catalogPath}`),
+      legacy: false,
+    });
+  }
+  if (entries.length === 0) throw new Error("补丁记录没有模型目录");
+  return { schema: PATCH_SCHEMA, entries, legacy: false };
+}
+
+function readPatchStore(dataDir) {
+  if (!dataDir) return emptyPatchStore();
   const file = path.join(dataDir, PATCH_RECORD_NAME);
-  if (Object.keys(additions.models).length === 0) {
-    if (fs.existsSync(file)) fs.unlinkSync(file);
+  if (!lstatIfExists(file)) return emptyPatchStore();
+  assertOrdinaryFile(file, "补丁记录");
+  return validatePatchStore(JSON.parse(fs.readFileSync(file, "utf8")));
+}
+
+function writePatchStore(dataDir, store) {
+  if (!dataDir) throw new Error("无法定位补丁记录目录");
+  const file = path.join(dataDir, PATCH_RECORD_NAME);
+  if (store.entries.length === 0) {
+    removePatchStore(dataDir);
     return;
   }
-  const entry = { schema: PATCH_SCHEMA, catalog: path.resolve(catalogPath), record: additions };
-  atomicWriteText(file, JSON.stringify(entry, null, 2) + "\n");
+  const catalogs = {};
+  for (const entry of [...store.entries].sort((left, right) => left.catalogPath.localeCompare(right.catalogPath))) {
+    catalogs[entry.catalogPath] = {
+      realPath: entry.realPath || fs.realpathSync(entry.catalogPath),
+      record: entry.additions,
+    };
+  }
+  const parsed = { schema: PATCH_SCHEMA, owner: PATCH_OWNER, catalogs };
+  atomicWriteText(file, JSON.stringify(parsed, null, 2) + "\n");
+}
+
+function removePatchStore(dataDir) {
+  if (!dataDir) return;
+  const file = path.join(dataDir, PATCH_RECORD_NAME);
+  if (!lstatIfExists(file)) return;
+  assertOrdinaryFile(file, "补丁记录");
+  fs.unlinkSync(file);
+}
+
+function findCatalogEntry(store, catalogPath) {
+  return store.entries.find((entry) => entry.catalogPath === path.resolve(catalogPath));
 }
 
 function modelDigest(model) {
@@ -365,10 +514,10 @@ function modelDigest(model) {
 
 /** 只移除记录在案、且值仍与当初写入时一致的拓展新增内容；用户改过的值原样保留。 */
 export function removeCatalogPatch(payload, additions) {
-  const removed = [];
-  const kept = [];
+  const removed = new Set();
+  const kept = new Set();
   if (!payload || typeof payload !== "object" || !Array.isArray(payload.models)) {
-    return { removed, kept };
+    return { removed: [], kept: [] };
   }
   const record = normalizeAdditions(additions);
   for (const slug of Object.keys(record.models)) {
@@ -381,9 +530,9 @@ export function removeCatalogPatch(payload, additions) {
     if (owned.addedModel === slug) {
       if (owned.createdDigest && modelDigest(entry) === owned.createdDigest) {
         payload.models.splice(index, 1);
-        removed.push(slug);
+        removed.add(slug);
       } else {
-        kept.push(slug);
+        kept.add(slug);
       }
       continue;
     }
@@ -408,16 +557,17 @@ export function removeCatalogPatch(payload, additions) {
     }
     if (owned.addedFastFlag) {
       const speedTiers = entry.additional_speed_tiers;
-      if (Array.isArray(speedTiers) && speedTiers.includes("fast")) {
-        entry.additional_speed_tiers = speedTiers.filter((value) => value !== "fast");
+      const at = Array.isArray(speedTiers) ? speedTiers.indexOf("fast") : -1;
+      if (at >= 0) {
+        speedTiers.splice(at, 1);
         if (owned.createdSpeed && entry.additional_speed_tiers.length === 0) delete entry.additional_speed_tiers;
         entryRemoved = true;
       }
     }
-    if (entryRemoved) removed.push(slug);
-    if (entryKept) kept.push(slug);
+    if (entryRemoved) removed.add(slug);
+    if (entryKept) kept.add(slug);
   }
-  return { removed, kept };
+  return { removed: [...removed], kept: [...kept] };
 }
 
 function catalogFormatting(raw) {
@@ -468,9 +618,12 @@ export function syncRelayFastCatalog({ codexHome, config = {}, dataDir } = {}) {
   }
 
   try {
-    const raw = fs.readFileSync(catalogPath, "utf8");
+    const inspected = inspectCatalogFile(catalogPath);
+    const raw = fs.readFileSync(inspected.catalogPath, "utf8");
     const payload = JSON.parse(raw);
-    const record = readPatchRecord(effectiveDataDir, catalogPath);
+    const store = readPatchStore(effectiveDataDir);
+    const recordEntry = findCatalogEntry(store, inspected.catalogPath);
+    const record = recordEntry ? cloneAdditions(recordEntry.additions) : emptyAdditions();
     const before = new Map((payload.models || []).filter(Boolean).map((item) => [item.slug, {
       createdTiers: !Object.hasOwn(item, "service_tiers"),
       createdSpeed: !Object.hasOwn(item, "additional_speed_tiers"),
@@ -494,15 +647,27 @@ export function syncRelayFastCatalog({ codexHome, config = {}, dataDir } = {}) {
       }
       mergeAdditions(record, fresh);
       // 先保证记录可写，避免写了共享文件却无法撤回。
-      writePatchRecord(effectiveDataDir, record, catalogPath);
-      atomicWriteText(catalogPath, catalogFormatting(raw)(payload));
+      if (!effectiveDataDir) throw new Error("无法定位补丁记录目录，拒绝修改模型目录");
+      if (recordEntry) {
+        recordEntry.additions = record;
+        recordEntry.realPath = inspected.realPath;
+      } else {
+        store.entries.push({
+          catalogPath: inspected.catalogPath,
+          realPath: inspected.realPath,
+          additions: record,
+          legacy: false,
+        });
+      }
+      writePatchStore(effectiveDataDir, store);
+      atomicWriteText(inspected.catalogPath, catalogFormatting(raw)(payload));
     }
     return {
       ok: true,
       isRelay: true,
       modelProvider: summary.modelProvider,
       model: summary.model,
-      catalogPath,
+      catalogPath: inspected.catalogPath,
       patchedModels,
     };
   } catch (error) {
@@ -518,42 +683,91 @@ export function syncRelayFastCatalog({ codexHome, config = {}, dataDir } = {}) {
   }
 }
 
-/** 卸载 / 停用清理：只碰 config.toml 当前生效的 model_catalog_json，幂等，不遍历其它文件。 */
+/** 卸载 / 停用清理：只访问补丁记录中明确列出且归属可验证的普通 JSON 文件，不扫描目录。 */
 export function cleanupRelayFastCatalog({ codexHome, dataDir } = {}) {
   const home = codexHome || process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
   const effectiveDataDir = dataDir ?? resolveRelayFastDataDir();
-  const configPath = path.join(home, "config.toml");
-  if (!fs.existsSync(configPath)) {
-    return { ok: true, removed: [], kept: [], reason: "config.toml 不存在" };
+  if (!effectiveDataDir) {
+    return {
+      ok: false,
+      complete: false,
+      removed: [],
+      kept: [],
+      failures: [{ catalogPath: "", reason: "无法定位补丁记录目录" }],
+      reason: "无法定位补丁记录目录",
+    };
   }
 
-  let summary;
+  let store;
   try {
-    summary = parseCodexConfigSummary(fs.readFileSync(configPath, "utf8"));
+    store = readPatchStore(effectiveDataDir);
   } catch (error) {
-    return { ok: false, removed: [], kept: [], error: String(error?.message || error) };
+    return {
+      ok: false,
+      complete: false,
+      removed: [],
+      kept: [],
+      failures: [{ catalogPath: "", reason: String(error?.message || error) }],
+      error: String(error?.message || error),
+    };
+  }
+  if (store.entries.length === 0) {
+    return {
+      ok: true,
+      complete: true,
+      removed: [],
+      kept: [],
+      catalogs: [],
+      failures: [],
+      reason: "没有需要撤销的补丁记录",
+    };
   }
 
-  const catalogPath = resolveCatalogPath(home, summary.modelCatalogJson);
-  if (!catalogPath || !fs.existsSync(catalogPath)) {
-    return { ok: true, removed: [], kept: [], reason: "当前生效的模型目录不存在", catalogPath };
+  const removed = new Set();
+  const kept = new Set();
+  const catalogs = [];
+  const failures = [];
+  const remaining = [];
+  for (const entry of store.entries) {
+    try {
+      const inspected = inspectCatalogFile(entry.catalogPath, entry.legacy ? "" : entry.realPath);
+      const raw = fs.readFileSync(inspected.catalogPath, "utf8");
+      const payload = JSON.parse(raw);
+      const result = removeCatalogPatch(payload, entry.additions);
+      const changed = result.removed.length > 0;
+      if (changed) atomicWriteText(inspected.catalogPath, catalogFormatting(raw)(payload));
+      for (const slug of result.removed) removed.add(slug);
+      for (const slug of result.kept) kept.add(slug);
+      catalogs.push({ catalogPath: inspected.catalogPath, changed, removed: result.removed, kept: result.kept });
+    } catch (error) {
+      const reason = String(error?.message || error);
+      failures.push({ catalogPath: entry.catalogPath, reason });
+      remaining.push(entry);
+    }
   }
 
   try {
-    const record = readPatchRecord(effectiveDataDir, catalogPath);
-    if (Object.keys(record.models).length === 0) {
-      return { ok: true, removed: [], kept: [], catalogPath, reason: "没有需要撤销的补丁记录" };
+    if (remaining.length === 0) {
+      removePatchStore(effectiveDataDir);
+    } else if (!store.legacy) {
+      store.entries = remaining;
+      writePatchStore(effectiveDataDir, store);
     }
-    const raw = fs.readFileSync(catalogPath, "utf8");
-    const payload = JSON.parse(raw);
-    const { removed, kept } = removeCatalogPatch(payload, record);
-    const changed = removed.length > 0;
-    if (changed) {
-      atomicWriteText(catalogPath, catalogFormatting(raw)(payload));
-    }
-    writePatchRecord(effectiveDataDir, emptyAdditions(), catalogPath);
-    return { ok: true, removed, kept, catalogPath, changed };
   } catch (error) {
-    return { ok: false, removed: [], kept: [], catalogPath, error: String(error?.message || error) };
+    const reason = `清理结果无法写回补丁记录：${String(error?.message || error)}`;
+    failures.push({ catalogPath: "", reason });
   }
+
+  return {
+    ok: failures.length === 0,
+    complete: failures.length === 0,
+    removed: [...removed],
+    kept: [...kept],
+    changed: removed.size > 0,
+    catalogPath: catalogs[0]?.catalogPath || "",
+    catalogs,
+    failures,
+    pendingCatalogPaths: remaining.map((entry) => entry.catalogPath),
+    ...(failures.length ? { reason: "部分模型目录未能安全清理，记录已保留，可重试" } : {}),
+  };
 }

@@ -342,7 +342,7 @@ test("闪电加速目录同步：无目录配置的纯官方登录不改文件�
     assert.deepEqual(fs.readdirSync(tmp).sort(), ["config.toml", "magpie-models.json", "models_cache.json"]);
 
     fs.writeFileSync(path.join(tmp, "config.toml"), `model_provider = "magpie"\nmodel_catalog_json = ${JSON.stringify(catalogPath)}\n`);
-    const relayRes = syncRelayFastCatalog({ codexHome: tmp });
+    const relayRes = syncRelayFastCatalog({ codexHome: tmp, dataDir: path.join(tmp, "data") });
     assert.equal(relayRes.isRelay, true);
     assert.deepEqual(relayRes.patchedModels, ["openai/gpt-6.2-astra"]);
   } finally {
@@ -558,11 +558,14 @@ test("可逆补丁：清理只删自己新增且未改动的值，用户手改�
 
     // 记录里只有 ultrafast 与 fast：原本就有的 priority 不记，清理时也不许动。
     const record = JSON.parse(fs.readFileSync(ws.patchRecordPath, "utf8"));
-    assert.deepEqual(record.record.models["auto/gpt-6.2-sol"].addedTiers, ["ultrafast"]);
-    assert.equal(record.record.models["auto/gpt-6.2-sol"].addedFastFlag, true);
+    const catalogRecord = record.catalogs[ws.catalogPath];
+    assert.deepEqual(catalogRecord.record.models["auto/gpt-6.2-sol"].addedTiers, ["ultrafast"]);
+    assert.equal(catalogRecord.record.models["auto/gpt-6.2-sol"].addedFastFlag, true);
 
     // 用户手动把拓展新增的 ultrafast 描述改掉：这是用户改过的值，清理时必须保留。
     patched.models[0].service_tiers[1].description = "用户改过的描述";
+    // 用户后来又添加了一个同名 fast：只能撤回拓展写入的那一个。
+    patched.models[0].additional_speed_tiers.push("fast");
     fs.writeFileSync(ws.catalogPath, `${JSON.stringify(patched, null, 2)}\n`);
 
     const cleaned = cleanupRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir }) as any;
@@ -576,7 +579,7 @@ test("可逆补丁：清理只删自己新增且未改动的值，用户手改�
       { id: "priority", name: "Fast", description: "1.5x speed, increased usage" },
       { id: "ultrafast", name: "Ultrafast", description: "用户改过的描述" },
     ], "用户原有的 priority 与手改过的 ultrafast 都保留");
-    assert.equal("additional_speed_tiers" in after.models[0], false, "拓展新增的 fast 旗标已清掉");
+    assert.deepEqual(after.models[0].additional_speed_tiers, ["fast"], "拓展新增的 fast 已清掉，用户后来添加的同名值保留");
     assert.equal(after.models[0].description, "用户的模型描述");
 
     // 幂等：再清一次不再改文件，也不报错。
@@ -626,26 +629,44 @@ test("可逆补丁：用户在清理前把拓展新增的档位删了，清理�
   }
 });
 
-test("可逆补丁：config.toml 指向另一个目录文件时只清理当前生效的那一个，其它文件不遍历不修改", () => {
+test("可逆补丁：多目录分别记账，切换 config.toml 后两个已记录目录都清理，未记录文件不扫描", () => {
   const ws = createRelayWorkspace();
   try {
     writeRelayConfig(ws);
     const otherCatalog = path.join(ws.codexHome, "other-models.json");
+    const untouchedCatalog = path.join(ws.codexHome, "unrecorded-models.json");
     const otherRaw = JSON.stringify({ models: [{ slug: "auto/gpt-6.2-sol", base_instructions: "x", service_tiers: [] }] });
+    const untouchedRaw = JSON.stringify({
+      models: [{
+        slug: "auto/gpt-6.2-sol",
+        base_instructions: "x",
+        service_tiers: [{ id: "priority", name: "Fast", description: "1.5x speed, increased usage" }, { id: "ultrafast" }],
+      }],
+    });
     fs.writeFileSync(ws.catalogPath, JSON.stringify({ models: [{ slug: "auto/gpt-6.2-sol", base_instructions: "x" }] }));
     fs.writeFileSync(otherCatalog, otherRaw);
+    fs.writeFileSync(untouchedCatalog, untouchedRaw);
 
     syncRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir });
-    // 用户切换 config.toml 到另一个目录文件：旧文件里残留的补丁不许碰。
+    // 用户切换 config.toml 到另一个目录文件，第二个目录也要独立记账。
     fs.writeFileSync(
       path.join(ws.codexHome, "config.toml"),
       `model_provider = "magpie"\nmodel = "auto/gpt-6.2-sol"\nmodel_catalog_json = ${JSON.stringify(otherCatalog)}\n`,
     );
+    syncRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir });
+    assert.match(fs.readFileSync(ws.catalogPath, "utf8"), /ultrafast/);
+    assert.match(fs.readFileSync(otherCatalog, "utf8"), /ultrafast/);
 
     const cleaned = cleanupRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir }) as any;
     assert.equal(cleaned.ok, true);
-    assert.equal(cleaned.catalogPath, otherCatalog);
-    assert.equal(fs.readFileSync(otherCatalog, "utf8"), otherRaw, "非拓展补丁过的目录不被改写");
+    assert.equal(cleaned.catalogs.length, 2);
+    assert.doesNotMatch(fs.readFileSync(ws.catalogPath, "utf8"), /ultrafast/);
+    assert.doesNotMatch(fs.readFileSync(otherCatalog, "utf8"), /ultrafast/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(otherCatalog, "utf8")), {
+      models: [{ slug: "auto/gpt-6.2-sol", base_instructions: "x", service_tiers: [] }],
+    }, "清理后恢复用户原有空数组");
+    assert.equal(fs.readFileSync(untouchedCatalog, "utf8"), untouchedRaw, "未记账文件即使内容相似也不得访问或修改");
+    assert.equal(fs.existsSync(ws.patchRecordPath), false);
   } finally {
     fs.rmSync(ws.tmp, { recursive: true, force: true });
   }
@@ -729,4 +750,87 @@ test("切换模型目录时，同名且同值的用户档位也不可删除", ()
     cleanupRelayFastCatalog(alt);
     assert.equal(fs.readFileSync(alt.catalogPath, "utf8"), before);
   } finally { fs.rmSync(ws.tmp, { recursive: true, force: true }); }
+});
+
+test("旧版单目录补丁记录仍可安全清理并自动兼容", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    const original = { models: [{ slug: "auto/gpt-6.2-sol", base_instructions: "x", service_tiers: [] }] };
+    fs.writeFileSync(ws.catalogPath, JSON.stringify(original));
+    syncRelayFastCatalog(ws);
+
+    const current = JSON.parse(fs.readFileSync(ws.patchRecordPath, "utf8"));
+    const entry = current.catalogs[ws.catalogPath];
+    fs.writeFileSync(ws.patchRecordPath, JSON.stringify({
+      schema: 1,
+      catalog: ws.catalogPath,
+      record: entry.record,
+    }));
+
+    const cleaned = cleanupRelayFastCatalog(ws) as any;
+    assert.equal(cleaned.ok, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(ws.catalogPath, "utf8")), original);
+    assert.equal(fs.existsSync(ws.patchRecordPath), false);
+  } finally {
+    fs.rmSync(ws.tmp, { recursive: true, force: true });
+  }
+});
+
+test("清理拒绝符号链接，保留数据与记录；链接移除后同一记录可重试完成", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    fs.writeFileSync(ws.catalogPath, JSON.stringify({ models: [{ slug: "auto/gpt-6.2-sol", base_instructions: "x" }] }));
+    syncRelayFastCatalog(ws);
+
+    const patched = fs.readFileSync(ws.catalogPath, "utf8");
+    const linkedTarget = path.join(ws.codexHome, "linked-target.json");
+    fs.writeFileSync(linkedTarget, patched);
+    fs.unlinkSync(ws.catalogPath);
+    fs.symlinkSync(linkedTarget, ws.catalogPath);
+
+    const blocked = cleanupRelayFastCatalog(ws) as any;
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.complete, false);
+    assert.match(blocked.failures[0].reason, /链接/);
+    assert.equal(fs.readFileSync(linkedTarget, "utf8"), patched, "拒绝通过链接修改目标");
+    assert.equal(fs.existsSync(ws.patchRecordPath), true, "未完成记录保留以便重试");
+
+    fs.unlinkSync(ws.catalogPath);
+    fs.renameSync(linkedTarget, ws.catalogPath);
+    const retried = cleanupRelayFastCatalog(ws) as any;
+    assert.equal(retried.ok, true);
+    assert.doesNotMatch(fs.readFileSync(ws.catalogPath, "utf8"), /ultrafast/);
+    assert.equal(fs.existsSync(ws.patchRecordPath), false);
+  } finally {
+    fs.rmSync(ws.tmp, { recursive: true, force: true });
+  }
+});
+
+test("非法补丁记录不访问目录内容、不删除任何数据，并明确报错", () => {
+  const ws = createRelayWorkspace();
+  try {
+    const catalogRaw = JSON.stringify({ models: [{ slug: "auto/gpt-6.2-sol", service_tiers: [{ id: "ultrafast" }] }] });
+    fs.writeFileSync(ws.catalogPath, catalogRaw);
+    fs.writeFileSync(ws.patchRecordPath, JSON.stringify({
+      schema: 2,
+      owner: "relay-fast",
+      catalogs: {
+        [ws.catalogPath]: {
+          realPath: ws.catalogPath,
+          record: { models: {}, unexpected: true },
+        },
+      },
+      extra: "unknown",
+    }));
+
+    const result = cleanupRelayFastCatalog(ws) as any;
+    assert.equal(result.ok, false);
+    assert.match(result.error, /未知字段|没有模型目录|补丁记录/);
+    assert.equal(fs.readFileSync(ws.catalogPath, "utf8"), catalogRaw);
+    assert.equal(fs.existsSync(ws.patchRecordPath), true);
+  } finally {
+    fs.rmSync(ws.tmp, { recursive: true, force: true });
+  }
 });
