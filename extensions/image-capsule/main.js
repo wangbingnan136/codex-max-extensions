@@ -1,0 +1,1490 @@
+// 行内图片胶囊拓展（参考 agy-max）：
+// 1. 粘贴/添加图片时，在 Codex 输入框（ProseMirror）光标处插入原生 attachmentReference 行内胶囊 [🖼️ 图片 N]；
+//    退格删除胶囊会同步移除底层图片附件，移除附件也会同步删掉胶囊；点击胶囊调用原生图片预览，悬停显示浮层预览。
+// 2. 在 codex/request（turn/start 与 turn/steer）中间件中，将 @Image #N 规范为 [Image #N]，
+//    按正文引用顺序重排并去重附带图片，同时在文末注入一行隐藏映射说明（[[codex-max-image-map]]），
+//    让模型明确知道用户说的 [Image #6] / [Image #7] 严格对应哪张图（即使 Codex 底层每轮把 <image name=...> 重置为 #1）。
+// 3. 在已发送的用户气泡里隐藏映射行，并将正文中的 [Image #N] 渲染为行内胶囊；复制与重新编辑时自动剔除隐藏映射行。
+
+const codexPlusImageCapsuleNodeKeyPrefix = "codex-plus-img:";
+const codexPlusImageCapsuleMapMarker = "[[codex-max-image-map]]";
+const codexPlusImageCapsuleStyleId = "codex-plus-image-capsule-style";
+const codexPlusImageCapsuleHiddenAttr = "data-codex-plus-image-map-hidden";
+const codexPlusImageCapsuleTileHiddenAttr = "data-codex-plus-inline-tile-hidden";
+const codexPlusImageCapsuleLaneCollapsedAttr = "data-codex-plus-inline-lane-collapsed";
+const codexPlusImageCapsuleFallbackAttr = "data-codex-plus-image-capsule";
+const codexPlusImageCapsuleChipAttr = "data-codex-plus-inline-img";
+const codexPlusImageCapsuleChipLabelAttr = "data-codex-plus-inline-img-label";
+const codexPlusImageCapsuleChipKeyAttr = "data-codex-plus-inline-img-key";
+
+const codexPlusImageCapsuleMentionTokenRe = /@Image #(\d+)\b/g;
+const codexPlusImageCapsuleRefRe = /\[Image #(\d+)\]/g;
+const codexPlusImageCapsuleNodeFileRe = /^Image #(\d+)$/;
+
+function codexPlusImageCapsuleIsZh() {
+  try {
+    return /^zh(?:-|$)/i.test(document.documentElement?.lang || navigator?.language || "zh");
+  } catch {
+    return true;
+  }
+}
+
+function codexPlusImageCapsuleFormatLabel(num, zh = codexPlusImageCapsuleIsZh()) {
+  return `${zh ? "图片" : "Image"} ${num}`;
+}
+
+function codexPlusImageCapsuleUtf8Bytes(str) {
+  let bytes = 0;
+  for (const ch of String(str || "")) {
+    const code = ch.codePointAt(0);
+    if (code <= 0x7f) bytes += 1;
+    else if (code <= 0x7ff) bytes += 2;
+    else if (code <= 0xffff) bytes += 3;
+    else bytes += 4;
+  }
+  return bytes;
+}
+
+function codexPlusImageCapsuleNormalizePath(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (/^file:\/\//i.test(s)) {
+    try {
+      return decodeURIComponent(s.replace(/^file:\/\//i, ""));
+    } catch {
+      return s.replace(/^file:\/\//i, "");
+    }
+  }
+  return s;
+}
+
+function codexPlusImageCapsuleBasename(raw) {
+  const clean = codexPlusImageCapsuleNormalizePath(raw);
+  if (!clean || /^data:|^blob:/i.test(clean)) return "";
+  const parts = clean.split(/[\\/]/);
+  return parts[parts.length - 1] || "";
+}
+
+function codexPlusImageCapsuleCssUrl(src) {
+  const safe = String(src || "").replace(/["\\\r\n()]/g, "\\$&");
+  return safe ? `url("${safe}")` : "";
+}
+
+/**
+ * 将 ProseMirror attachmentReference 序列化出的 `@Image #N` 统一替换为 `[Image #N]`，
+ * 并同步修正 Codex `text_elements` 的 UTF-8 byteRange，避免同条消息里的文件/技能引用错位。
+ */
+function codexPlusImageCapsuleNormalizeTextAndElements(text, textElements) {
+  const src = String(text ?? "");
+  if (!src.includes("@Image #")) {
+    return { text: src, text_elements: Array.isArray(textElements) ? textElements : [] };
+  }
+  const shifts = [];
+  let utf8Pos = 0;
+  let lastIdx = 0;
+  let out = "";
+  codexPlusImageCapsuleMentionTokenRe.lastIndex = 0;
+  let match;
+  while ((match = codexPlusImageCapsuleMentionTokenRe.exec(src)) !== null) {
+    const before = src.slice(lastIdx, match.index);
+    utf8Pos += codexPlusImageCapsuleUtf8Bytes(before);
+    const oldToken = match[0];
+    const newToken = `[Image #${match[1]}]`;
+    const oldLen = codexPlusImageCapsuleUtf8Bytes(oldToken);
+    const newLen = codexPlusImageCapsuleUtf8Bytes(newToken);
+    if (newLen !== oldLen) {
+      shifts.push({ at: utf8Pos + oldLen, delta: newLen - oldLen });
+    }
+    utf8Pos += oldLen;
+    out += before + newToken;
+    lastIdx = match.index + oldToken.length;
+  }
+  out += src.slice(lastIdx);
+
+  if (!Array.isArray(textElements) || textElements.length === 0 || shifts.length === 0) {
+    return { text: out, text_elements: Array.isArray(textElements) ? textElements : [] };
+  }
+  const shiftByte = (offset) => {
+    let delta = 0;
+    for (const s of shifts) {
+      if (offset >= s.at) delta += s.delta;
+    }
+    return offset + delta;
+  };
+  const nextElements = textElements.map((el) => {
+    if (!el || typeof el !== "object" || !el.byteRange) return el;
+    const start = Number(el.byteRange.start);
+    const end = Number(el.byteRange.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return el;
+    return { ...el, byteRange: { ...el.byteRange, start: shiftByte(start), end: shiftByte(end) } };
+  });
+  return { text: out, text_elements: nextElements };
+}
+
+/** 按正文从左到右出现顺序提取 `[Image #N]`（以及尚未替换的 `@Image #N`）。 */
+function codexPlusImageCapsuleExtractImageNumbers(text) {
+  const ordered = [];
+  const all = [];
+  const seen = new Set();
+  const re = /(?:\[Image #(\d+)\]|@Image #(\d+)\b)/g;
+  const src = String(text ?? "");
+  let match;
+  while ((match = re.exec(src)) !== null) {
+    const num = Number.parseInt(match[1] || match[2], 10);
+    if (!Number.isInteger(num) || num <= 0) continue;
+    all.push(num);
+    if (!seen.has(num)) {
+      seen.add(num);
+      ordered.push(num);
+    }
+  }
+  return { ordered, all };
+}
+
+/** 识别 Codex 官方结构化控制信封（提问卡片、心跳、委派等），避免向控制信封末尾追加映射说明。 */
+function codexPlusImageCapsuleIsStructuredControlInput(input) {
+  const textParts = [];
+  for (const item of input) {
+    if (
+      Array.isArray(item?.text_elements)
+      && item.text_elements.some((el) => typeof el?.placeholder === "string" && el.placeholder.startsWith("codex-question-reply:"))
+    ) {
+      return true;
+    }
+    if (item?.type === "text" && typeof item.text === "string") textParts.push(item.text);
+  }
+  if (!textParts.length) return false;
+  const joined = textParts.join("\n");
+  const requestHeader = /(?:^|\r?\n)## My request(?: for Codex)?:\r?\n/g;
+  let offset = 0;
+  let m;
+  while ((m = requestHeader.exec(joined))) offset = m.index + m[0].length;
+  const body = joined.slice(offset).trim();
+  return /^<(send_user_message_question_reply|heartbeat|realtime_delegation|codex_delegation|codex_delegation_content)\b[^>]*>[\s\S]*<\/\1>$/.test(body)
+    || /^<(?:external_event|codex_automation_message)\b/.test(body);
+}
+
+/**
+ * 构建单段落（无空行）的隐藏映射说明，确保 Markdown 气泡只渲染成一个 `<p>` 便于整段隐藏，
+ * 同时向模型明确标出本轮每张附带图片（及 Codex 底层每轮重置的 [Image #k] 标签）对应的用户编号 [Image #N]。
+ */
+function codexPlusImageCapsuleBuildMapBlock({ currentImages = [], historyImages = [] } = {}) {
+  const cur = currentImages.filter((e) => Number.isInteger(e?.number) && e.number > 0);
+  const curNums = new Set(cur.map((e) => e.number));
+  const hist = historyImages.filter((e) => Number.isInteger(e?.number) && e.number > 0 && !curNums.has(e.number));
+  if (!cur.length && !hist.length) return "";
+
+  const lines = [
+    `${codexPlusImageCapsuleMapMarker} Inline image references (\`[Image #N]\` / 图片N / 图N) in this user message map strictly to the attached images below (NOTE: Codex resets its raw \`<image name=[Image #1]>\` tag per turn, so always follow this explicit mapping instead of raw per-turn tag numbers):`,
+  ];
+  if (cur.length) {
+    lines.push("Current turn attached images (exact attachment order):");
+    cur.forEach((entry, idx) => {
+      const name = entry.filename || codexPlusImageCapsuleBasename(entry.path) || "";
+      const suffix = name ? ` (${name})` : "";
+      lines.push(`- Attached image ${idx + 1} (raw tag [Image #${idx + 1}]) = user's [Image #${entry.number}]${suffix}`);
+    });
+  }
+  if (hist.length) {
+    lines.push("Earlier turns in this conversation:");
+    for (const entry of hist.slice(-24)) {
+      const name = entry.filename || codexPlusImageCapsuleBasename(entry.path) || "uploaded image";
+      lines.push(`- [Image #${entry.number}] = ${name}`);
+    }
+  }
+  lines.push("Always resolve every `[Image #N]`, `图片N`, or `图N` mentioned by the user to its exact mapped image above.");
+  return lines.join("\n");
+}
+
+function codexPlusImageCapsuleStripMapLines(text) {
+  const src = String(text ?? "");
+  if (!src.includes(codexPlusImageCapsuleMapMarker)) return src;
+  const idx = src.indexOf(codexPlusImageCapsuleMapMarker);
+  const before = src.slice(0, idx).replace(/(?:\r?\n){1,2}$/, "");
+  const rest = src.slice(idx);
+  const endMarker = "Always resolve every `[Image #N]`, `图片N`, or `图N` mentioned by the user to its exact mapped image above.";
+  const endIdx = rest.indexOf(endMarker);
+  if (endIdx < 0) return before;
+  const after = rest.slice(endIdx + endMarker.length).replace(/^\r?\n/, "");
+  if (!before) return after;
+  if (!after) return before;
+  return `${before}\n${after}`;
+}
+
+function codexPlusImageCapsuleIsImageInputItem(item) {
+  return Boolean(item && typeof item === "object" && (item.type === "localImage" || item.type === "image"));
+}
+
+function codexPlusImageCapsuleItemKey(item) {
+  if (!item || typeof item !== "object") return "";
+  if (item.type === "localImage") return codexPlusImageCapsuleNormalizePath(item.path);
+  if (item.type === "image") return String(item.url || "").trim();
+  return "";
+}
+
+function codexPlusImageCapsulePoolMatchesItem(poolEntry, item) {
+  if (!poolEntry || !item) return false;
+  if (item.type === "localImage") {
+    const itemPath = codexPlusImageCapsuleNormalizePath(item.path);
+    if (!itemPath) return false;
+    const poolPath = codexPlusImageCapsuleNormalizePath(poolEntry.localPath);
+    if (poolPath && poolPath === itemPath) return true;
+    const poolSrcPath = codexPlusImageCapsuleNormalizePath(poolEntry.src);
+    if (poolSrcPath && !/^data:|^blob:/i.test(poolSrcPath) && poolSrcPath === itemPath) return true;
+    return false;
+  }
+  if (item.type === "image") {
+    const url = String(item.url || "").trim();
+    if (!url) return false;
+    return (poolEntry.src && poolEntry.src === url)
+      || (poolEntry.downloadSrc && poolEntry.downloadSrc === url);
+  }
+  return false;
+}
+
+/**
+ * 纯函数：重写 `turn/start` / `turn/steer` 的 `params.input`：
+ * 1. 把文本项中的 `@Image #N` 转为 `[Image #N]`（同步修正 `text_elements` 字节偏移）；
+ * 2. 根据正文 `[Image #N]` 的出现顺序重排附带图片（并裁剪已删胶囊对应的托管图片）；
+ * 3. 在需要时附加 `[[codex-max-image-map]]` 映射块，确保模型在跨轮/跳号/乱序场景下零歧义。
+ */
+function codexPlusImageCapsuleSyncTurnParams(params, { poolEntries = [], historyEntries = [] } = {}) {
+  if (!Array.isArray(params?.input) || !params.input.length) {
+    return { params, matchedImages: [] };
+  }
+  if (codexPlusImageCapsuleIsStructuredControlInput(params.input)) {
+    return { params, matchedImages: [] };
+  }
+
+  let alreadyHasMap = false;
+  let textNormalized = false;
+  const normalizedInput = params.input.map((item) => {
+    if (item?.type !== "text" || typeof item.text !== "string") return item;
+    if (item.text.includes(codexPlusImageCapsuleMapMarker)) alreadyHasMap = true;
+    if (!item.text.includes("@Image #")) return item;
+    const norm = codexPlusImageCapsuleNormalizeTextAndElements(item.text, item.text_elements);
+    textNormalized = true;
+    return { ...item, text: norm.text, ...(item.text_elements ? { text_elements: norm.text_elements } : {}) };
+  });
+
+  const combinedText = normalizedInput
+    .filter((it) => it?.type === "text" && typeof it.text === "string" && !it.text.includes(codexPlusImageCapsuleMapMarker))
+    .map((it) => it.text)
+    .join("\n");
+  const refs = codexPlusImageCapsuleExtractImageNumbers(combinedText);
+
+  const imageSlots = [];
+  normalizedInput.forEach((item, idx) => {
+    if (codexPlusImageCapsuleIsImageInputItem(item)) imageSlots.push({ idx, item });
+  });
+
+  const managedPool = Array.isArray(poolEntries) ? poolEntries.filter((e) => e && Number.isInteger(e.num) && e.num > 0) : [];
+  const hasPool = managedPool.length > 0;
+  const historyList = Array.isArray(historyEntries) ? historyEntries : [];
+  const historyNums = new Set(historyList.map((h) => h.number));
+
+  // 没有行内图片引用、没有托管池、也没有待映射图片时原样返回。
+  if (!refs.ordered.length && !hasPool && !textNormalized) {
+    return { params, matchedImages: [] };
+  }
+
+  const poolByNum = new Map();
+  for (const entry of managedPool) {
+    if (!poolByNum.has(entry.num)) poolByNum.set(entry.num, entry);
+  }
+
+  // 把输入里的每个图片项与托管池配对（1 对 1 消费，兼容重复粘贴同一张图）。
+  const usedSlotIndices = new Set();
+  const matchedImages = []; // { number, item, filename, path, refKey }
+
+  // Pass 1：精确匹配每个被引用的 [Image #N] -> 对应的 input 图片项
+  for (const num of refs.ordered) {
+    const poolEntry = poolByNum.get(num);
+    if (!poolEntry) continue;
+    let foundSlot = null;
+    for (let s = 0; s < imageSlots.length; s++) {
+      if (usedSlotIndices.has(s)) continue;
+      if (codexPlusImageCapsulePoolMatchesItem(poolEntry, imageSlots[s].item)) {
+        foundSlot = s;
+        break;
+      }
+    }
+    // Pass 1b：若 localPath 尚未同步到 DOM，按原生附件栏位次兜底匹配
+    if (foundSlot === null && Number.isInteger(poolEntry.orderIndex)) {
+      const candidate = poolEntry.orderIndex;
+      if (candidate >= 0 && candidate < imageSlots.length && !usedSlotIndices.has(candidate)) {
+        foundSlot = candidate;
+      }
+    }
+    if (foundSlot !== null) {
+      usedSlotIndices.add(foundSlot);
+      const item = imageSlots[foundSlot].item;
+      matchedImages.push({
+        number: num,
+        item,
+        filename: poolEntry.filename || codexPlusImageCapsuleBasename(item.path) || "",
+        path: codexPlusImageCapsuleItemKey(item),
+        refKey: poolEntry.refKey || "",
+      });
+    }
+  }
+
+  // Pass 2：若正文中出现了未在 poolByNum 找到、且非历史编号的 [Image #N]，按剩余未消费图片顺序补齐
+  for (const num of refs.ordered) {
+    if (matchedImages.some((m) => m.number === num)) continue;
+    if (historyNums.has(num)) continue;
+    const nextSlot = imageSlots.findIndex((_, s) => !usedSlotIndices.has(s));
+    if (nextSlot >= 0) {
+      usedSlotIndices.add(nextSlot);
+      const item = imageSlots[nextSlot].item;
+      matchedImages.push({
+        number: num,
+        item,
+        filename: codexPlusImageCapsuleBasename(item.path) || "",
+        path: codexPlusImageCapsuleItemKey(item),
+        refKey: "",
+      });
+    }
+  }
+
+  // Pass 3：检查剩余未消费的 input 图片项——
+  // 若属于曾确认插入过行内胶囊但后来被用户删除的托管图片则裁剪掉；否则原样保留（绝不误删非托管图片）。
+  const unmanagedRemaining = [];
+  for (let s = 0; s < imageSlots.length; s++) {
+    if (usedSlotIndices.has(s)) continue;
+    const slotItem = imageSlots[s].item;
+    const matchedDeletedChip = managedPool.find(
+      (entry) => entry.chipConfirmed && !refs.ordered.includes(entry.num) && codexPlusImageCapsulePoolMatchesItem(entry, slotItem),
+    );
+    if (matchedDeletedChip) continue;
+    unmanagedRemaining.push(slotItem);
+  }
+
+  // 重组 input：保留所有非图片项原相对顺序，并将重排后的图片项放回原图片区位置。
+  const finalImages = [...matchedImages.map((m) => m.item), ...unmanagedRemaining];
+  const nextInput = [];
+  let imagesInserted = false;
+  const firstImagePos = imageSlots.length ? imageSlots[0].idx : -1;
+  for (let i = 0; i < normalizedInput.length; i++) {
+    if (i === firstImagePos) {
+      nextInput.push(...finalImages);
+      imagesInserted = true;
+    }
+    if (!codexPlusImageCapsuleIsImageInputItem(normalizedInput[i])) {
+      nextInput.push(normalizedInput[i]);
+    }
+  }
+  if (!imagesInserted && finalImages.length) {
+    nextInput.push(...finalImages);
+  }
+
+  // 决定是否需要注入映射说明：
+  // 只要正文中引用了 [Image #N]（包含引用本轮或较早轮次），且本轮尚未注入过映射，就注入明确的一对一映射表。
+  const referencedHistory = historyList.filter((h) => refs.ordered.includes(h.number) && !matchedImages.some((m) => m.number === h.number));
+  const shouldInjectMap = !alreadyHasMap && (matchedImages.length > 0 || referencedHistory.length > 0);
+  if (shouldInjectMap) {
+    const mapBody = codexPlusImageCapsuleBuildMapBlock({
+      currentImages: matchedImages,
+      historyImages: referencedHistory.length ? historyList : [],
+    });
+    if (mapBody) {
+      let lastText = "";
+      for (const item of nextInput) {
+        if (item?.type === "text" && typeof item.text === "string") lastText = item.text;
+      }
+      const mapText = lastText.endsWith("\n") ? mapBody : `\n${mapBody}`;
+      nextInput.push({ type: "text", text: mapText, text_elements: [] });
+    }
+  }
+
+  return {
+    params: { ...params, input: nextInput },
+    matchedImages,
+  };
+}
+
+function codexPlusImageCapsuleFindComposerController(editor) {
+  if (!editor) return null;
+  for (let el = editor; el; el = el.parentElement) {
+    const key = Object.keys(el).find((k) => k.startsWith("__reactFiber$"));
+    if (!key) continue;
+    for (let fiber = el[key], depth = 0; fiber && depth < 45; fiber = fiber.return, depth++) {
+      const ctrl = fiber.memoizedProps?.composerController;
+      if (ctrl?.view?.dom === editor) return ctrl;
+    }
+    break;
+  }
+  return null;
+}
+
+function codexPlusImageCapsuleReadTileMeta(tileEl, orderIndex) {
+  const img = tileEl.querySelector(":scope > .composer-attachment-surface img") || tileEl.querySelector("img");
+  const domSrc = img?.currentSrc || img?.getAttribute("src") || "";
+  const domName = tileEl.getAttribute("aria-label") || img?.getAttribute("alt") || "image.png";
+  const domTargetId = tileEl.getAttribute("data-attachment-transition-target") || tileEl.id || "";
+  const domLocalPath = tileEl.getAttribute("data-local-path") || "";
+
+  let refKey = "";
+  let localPath = domLocalPath;
+  let src = domSrc;
+  let downloadSrc = "";
+  let filename = domName;
+  let onRemove = null;
+
+  const fiberKey = Object.keys(tileEl).find((k) => k.startsWith("__reactFiber$"));
+  if (fiberKey) {
+    for (let f = tileEl[fiberKey], depth = 0; f && depth < 14; f = f.return, depth++) {
+      const props = f.memoizedProps;
+      if (!props || typeof props !== "object") continue;
+      if (props.variant === "composer" && ("referenceKey" in props || "onRemove" in props || "previewItems" in props)) {
+        if (typeof props.referenceKey === "string" && props.referenceKey) refKey = props.referenceKey;
+        if (typeof props.src === "string" && props.src) src = props.src;
+        if (typeof props.filename === "string" && props.filename) filename = props.filename;
+        if (typeof props.onRemove === "function") onRemove = props.onRemove;
+        const pItems = Array.isArray(props.previewItems) ? props.previewItems : null;
+        const pIdx = Number.isInteger(props.previewIndex) ? props.previewIndex : 0;
+        const pItem = pItems?.[pIdx];
+        if (pItem && typeof pItem === "object") {
+          if (!refKey && typeof pItem.attachmentId === "string" && pItem.attachmentId) refKey = pItem.attachmentId;
+          if (typeof pItem.attachmentSrc === "string" && pItem.attachmentSrc && !/^data:|^blob:/i.test(pItem.attachmentSrc)) {
+            localPath = pItem.attachmentSrc;
+          }
+          if (typeof pItem.downloadSrc === "string" && pItem.downloadSrc) downloadSrc = pItem.downloadSrc;
+          if (!filename && typeof pItem.title === "string" && pItem.title) filename = pItem.title;
+        }
+        break;
+      }
+    }
+  }
+
+  if (!refKey) {
+    refKey = domTargetId || `dom:${orderIndex}:${domSrc.slice(0, 48)}`;
+  }
+  return { refKey, localPath, src, downloadSrc, filename, onRemove, tileEl, orderIndex };
+}
+
+function codexPlusImageCapsuleRemoveNativeTile(meta) {
+  if (!meta) return;
+  if (typeof meta.onRemove === "function") {
+    try {
+      meta.onRemove();
+      return;
+    } catch {}
+  }
+  const tile = meta.tileEl;
+  if (!tile?.isConnected) return;
+  const btn =
+    tile.querySelector('button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="Delete"]')
+    || tile.querySelector("button");
+  btn?.click?.();
+}
+
+function codexPlusImageCapsuleInsertNode(ctrl, nodeKey, filename) {
+  if (!ctrl?.view?.state?.schema?.nodes?.attachmentReference) return false;
+  const { view } = ctrl;
+  if (!view.editable || view.composing) return false;
+
+  // 优先走 Codex 原生 insertAttachmentReference（带空格与光标推进处理）
+  if (typeof ctrl.insertAttachmentReference === "function") {
+    try {
+      if (ctrl.insertAttachmentReference(nodeKey, filename)) return true;
+    } catch {}
+  }
+
+  // 若拖拽或点“+ 添加文件”导致编辑器短暂失焦，isInputActive 为 false 时直接发 ProseMirror 事务插入。
+  try {
+    const { state } = view;
+    if (state.selection.$from.parent.type.spec.code) return false;
+    const nodeType = state.schema.nodes.attachmentReference;
+    const node = nodeType.create({ key: nodeKey, filename, colorIndex: 0 });
+    let tr = state.tr.replaceSelectionWith(node, false);
+    const beforePos = tr.selection.from - node.nodeSize;
+    const textBefore = tr.doc.resolve(beforePos).nodeBefore?.textContent ?? "";
+    if (/\S$/.test(textBefore)) {
+      tr = tr.insert(beforePos, state.schema.text(" "));
+    }
+    tr = tr.insertText(" ");
+    view.dispatch(tr.scrollIntoView());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function codexPlusImageCapsuleCollectDocChips(view) {
+  const chips = [];
+  if (!view?.state?.doc) return chips;
+  view.state.doc.descendants((node, pos) => {
+    if (node.type?.name !== "attachmentReference") return;
+    const key = String(node.attrs?.key || "");
+    if (!key.startsWith(codexPlusImageCapsuleNodeKeyPrefix)) return;
+    const refKey = key.slice(codexPlusImageCapsuleNodeKeyPrefix.length);
+    const fnMatch = codexPlusImageCapsuleNodeFileRe.exec(String(node.attrs?.filename || ""));
+    const num = fnMatch ? Number.parseInt(fnMatch[1], 10) : 0;
+    chips.push({ pos, nodeKey: key, refKey, num, node });
+  });
+  return chips;
+}
+
+function codexPlusImageCapsuleGetConvId(composerRoot) {
+  const raw = String(
+    composerRoot?.querySelector?.("[data-above-composer-conversation-id]")
+      ?.getAttribute?.("data-above-composer-conversation-id") || "",
+  ).trim();
+  if (raw) return raw;
+  if (composerRoot?.getAttribute?.("data-composer-placement") === "home") return "home";
+  return "";
+}
+
+function codexPlusImageCapsuleIsVisibleEl(el) {
+  if (!el || !el.isConnected) return false;
+  const r = el.getBoundingClientRect?.();
+  if (!r || r.width <= 0 || r.height <= 0) return false;
+  try {
+    return getComputedStyle(el).visibility === "visible";
+  } catch {
+    return true;
+  }
+}
+
+function codexPlusImageCapsuleFindThreadScroller(composerRoot, convId) {
+  if (!composerRoot) return null;
+  if (composerRoot.getAttribute?.("data-composer-placement") === "home" || /^(?:local:)?client-new-thread:/i.test(convId)) {
+    return null;
+  }
+  const direct = composerRoot.closest?.(".thread-scroll-container");
+  if (direct) return codexPlusImageCapsuleIsVisibleEl(direct) ? direct : null;
+  const tabController = composerRoot.closest?.("[data-app-shell-tab-panel-controller]") || null;
+  for (let scope = composerRoot.parentElement; scope; scope = scope.parentElement) {
+    const otherVisibleComposer = [...(scope.querySelectorAll?.("[data-codex-composer-root]") || [])]
+      .some((node) => node !== composerRoot && codexPlusImageCapsuleIsVisibleEl(node));
+    if (otherVisibleComposer) break;
+    const scrollers = [...(scope.querySelectorAll?.(".thread-scroll-container") || [])]
+      .filter((el) =>
+        codexPlusImageCapsuleIsVisibleEl(el)
+        && (el.closest?.("[data-app-shell-tab-panel-controller]") || null) === tabController,
+      );
+    if (scrollers.length === 1) return scrollers[0];
+    if (scrollers.length > 1) return null;
+    if (tabController && scope === tabController) break;
+  }
+  return null;
+}
+
+function codexPlusImageCapsuleScanHistoryMaxNumber(composerRoot, convId) {
+  let max = 0;
+  const scroller = codexPlusImageCapsuleFindThreadScroller(composerRoot, convId);
+  if (!scroller) return 0;
+  for (const bubble of scroller.querySelectorAll("[data-user-message-bubble]")) {
+    const nums = codexPlusImageCapsuleExtractImageNumbers(bubble.textContent || "");
+    for (const n of nums.ordered) {
+      if (n > max) max = n;
+    }
+    for (const chip of bubble.querySelectorAll(`[${codexPlusImageCapsuleChipAttr}]`)) {
+      const n = Number.parseInt(chip.getAttribute(codexPlusImageCapsuleChipAttr) || "", 10);
+      if (Number.isInteger(n) && n > max) max = n;
+    }
+  }
+  return max;
+}
+
+// 导出纯函数供单元测试直接验证；在 Codex 渲染进程中挂到 codexPlus.extension。
+if (typeof globalThis !== "undefined") {
+  globalThis.__codexPlusImageCapsuleCore = {
+    codexPlusImageCapsuleMapMarker,
+    codexPlusImageCapsuleNormalizeTextAndElements,
+    codexPlusImageCapsuleExtractImageNumbers,
+    codexPlusImageCapsuleBuildMapBlock,
+    codexPlusImageCapsuleStripMapLines,
+    codexPlusImageCapsuleSyncTurnParams,
+    codexPlusImageCapsuleInsertNode,
+    codexPlusImageCapsuleCollectDocChips,
+  };
+}
+
+if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function") {
+  codexPlus.extension((ctx) => {
+    const rootSelector = "[data-codex-composer-root]";
+    const rowSelector = "[data-composer-attachments-row]";
+    const tileSelector = '.composer-attachment-surface[class~="group/composer-attachment"]';
+    const fallbackScope = `${rootSelector} [data-composer-attachments] ${rowSelector} ${tileSelector}[${codexPlusImageCapsuleFallbackAttr}]`;
+
+    // 每个输入框的实时状态；外加按 conversationId 保存的跨轮历史编号与最近提交快照（应对发送瞬间清空 DOM）。
+    const composerStates = new WeakMap();
+    const activeComposers = new Set();
+    const historyByConv = new Map(); // convId -> Map<num, { number, filename, path, src }>
+    const recentPoolsByConv = new Map(); // convId -> { savedAt, entries: [...] }
+    const sentTurnMapsByConv = new Map(); // convId -> Array<Map<num, { number, filename, path, src }>>
+    const editedPlainNodes = new Map();
+    const fallbackMarked = new Set();
+
+    let hoverPopup = null;
+    let hoverOwner = null;
+
+    const style = document.createElement("style");
+    style.id = codexPlusImageCapsuleStyleId;
+    style.setAttribute("data-codex-plus-ext", "image-capsule");
+    style.textContent = `
+      [${codexPlusImageCapsuleHiddenAttr}="true"] {
+        display: none !important;
+      }
+      .rich-text-user-turn > :has(+ [${codexPlusImageCapsuleHiddenAttr}="true"]) {
+        margin-bottom: 0 !important;
+        margin-block-end: 0 !important;
+      }
+      [${codexPlusImageCapsuleTileHiddenAttr}="true"] {
+        display: none !important;
+      }
+      [data-composer-attachments][${codexPlusImageCapsuleLaneCollapsedAttr}="true"] {
+        padding: var(--padding-composer-empty-attachments, 8px 8px 6px) !important;
+        min-block-size: 0 !important;
+      }
+      [data-composer-attachments][${codexPlusImageCapsuleLaneCollapsedAttr}="true"] > [data-composer-attachments-scroll-container] {
+        display: none !important;
+      }
+      /* ProseMirror 内联图片胶囊（参考 agy-max，纯伪元素渲染不改动 NodeView 子节点） */
+      .ProseMirror [${codexPlusImageCapsuleChipAttr}],
+      .codex-plus-sent-img-chip {
+        display: inline-flex !important;
+        align-items: center !important;
+        gap: 5px !important;
+        height: 22px !important;
+        padding: 0 7px 0 3px !important;
+        margin: 0 2px !important;
+        vertical-align: -4px !important;
+        box-sizing: border-box !important;
+        border: 1px solid var(--color-token-border-default, var(--wb-border, color-mix(in srgb, currentColor 16%, transparent))) !important;
+        border-radius: 6px !important;
+        background: var(--color-surface-secondary, var(--wb-surface-secondary, color-mix(in srgb, currentColor 5%, transparent))) !important;
+        color: var(--wb-text-primary, inherit) !important;
+        font-size: 12px !important;
+        font-weight: 500 !important;
+        line-height: 1 !important;
+        text-decoration: none !important;
+        white-space: nowrap !important;
+        cursor: pointer !important;
+        user-select: none !important;
+      }
+      .ProseMirror [${codexPlusImageCapsuleChipAttr}]:hover,
+      .codex-plus-sent-img-chip:hover {
+        border-color: var(--wb-border-hover, color-mix(in srgb, currentColor 28%, transparent)) !important;
+        background: color-mix(in srgb, var(--color-surface-secondary, #f5f5f5) 85%, currentColor 5%) !important;
+      }
+      .ProseMirror [${codexPlusImageCapsuleChipAttr}] > * {
+        display: none !important;
+      }
+      .ProseMirror [${codexPlusImageCapsuleChipAttr}]::before,
+      .codex-plus-sent-img-chip::before {
+        content: "";
+        display: inline-block;
+        width: 16px;
+        height: 16px;
+        flex: none;
+        border-radius: 3px;
+        background-color: color-mix(in srgb, currentColor 10%, transparent);
+        background-image: var(--codex-plus-thumb, none);
+        background-position: center;
+        background-size: cover;
+        background-repeat: no-repeat;
+      }
+      .ProseMirror [${codexPlusImageCapsuleChipAttr}]::after,
+      .codex-plus-sent-img-chip::after {
+        content: attr(${codexPlusImageCapsuleChipLabelAttr});
+        white-space: nowrap;
+        pointer-events: none;
+      }
+      /* 悬停大图预览浮层 */
+      .codex-plus-img-hover {
+        position: fixed;
+        z-index: 99999;
+        pointer-events: none;
+        padding: 6px;
+        border-radius: 10px;
+        border: 1px solid var(--color-token-border-default, rgba(128, 128, 128, 0.2));
+        background: var(--color-surface-elevated, var(--wb-surface-primary, #fff));
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
+        max-width: 280px;
+      }
+      .codex-plus-img-hover img {
+        display: block;
+        max-width: 264px;
+        max-height: 200px;
+        border-radius: 6px;
+        object-fit: contain;
+        background: var(--color-surface-secondary, #f5f5f5);
+      }
+      .codex-plus-img-hover-cap {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 5px;
+        font-size: 11px;
+        color: var(--wb-text-secondary, #666);
+      }
+      .codex-plus-img-hover-num {
+        font-weight: 600;
+        color: var(--wb-text-primary, inherit);
+        white-space: nowrap;
+      }
+      .codex-plus-img-hover-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      /* 兜底紧凑胶囊样式（用于尚在上传或无 ProseMirror 时） */
+      ${fallbackScope} {
+        inline-size: auto;
+        block-size: 24px;
+        min-inline-size: 0;
+        box-sizing: border-box;
+        align-items: center;
+        padding-inline: 24px 8px;
+        border: 1px solid var(--color-token-border-default, var(--wb-border, color-mix(in srgb, currentColor 16%, transparent)));
+        border-radius: 6px;
+        background: var(--color-surface-secondary, var(--wb-surface-secondary, color-mix(in srgb, currentColor 5%, transparent)));
+      }
+      ${fallbackScope} > .composer-attachment-surface {
+        inset: 3px auto 3px 4px;
+        inset-inline-start: 4px;
+        inset-inline-end: auto;
+        inline-size: 16px;
+        block-size: 16px;
+        border-radius: 3px;
+      }
+      ${fallbackScope}::after {
+        content: attr(${codexPlusImageCapsuleFallbackAttr}) / "";
+        white-space: nowrap;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1;
+        pointer-events: none;
+      }
+    `;
+
+    function getConvHistory(convId) {
+      let map = historyByConv.get(convId);
+      if (!map) {
+        map = new Map();
+        historyByConv.set(convId, map);
+      }
+      return map;
+    }
+
+    let nextComposerUid = 1;
+
+    function getComposerState(composerRoot) {
+      let st = composerStates.get(composerRoot);
+      if (!st) {
+        st = {
+          uid: `c_${nextComposerUid++}`,
+          root: composerRoot,
+          convId: codexPlusImageCapsuleGetConvId(composerRoot),
+          pool: new Map(), // refKey -> { refKey, num, localPath, src, downloadSrc, filename, onRemove, tileEl, orderIndex, chipConfirmed }
+          nextNum: 0,
+          syncing: false,
+          lastHadTiles: false,
+          updatedAt: 0,
+        };
+        composerStates.set(composerRoot, st);
+        activeComposers.add(st);
+      }
+      return st;
+    }
+
+    function hideHoverPreview() {
+      if (hoverPopup) {
+        hoverPopup.remove();
+        hoverPopup = null;
+      }
+      hoverOwner = null;
+    }
+
+    function showHoverPreview(anchorEl, { src, label, filename }) {
+      if (!src || !anchorEl?.isConnected) {
+        hideHoverPreview();
+        return;
+      }
+      if (hoverOwner === anchorEl && hoverPopup?.isConnected) return;
+      hideHoverPreview();
+      const rect = anchorEl.getBoundingClientRect();
+      if (!rect.width && !rect.height) return;
+      const vw = window.innerWidth || 1200;
+      const placeBelow = rect.top < 230;
+      const centerX = Math.max(148, Math.min(vw - 148, rect.left + rect.width / 2));
+
+      const popup = document.createElement("div");
+      popup.className = "codex-plus-img-hover";
+      popup.setAttribute("data-codex-plus-ext", "image-capsule");
+      popup.style.left = `${Math.round(centerX)}px`;
+      if (placeBelow) {
+        popup.style.top = `${Math.round(rect.bottom + 8)}px`;
+        popup.style.transform = "translateX(-50%)";
+      } else {
+        popup.style.top = `${Math.round(rect.top - 8)}px`;
+        popup.style.transform = "translate(-50%, -100%)";
+      }
+
+      const img = document.createElement("img");
+      img.src = src;
+      img.alt = label;
+      popup.appendChild(img);
+
+      const cap = document.createElement("div");
+      cap.className = "codex-plus-img-hover-cap";
+      const numSpan = document.createElement("span");
+      numSpan.className = "codex-plus-img-hover-num";
+      numSpan.textContent = label;
+      cap.appendChild(numSpan);
+      if (filename) {
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "codex-plus-img-hover-name";
+        nameSpan.textContent = filename;
+        cap.appendChild(nameSpan);
+      }
+      popup.appendChild(cap);
+      document.body.appendChild(popup);
+      hoverPopup = popup;
+      hoverOwner = anchorEl;
+    }
+
+    function snapshotPoolForRequest(st) {
+      if (!st?.pool?.size) return;
+      const key = st.convId || st.uid;
+      st.updatedAt = Date.now();
+      recentPoolsByConv.set(key, {
+        savedAt: st.updatedAt,
+        convId: st.convId,
+        visible: codexPlusImageCapsuleIsVisibleEl(st.root),
+        entries: [...st.pool.values()].map((e) => ({
+          refKey: e.refKey,
+          num: e.num,
+          localPath: e.localPath,
+          src: e.src,
+          downloadSrc: e.downloadSrc,
+          filename: e.filename,
+          orderIndex: e.orderIndex,
+          chipConfirmed: e.chipConfirmed,
+        })),
+      });
+    }
+
+    function syncComposer(composerRoot, nextFallbackSet) {
+      const st = getComposerState(composerRoot);
+      const convId = codexPlusImageCapsuleGetConvId(composerRoot);
+      if (convId !== st.convId) {
+        st.convId = convId;
+        st.pool.clear();
+        st.nextNum = 0;
+      }
+
+      const editor = composerRoot.querySelector('.ProseMirror[data-codex-composer][contenteditable="true"]');
+      const ctrl = editor ? codexPlusImageCapsuleFindComposerController(editor) : null;
+      const view = ctrl?.view || null;
+      const canInline = Boolean(view?.state?.schema?.nodes?.attachmentReference);
+      const zh = codexPlusImageCapsuleIsZh();
+
+      const lane = composerRoot.querySelector("[data-composer-attachments]");
+      const row = lane?.querySelector(rowSelector) || null;
+      const rawTiles = row
+        ? [...row.querySelectorAll(tileSelector)].filter(
+            (el) => el.closest(rootSelector) === composerRoot && !el.closest('[contenteditable="true"], [hidden], [inert]'),
+          )
+        : [];
+
+      const readyTiles = [];
+      let orderIndex = 0;
+      for (const el of rawTiles) {
+        const hasImg = Boolean(el.querySelector(":scope > .composer-attachment-surface img"));
+        const loading = Boolean(el.querySelector('[role="progressbar"]'));
+        if (!hasImg || loading) continue;
+        readyTiles.push(codexPlusImageCapsuleReadTileMeta(el, orderIndex++));
+      }
+
+      // 兜底：无 ProseMirror attachmentReference 能力时，仅做紧凑胶囊美化
+      if (!canInline) {
+        let idx = 0;
+        for (const meta of readyTiles) {
+          meta.tileEl.removeAttribute(codexPlusImageCapsuleTileHiddenAttr);
+          const label = codexPlusImageCapsuleFormatLabel(++idx, zh);
+          if (meta.tileEl.getAttribute(codexPlusImageCapsuleFallbackAttr) !== label) {
+            meta.tileEl.setAttribute(codexPlusImageCapsuleFallbackAttr, label);
+          }
+          nextFallbackSet.add(meta.tileEl);
+        }
+        lane?.removeAttribute(codexPlusImageCapsuleLaneCollapsedAttr);
+        return;
+      }
+
+      if (st.syncing) return;
+      st.syncing = true;
+      try {
+        const docChips = codexPlusImageCapsuleCollectDocChips(view);
+        const docChipByRef = new Map();
+        for (const ch of docChips) {
+          if (!docChipByRef.has(ch.refKey)) docChipByRef.set(ch.refKey, ch);
+        }
+
+        const isNewThread = !convId || convId === "home" || /^(?:local:)?client-new-thread:/i.test(convId);
+        const histMap = isNewThread ? null : getConvHistory(convId);
+        const historyMax = isNewThread ? 0 : codexPlusImageCapsuleScanHistoryMaxNumber(composerRoot, convId);
+        if (readyTiles.length === 0 && docChips.length === 0 && st.pool.size === 0 && historyMax === 0 && (!histMap || histMap.size === 0)) {
+          st.nextNum = 0;
+        }
+        let maxNum = Math.max(st.nextNum, historyMax);
+        if (histMap) {
+          for (const n of histMap.keys()) if (n > maxNum) maxNum = n;
+        }
+        for (const e of st.pool.values()) if (e.num > maxNum) maxNum = e.num;
+        for (const ch of docChips) if (ch.num > maxNum) maxNum = ch.num;
+
+        const liveRefKeys = new Set();
+        const newlyAdded = [];
+
+        for (const meta of readyTiles) {
+          liveRefKeys.add(meta.refKey);
+          let entry = st.pool.get(meta.refKey);
+          if (!entry) {
+            const existingDocChip = docChipByRef.get(meta.refKey);
+            const num = existingDocChip?.num > 0 ? existingDocChip.num : ++maxNum;
+            if (num > maxNum) maxNum = num;
+            entry = {
+              ...meta,
+              num,
+              chipConfirmed: Boolean(existingDocChip),
+            };
+            st.pool.set(meta.refKey, entry);
+            if (!existingDocChip) newlyAdded.push(entry);
+          } else {
+            entry.localPath = meta.localPath || entry.localPath;
+            entry.src = meta.src || entry.src;
+            entry.downloadSrc = meta.downloadSrc || entry.downloadSrc;
+            entry.filename = meta.filename || entry.filename;
+            entry.onRemove = meta.onRemove || entry.onRemove;
+            entry.tileEl = meta.tileEl;
+            entry.orderIndex = meta.orderIndex;
+            if (docChipByRef.has(meta.refKey)) entry.chipConfirmed = true;
+          }
+        }
+        st.nextNum = maxNum;
+
+        // 1. 新粘贴/添加的图片：立刻在光标处插入原生 attachmentReference 行内胶囊
+        for (const entry of newlyAdded) {
+          const nodeKey = `${codexPlusImageCapsuleNodeKeyPrefix}${entry.refKey}`;
+          if (codexPlusImageCapsuleInsertNode(ctrl, nodeKey, `Image #${entry.num}`)) {
+            entry.chipConfirmed = true;
+          }
+        }
+
+        // 重新读取插入后的文档芯片，确保状态与 DOM 100% 同步
+        const updatedChips = codexPlusImageCapsuleCollectDocChips(view);
+        const updatedRefSet = new Set(updatedChips.map((c) => c.refKey));
+
+        // 2. 双向同步删除：
+        // (a) 用户在编辑器里退格删掉了曾经确认插入的胶囊 -> 同步移除底层 Codex 图片附件
+        for (const [refKey, entry] of [...st.pool.entries()]) {
+          if (liveRefKeys.has(refKey) && entry.chipConfirmed && !updatedRefSet.has(refKey)) {
+            st.pool.delete(refKey);
+            codexPlusImageCapsuleRemoveNativeTile(entry);
+            liveRefKeys.delete(refKey);
+          }
+        }
+        // (b) 用户在预览弹窗或其他入口移除了底层附件 -> 同步删掉编辑器里对应的残留胶囊
+        const editorHasText = Boolean(editor.textContent?.trim());
+        for (const [refKey, entry] of [...st.pool.entries()]) {
+          if (!liveRefKeys.has(refKey)) {
+            // 若附件与正文一起清空，通常是刚点发送，先留快照给 codex/request 消费
+            if (st.lastHadTiles && !editorHasText) {
+              snapshotPoolForRequest(st);
+            }
+            if (updatedRefSet.has(refKey)) {
+              try {
+                ctrl.removeAttachmentReferences?.(`${codexPlusImageCapsuleNodeKeyPrefix}${refKey}`);
+              } catch {}
+            }
+            st.pool.delete(refKey);
+          }
+        }
+        // 清理草稿中无对应附件的孤立胶囊（如切换草稿或取消上传）
+        for (const ch of updatedChips) {
+          if (!liveRefKeys.has(ch.refKey) && !st.pool.has(ch.refKey)) {
+            try {
+              ctrl.removeAttachmentReferences?.(ch.nodeKey);
+            } catch {}
+          }
+        }
+
+        st.lastHadTiles = liveRefKeys.size > 0;
+        if (st.pool.size > 0) snapshotPoolForRequest(st);
+
+        // 3. 给编辑器里的每个行内胶囊挂上缩略图与展示标签（仅写属性与 CSS 变量，不改 ProseMirror 子节点）
+        const finalChips = codexPlusImageCapsuleCollectDocChips(view);
+        const confirmedInDoc = new Set();
+        for (const ch of finalChips) {
+          const entry = st.pool.get(ch.refKey);
+          if (!entry) continue;
+          entry.chipConfirmed = true;
+          confirmedInDoc.add(ch.refKey);
+          const dom = view.nodeDOM?.(ch.pos);
+          if (!dom || dom.nodeType !== 1) continue;
+          const label = codexPlusImageCapsuleFormatLabel(entry.num, zh);
+          if (dom.getAttribute(codexPlusImageCapsuleChipAttr) !== String(entry.num)) {
+            dom.setAttribute(codexPlusImageCapsuleChipAttr, String(entry.num));
+          }
+          if (dom.getAttribute(codexPlusImageCapsuleChipLabelAttr) !== label) {
+            dom.setAttribute(codexPlusImageCapsuleChipLabelAttr, label);
+          }
+          if (dom.getAttribute(codexPlusImageCapsuleChipKeyAttr) !== entry.refKey) {
+            dom.setAttribute(codexPlusImageCapsuleChipKeyAttr, entry.refKey);
+          }
+          const thumbCss = codexPlusImageCapsuleCssUrl(entry.src);
+          if (thumbCss && dom.style.getPropertyValue("--codex-plus-thumb") !== thumbCss) {
+            dom.style.setProperty("--codex-plus-thumb", thumbCss);
+          }
+        }
+
+        // 4. 仅隐藏已确认在编辑器中呈现行内胶囊的原生顶部图片卡片；未确认的保留紧凑胶囊兜底
+        let fallbackIdx = 0;
+        for (const meta of readyTiles) {
+          if (confirmedInDoc.has(meta.refKey)) {
+            meta.tileEl.setAttribute(codexPlusImageCapsuleTileHiddenAttr, "true");
+            meta.tileEl.removeAttribute(codexPlusImageCapsuleFallbackAttr);
+          } else {
+            meta.tileEl.removeAttribute(codexPlusImageCapsuleTileHiddenAttr);
+            const label = codexPlusImageCapsuleFormatLabel(++fallbackIdx, zh);
+            if (meta.tileEl.getAttribute(codexPlusImageCapsuleFallbackAttr) !== label) {
+              meta.tileEl.setAttribute(codexPlusImageCapsuleFallbackAttr, label);
+            }
+            nextFallbackSet.add(meta.tileEl);
+          }
+        }
+
+        // 若顶部附件栏里所有可见子项都已转为行内胶囊，则折叠回空附件留白（保留 PDF 等非图片附件）
+        if (lane && row) {
+          const hasVisibleRowChild = [...row.children].some((child) => {
+            if (child.getAttribute(codexPlusImageCapsuleTileHiddenAttr) === "true") return false;
+            if (child.children.length === 1 && child.firstElementChild?.getAttribute(codexPlusImageCapsuleTileHiddenAttr) === "true") {
+              return false;
+            }
+            return true;
+          });
+          if (!hasVisibleRowChild && confirmedInDoc.size > 0) {
+            lane.setAttribute(codexPlusImageCapsuleLaneCollapsedAttr, "true");
+          } else {
+            lane.removeAttribute(codexPlusImageCapsuleLaneCollapsedAttr);
+          }
+        }
+      } finally {
+        st.syncing = false;
+      }
+    }
+
+    /** 清理已发送气泡和重新编辑输入框里的隐藏映射段，并把已发气泡中的 [Image #N] 渲染为行内胶囊。 */
+    function enhanceSentBubbles() {
+      const zh = codexPlusImageCapsuleIsZh();
+
+      // 1. 清理“重新编辑已发消息”时编辑器里的隐藏映射块
+      for (const editEl of document.querySelectorAll('form [data-codex-escape-boundary] [contenteditable="true"]')) {
+        if (!editEl.closest(".thread-scroll-container") || !editEl.textContent?.includes(codexPlusImageCapsuleMapMarker)) continue;
+        const ctrl = codexPlusImageCapsuleFindComposerController(editEl);
+        const view = ctrl?.view;
+        if (!view) continue;
+        const { doc } = view.state;
+        let pos = doc.content.size;
+        for (let i = doc.childCount - 1; i >= 0; i--) {
+          const block = doc.child(i);
+          pos -= block.nodeSize;
+          if (!block.isTextblock) continue;
+          const txt = block.textContent || "";
+          if (txt.includes(codexPlusImageCapsuleMapMarker)) {
+            const cleaned = codexPlusImageCapsuleStripMapLines(txt);
+            if (!cleaned.trim()) {
+              view.dispatch(view.state.tr.delete(pos, pos + block.nodeSize).setMeta("addToHistory", false));
+            }
+            break;
+          }
+        }
+      }
+
+      // 2. 隐藏已发用户气泡中的 [[codex-max-image-map]] 段落，并把 [Image #N] 渲染成胶囊
+      const hiddenNow = new Set();
+      for (const bubble of document.querySelectorAll("[data-user-message-bubble]")) {
+        for (const p of bubble.querySelectorAll("p")) {
+          if (p.closest("pre, code, blockquote") || p.querySelector("code, img, a, button")) continue;
+          const txt = (p.textContent || "").trim();
+          if (txt.startsWith(codexPlusImageCapsuleMapMarker)) {
+            p.setAttribute(codexPlusImageCapsuleHiddenAttr, "true");
+            hiddenNow.add(p);
+            const prev = p.previousElementSibling;
+            if (prev?.getAttribute?.("data-markdown-copy") === "blank-lines") {
+              prev.setAttribute(codexPlusImageCapsuleHiddenAttr, "true");
+              hiddenNow.add(prev);
+            }
+          }
+        }
+
+        // 纯文本气泡兜底隐藏
+        if (!bubble.querySelector("p, pre, code")) {
+          for (const node of [...bubble.childNodes]) {
+            if (node.nodeType !== 3) continue;
+            const prevEdit = editedPlainNodes.get(node);
+            if (prevEdit && node.nodeValue === prevEdit.cleaned) continue;
+            const original = node.nodeValue || "";
+            if (!original.includes(codexPlusImageCapsuleMapMarker)) continue;
+            const cleaned = codexPlusImageCapsuleStripMapLines(original);
+            editedPlainNodes.set(node, { original, cleaned });
+            node.nodeValue = cleaned;
+          }
+        }
+
+        // 把已发用户气泡里的 [Image #N] 渲染为紧凑胶囊，并关联同条消息的缩略图（点击调用原生放大）
+        const turnContainer = bubble.parentElement;
+        const turnTiles = turnContainer
+          ? [...turnContainer.querySelectorAll(".composer-attachment-surface")].filter(
+              (el) => !bubble.contains(el) && el.querySelector("img") && !el.parentElement?.classList?.contains("composer-attachment-surface"),
+            )
+          : [];
+        const refs = codexPlusImageCapsuleExtractImageNumbers(bubble.textContent || "");
+        if (!refs.ordered.length) continue;
+
+        // 建立 number -> 原生缩略图 tile 的映射（按出现顺序一一对应本条消息里的图片）
+        const numToTile = new Map();
+        const usedTiles = new Set();
+        for (const num of refs.ordered) {
+          const nextTile = turnTiles.find((t) => !usedTiles.has(t));
+          if (nextTile) {
+            usedTiles.add(nextTile);
+            numToTile.set(num, nextTile);
+          }
+        }
+
+        // 替换纯文本节点里的 [Image #N] 为行内胶囊 span
+        const walker = document.createTreeWalker(bubble, 4);
+        const textNodes = [];
+        while (walker.nextNode()) {
+          const tn = walker.currentNode;
+          const parent = tn.parentElement;
+          if (!parent || parent.closest("pre, code, .codex-plus-sent-img-chip") || parent.getAttribute(codexPlusImageCapsuleHiddenAttr) === "true") continue;
+          if (tn.nodeValue && /\[Image #\d+\]/.test(tn.nodeValue)) textNodes.push(tn);
+        }
+        for (const tn of textNodes) {
+          const raw = tn.nodeValue || "";
+          codexPlusImageCapsuleRefRe.lastIndex = 0;
+          let last = 0;
+          let m;
+          const frag = document.createDocumentFragment();
+          let changed = false;
+          while ((m = codexPlusImageCapsuleRefRe.exec(raw)) !== null) {
+            changed = true;
+            if (m.index > last) frag.appendChild(document.createTextNode(raw.slice(last, m.index)));
+            const num = Number.parseInt(m[1], 10);
+            const chip = document.createElement("span");
+            chip.className = "codex-plus-sent-img-chip";
+            chip.setAttribute("data-codex-plus-ext", "image-capsule");
+            chip.setAttribute(codexPlusImageCapsuleChipAttr, String(num));
+            chip.setAttribute(codexPlusImageCapsuleChipLabelAttr, codexPlusImageCapsuleFormatLabel(num, zh));
+            chip.setAttribute("role", "button");
+            chip.setAttribute("tabindex", "0");
+            const linkedTile = numToTile.get(num);
+            const linkedImg = linkedTile?.querySelector("img");
+            const imgSrc = linkedImg?.currentSrc || linkedImg?.getAttribute("src") || "";
+            if (imgSrc) {
+              chip.style.setProperty("--codex-plus-thumb", codexPlusImageCapsuleCssUrl(imgSrc));
+              chip.dataset.codexPlusThumbSrc = imgSrc;
+              chip.dataset.codexPlusThumbName = linkedTile?.getAttribute("aria-label") || linkedImg?.getAttribute("alt") || "";
+            }
+            if (linkedTile) {
+              chip._codexPlusLinkedTile = linkedTile;
+            }
+            frag.appendChild(chip);
+            last = m.index + m[0].length;
+          }
+          if (changed) {
+            if (last < raw.length) frag.appendChild(document.createTextNode(raw.slice(last)));
+            tn.parentNode?.replaceChild(frag, tn);
+          }
+        }
+
+        // 若本条消息里每个原生图片缩略图都已对应到气泡里的行内胶囊，则隐藏重复的大缩略图卡片
+        if (turnTiles.length > 0 && usedTiles.size === turnTiles.length) {
+          for (const tile of turnTiles) {
+            tile.setAttribute(codexPlusImageCapsuleTileHiddenAttr, "true");
+          }
+        }
+      }
+
+      for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleHiddenAttr}="true"]`)) {
+        if (!hiddenNow.has(el)) el.removeAttribute(codexPlusImageCapsuleHiddenAttr);
+      }
+    }
+
+    function resolvePoolForOutgoingRequest(params) {
+      const convId = String(params?.threadId || params?.conversationId || "").trim();
+      const inputImages = (Array.isArray(params?.input) ? params.input : []).filter(codexPlusImageCapsuleIsImageInputItem);
+      const inputText = (Array.isArray(params?.input) ? params.input : [])
+        .filter((it) => it?.type === "text" && typeof it.text === "string")
+        .map((it) => it.text)
+        .join("\n");
+      const refs = codexPlusImageCapsuleExtractImageNumbers(inputText);
+
+      const candidates = [];
+      const now = Date.now();
+      for (const st of activeComposers) {
+        if (!st.root?.isConnected) continue;
+        if (st.pool.size > 0) {
+          candidates.push({
+            convId: st.convId,
+            entries: [...st.pool.values()],
+            live: true,
+            visible: codexPlusImageCapsuleIsVisibleEl(st.root),
+            savedAt: st.updatedAt || now,
+          });
+        }
+      }
+      for (const snap of recentPoolsByConv.values()) {
+        if (now - snap.savedAt <= 15_000 && snap.entries.length > 0) {
+          candidates.push({
+            convId: snap.convId || "",
+            entries: snap.entries,
+            live: false,
+            visible: Boolean(snap.visible),
+            savedAt: snap.savedAt,
+          });
+        }
+      }
+
+      // 1. 优先按输入图片的精确 path / url 重合度匹配
+      if (inputImages.length > 0) {
+        let best = null;
+        let bestScore = 0;
+        for (const cand of candidates) {
+          let score = 0;
+          for (const imgItem of inputImages) {
+            if (cand.entries.some((e) => codexPlusImageCapsulePoolMatchesItem(e, imgItem))) score++;
+          }
+          if (convId && cand.convId === convId) score += 0.5;
+          if (score > bestScore) {
+            bestScore = score;
+            best = cand;
+          }
+        }
+        if (best && bestScore >= 1) return { convId: convId || best.convId || "default", entries: best.entries };
+      }
+
+      // 2. 按 conversationId 精确匹配
+      if (convId) {
+        const direct = candidates.find((c) => c.convId === convId);
+        if (direct) return { convId, entries: direct.entries };
+      }
+
+      // 3. 按正文 [Image #N] 引用重合度 + 附件数一致 + 可见/最近更新时间综合打分（兼容新建首页线程）
+      if (refs.ordered.length > 0) {
+        let best = null;
+        let bestScore = 0;
+        for (const cand of candidates) {
+          let score = 0;
+          for (const n of refs.ordered) {
+            if (cand.entries.some((e) => e.num === n)) score += 2;
+          }
+          if (score === 0) continue;
+          if (inputImages.length > 0 && cand.entries.length === inputImages.length) score += 1.5;
+          if (cand.visible) score += 0.5;
+          if (cand.live) score += 0.25;
+          if (score > bestScore || (score === bestScore && best && cand.savedAt > best.savedAt)) {
+            bestScore = score;
+            best = cand;
+          }
+        }
+        if (best) return { convId: convId || best.convId || "default", entries: best.entries };
+      }
+
+      return { convId: convId || "default", entries: [] };
+    }
+
+    // codex/request 中间件：order=-10 确保在 reply-suggestions(0) 之前运行，重排图片并注入一对一编号映射，
+    // 保证模型永远精准识别 [Image #6] / [Image #7] 等编号。
+    ctx.intercept("codex/request", (value, next) => {
+      if (value?.method !== "turn/start" && value?.method !== "turn/steer") return next(value);
+      const { convId, entries } = resolvePoolForOutgoingRequest(value.params);
+      const histMap = getConvHistory(convId);
+      const { params: nextParams, matchedImages } = codexPlusImageCapsuleSyncTurnParams(value.params, {
+        poolEntries: entries,
+        historyEntries: [...histMap.values()],
+      });
+
+      if (matchedImages.length > 0) {
+        for (const m of matchedImages) {
+          histMap.set(m.number, { number: m.number, filename: m.filename, path: m.path });
+        }
+        const turns = sentTurnMapsByConv.get(convId) || [];
+        turns.push(new Map(matchedImages.map((m) => [m.number, m])));
+        if (turns.length > 64) turns.shift();
+        sentTurnMapsByConv.set(convId, turns);
+      }
+
+      return nextParams === value.params ? next(value) : next({ ...value, params: nextParams });
+    }, { order: -10 });
+
+    function lookupChipVisual(chipEl) {
+      if (!chipEl) return null;
+      const label = chipEl.getAttribute(codexPlusImageCapsuleChipLabelAttr) || "";
+      if (chipEl.classList.contains("codex-plus-sent-img-chip")) {
+        return {
+          src: chipEl.dataset.codexPlusThumbSrc || "",
+          label,
+          filename: chipEl.dataset.codexPlusThumbName || "",
+          linkedTile: chipEl._codexPlusLinkedTile || null,
+        };
+      }
+      const refKey = chipEl.getAttribute(codexPlusImageCapsuleChipKeyAttr);
+      const composerRoot = chipEl.closest(rootSelector);
+      const st = composerRoot ? composerStates.get(composerRoot) : null;
+      const entry = refKey ? st?.pool?.get(refKey) : null;
+      if (!entry) return null;
+      return {
+        src: entry.src,
+        label,
+        filename: entry.filename,
+        linkedTile: entry.tileEl,
+      };
+    }
+
+    function onCopy(event) {
+      const data = event.clipboardData;
+      if (!data) return;
+      const set = data.setData.bind(data);
+      data.setData = (type, text) => {
+        if (typeof text === "string" && text.includes(codexPlusImageCapsuleMapMarker)) {
+          if (type === "text/plain") {
+            text = codexPlusImageCapsuleStripMapLines(text);
+          } else if (type === "text/html") {
+            const tpl = document.createElement("template");
+            tpl.innerHTML = text;
+            for (const p of tpl.content.querySelectorAll("p, div, span")) {
+              if (p.closest("pre, code, blockquote")) continue;
+              if ((p.textContent || "").trim().startsWith(codexPlusImageCapsuleMapMarker)) p.remove();
+            }
+            text = tpl.innerHTML;
+          }
+        }
+        return set(type, text);
+      };
+    }
+
+    function refreshAll() {
+      const nextFallback = new Set();
+      for (const st of [...activeComposers]) {
+        if (!st.root?.isConnected) activeComposers.delete(st);
+      }
+      for (const composerRoot of document.querySelectorAll(rootSelector)) {
+        syncComposer(composerRoot, nextFallback);
+      }
+      for (const el of fallbackMarked) {
+        if (!nextFallback.has(el)) el.removeAttribute(codexPlusImageCapsuleFallbackAttr);
+      }
+      fallbackMarked.clear();
+      for (const el of nextFallback) fallbackMarked.add(el);
+      enhanceSentBubbles();
+    }
+
+    ctx.listen(document.defaultView, "copy", onCopy, true);
+
+    ctx.listen(
+      document,
+      "mouseover",
+      (event) => {
+        const chip = event.target?.closest?.(`[${codexPlusImageCapsuleChipAttr}]`);
+        if (!chip) {
+          if (hoverOwner) hideHoverPreview();
+          return;
+        }
+        const vis = lookupChipVisual(chip);
+        if (vis?.src) showHoverPreview(chip, vis);
+      },
+      true,
+    );
+
+    ctx.listen(
+      document,
+      "mouseout",
+      (event) => {
+        if (!hoverOwner) return;
+        const related = event.relatedTarget;
+        if (!related || !hoverOwner.contains(related)) hideHoverPreview();
+      },
+      true,
+    );
+
+    ctx.listen(
+      document,
+      "click",
+      (event) => {
+        const chip = event.target?.closest?.(`[${codexPlusImageCapsuleChipAttr}]`);
+        if (!chip) return;
+        const vis = lookupChipVisual(chip);
+        if (!vis?.linkedTile?.isConnected) return;
+        event.preventDefault();
+        event.stopPropagation();
+        hideHoverPreview();
+        vis.linkedTile.click();
+      },
+      true,
+    );
+
+    const scheduleFastSync = () => {
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(refreshAll);
+      else queueMicrotask(refreshAll);
+    };
+    ctx.listen(document, "input", () => queueMicrotask(refreshAll), { capture: true, passive: true });
+    ctx.listen(document, "paste", () => {
+      scheduleFastSync();
+      setTimeout(refreshAll, 60);
+      setTimeout(refreshAll, 220);
+    }, { capture: true, passive: true });
+    ctx.listen(document, "drop", () => {
+      scheduleFastSync();
+      setTimeout(refreshAll, 80);
+    }, { capture: true, passive: true });
+    ctx.listen(document, "keyup", (e) => {
+      if (e.key === "Backspace" || e.key === "Delete" || e.key === "z" || e.key === "Z") {
+        queueMicrotask(refreshAll);
+      }
+    }, { capture: true, passive: true });
+
+    ctx.effect(() => {
+      document.head.append(style);
+      return () => {
+        hideHoverPreview();
+        style.remove();
+        for (const el of fallbackMarked) el.removeAttribute(codexPlusImageCapsuleFallbackAttr);
+        fallbackMarked.clear();
+        for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleTileHiddenAttr}]`)) {
+          el.removeAttribute(codexPlusImageCapsuleTileHiddenAttr);
+        }
+        for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleLaneCollapsedAttr}]`)) {
+          el.removeAttribute(codexPlusImageCapsuleLaneCollapsedAttr);
+        }
+        for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleHiddenAttr}]`)) {
+          el.removeAttribute(codexPlusImageCapsuleHiddenAttr);
+        }
+        for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleChipAttr}]`)) {
+          if (el.classList.contains("codex-plus-sent-img-chip")) {
+            const num = el.getAttribute(codexPlusImageCapsuleChipAttr);
+            el.replaceWith(document.createTextNode(`[Image #${num}]`));
+          } else {
+            el.removeAttribute(codexPlusImageCapsuleChipAttr);
+            el.removeAttribute(codexPlusImageCapsuleChipLabelAttr);
+            el.removeAttribute(codexPlusImageCapsuleChipKeyAttr);
+            el.style.removeProperty("--codex-plus-thumb");
+          }
+        }
+        for (const [node, edit] of editedPlainNodes) {
+          if (node.isConnected && node.nodeValue === edit.cleaned) node.nodeValue = edit.original;
+        }
+        editedPlainNodes.clear();
+        activeComposers.clear();
+      };
+    });
+
+    ctx.onScan(refreshAll).run();
+  });
+}
