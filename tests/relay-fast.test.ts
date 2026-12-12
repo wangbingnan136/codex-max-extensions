@@ -1,0 +1,732 @@
+// 闪电加速官方拓展包（extensions/relay-fast）单元测试：
+// 验证所有 GPT 系列模型默认开启 Fast、排除带 gpt 渠道名的非 GPT 模型、对话中途中断切到非 GPT 模型时
+// 闪电按钮 0ms 立即隐藏并主动清掉会话粘性 serviceTier，以及套餐不支持 Ultrafast 时自动降级为 Fast。
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+
+const { patchCatalogPayload, parseCodexConfigSummary, syncRelayFastCatalog, cleanupRelayFastCatalog } = (await import(
+  new URL("../extensions/relay-fast/lib/catalog-sync.mjs", import.meta.url).href
+)) as {
+  patchCatalogPayload: (payload: any, options?: Record<string, unknown>) => { changed: boolean; patchedModels: string[] };
+  parseCodexConfigSummary: (tomlText: string) => { isRelay: boolean; modelProvider: string; model: string; modelCatalogJson: string };
+  syncRelayFastCatalog: (options?: Record<string, unknown>) => { ok: boolean; isRelay: boolean; patchedModels: string[]; catalogPath: string };
+  cleanupRelayFastCatalog: (options?: Record<string, unknown>) => { ok: boolean; removed: string[]; kept: string[]; changed?: boolean; reason?: string };
+};
+
+const manifest = JSON.parse(
+  fs.readFileSync(new URL("../extensions/relay-fast/codexpp.json", import.meta.url), "utf8"),
+);
+const engineSource = fs.readFileSync(
+  new URL("../extensions/relay-fast/engine.js", import.meta.url),
+  "utf8",
+);
+const mainSource = fs.readFileSync(
+  new URL("../extensions/relay-fast/main.js", import.meta.url),
+  "utf8",
+);
+
+function fakeNode(tag = "div") {
+  const observers = new Set<() => void>();
+  const node: any = {
+    tag,
+    style: {},
+    dataset: {},
+    attributes: {} as Record<string, string>,
+    handlers: {} as Record<string, Function>,
+    className: "",
+    title: "",
+    type: "",
+    innerHTML: "",
+    children: [] as any[],
+    parentElement: null,
+    isConnected: true,
+    __observers: observers,
+    appendChild(child: any) {
+      node.children.push(child);
+      child.parentElement = node;
+      return child;
+    },
+    setAttribute(name: string, value: string) {
+      node.attributes[name] = value;
+      for (const notify of [...observers]) notify();
+    },
+    getAttribute(name: string) {
+      return Object.hasOwn(node.attributes, name) ? node.attributes[name] : null;
+    },
+    addEventListener(name: string, handler: Function) {
+      node.handlers[name] = handler;
+    },
+    remove() {},
+    closest() {
+      return node.parentElement;
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+  };
+  let text = "";
+  Object.defineProperty(node, "textContent", {
+    configurable: true,
+    get: () => text || node.children.map((c: any) => c.textContent || "").join(""),
+    set: (value: string) => {
+      text = value;
+      if (value === "") node.children.length = 0;
+      for (const notify of [...observers]) notify();
+    },
+  });
+  return node;
+}
+
+function createHarness({
+  isRelay = true,
+  provider = "magpie",
+  catalogModel = "codex-aeon/gpt-6.2-sol",
+  buttonLabel = "GPT-6.2 Sol 高",
+  config = {},
+  initialStorage = {},
+}: {
+  isRelay?: boolean;
+  provider?: string;
+  catalogModel?: string;
+  buttonLabel?: string;
+  config?: Record<string, unknown>;
+  initialStorage?: Record<string, unknown>;
+} = {}) {
+  const store = new Map<string, unknown>(Object.entries(initialStorage));
+  const intercepts = new Map<string, Function>();
+  const listeners = new Map<string, Function[]>();
+  const slots = new Map<string, { render: Function; container: any; cleanup?: (() => void) | void }>();
+  const toasts: string[] = [];
+  const startedTurns: Array<{ id: string; input: any[]; options: Record<string, unknown> }> = [];
+  let sessionId = "local:01a25bb7-1111-7222-8333-444455556666";
+
+  const modelButton = fakeNode("button");
+  modelButton.textContent = buttonLabel;
+  modelButton.getBoundingClientRect = () => ({ width: 220, height: 28 });
+  const composerRow = fakeNode("div");
+  composerRow.querySelector = (sel: string) =>
+    sel === '[data-composer-navigation-target="reasoning"]' ? modelButton : null;
+
+  class FakeMutationObserver {
+    cb: () => void;
+    targets: any[] = [];
+    constructor(cb: () => void) {
+      this.cb = cb;
+    }
+    observe(target: any) {
+      if (target?.__observers) {
+        target.__observers.add(this.cb);
+        this.targets.push(target);
+      }
+    }
+    disconnect() {
+      for (const t of this.targets) t.__observers?.delete(this.cb);
+      this.targets = [];
+    }
+  }
+
+  const document = {
+    head: { appendChild: () => {} },
+    getElementById: () => null,
+    createElement: (tag: string) => fakeNode(tag),
+    querySelectorAll: (sel: string) => (sel === '[data-composer-navigation-target="reasoning"]' ? [modelButton] : []),
+  };
+
+  const ctx = {
+    config: {
+      defaultTier: manifest.config.defaultTier.default,
+      autoDowngradeToFast: true,
+      modelPattern: manifest.config.modelPattern.default,
+      ...config,
+    },
+    storage: {
+      get: (key: string, fallback?: unknown) => (store.has(key) ? structuredClone(store.get(key)) : fallback),
+      set: (key: string, value: unknown) => {
+        store.set(key, structuredClone(value));
+      },
+      remove: (key: string) => store.delete(key),
+      keys: () => [...store.keys()],
+    },
+    sessions: {
+      async startTurn(id: string, input: any[], options: Record<string, unknown> = {}) {
+        startedTurns.push({ id, input, options });
+        return { id: "turn-retry-1", status: "inProgress" };
+      },
+    },
+    backend: {
+      call: async (method: string) => {
+        if (method === "sync") {
+          return { isRelay, modelProvider: provider, model: catalogModel, patchedModels: [] };
+        }
+        return {};
+      },
+      on: () => () => {},
+    },
+    call: async (route: string) => {
+      if (route === "/model-catalog/public") {
+        return {
+          model: catalogModel,
+          default_model: catalogModel,
+          model_provider: provider,
+          provider_name: provider,
+          models: [
+            "codex-aeon/gpt-6.2-sol",
+            "auto/gpt-6.2-sol",
+            "group/deepseek-v4.1-flash",
+            "gpt-relay/claude-sonnet-4-5",
+          ],
+          modelMetadata: {
+            "codex-aeon/gpt-6.2-sol": { displayName: "GPT-6.2 Sol" },
+            "auto/gpt-6.2-sol": { displayName: "Auto GPT-6.2 Sol" },
+            "group/deepseek-v4.1-flash": { displayName: "Deepseek-V4.1-Flash · routing group" },
+            "gpt-relay/claude-sonnet-4-5": { displayName: "Claude Sonnet 4.5" },
+          },
+        };
+      }
+      return {};
+    },
+    currentSessionId: () => sessionId,
+    effect: (fn: Function) => {
+      fn();
+      return () => {};
+    },
+    listen: () => () => {},
+    registerSlot: (def: any) => {
+      const container = fakeNode("div");
+      container.parentElement = composerRow;
+      composerRow.closest = () => composerRow;
+      const entry: { render: Function; container: any; cleanup?: (() => void) | void } = { render: def.render, container };
+      slots.set(def.slot, entry);
+      const refresh = () => {
+        if (typeof entry.cleanup === "function") entry.cleanup();
+        entry.cleanup = def.render({ container, slot: def.slot });
+      };
+      refresh();
+      return Object.assign(() => {
+        if (typeof entry.cleanup === "function") entry.cleanup();
+      }, { refresh });
+    },
+    onScan: (fn: Function) => Object.assign(() => {}, { run: fn }),
+    intercept: (name: string, fn: Function) => {
+      intercepts.set(name, fn);
+      return () => {};
+    },
+    on: (event: string, fn: Function) => {
+      const list = listeners.get(event) || [];
+      list.push(fn);
+      listeners.set(event, list);
+      return () => {};
+    },
+    onConfigUpdate: () => () => {},
+    toast: (msg: string) => {
+      toasts.push(msg);
+      return { ok: true };
+    },
+  };
+
+  new Function("codexPlus", "document", "MutationObserver", `${engineSource}\n${mainSource}`)(
+    {
+      extension: (def: any) => def.apply(ctx),
+    },
+    document,
+    FakeMutationObserver,
+  );
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
+
+  return {
+    ctx,
+    store,
+    slots,
+    toasts,
+    startedTurns,
+    modelButton,
+    composerRow,
+    setSessionId(id: string) {
+      sessionId = id;
+    },
+    runRequest(method: string, params: Record<string, unknown>) {
+      const fn = intercepts.get("codex/request");
+      assert.ok(fn, "codex/request interceptor registered");
+      let out: any;
+      fn({ method, params }, (nextValue: any) => {
+        out = nextValue;
+        return nextValue;
+      });
+      return out.params;
+    },
+    emitActivityError(text: string, id = `turn-error-${Date.now()}`) {
+      const act = slots.get("activity.after");
+      assert.ok(act, "activity.after slot registered");
+      act.render({ container: act.container, kind: "error", itemIds: [id], text });
+    },
+    settle,
+  };
+}
+
+test("闪电加速目录同步：只给真正的 GPT 系列模型补齐加速档位，即使渠道前缀带 gpt 也不会误伤非 GPT 模型", () => {
+  const catalog = {
+    models: [
+      {
+        slug: "any-weird-relay/gpt-5.4-turbo",
+        base_instructions: "sys",
+        service_tiers: [],
+      },
+      {
+        slug: "gpt-relay/deepseek-v4.1-flash",
+        base_instructions: "sys",
+        service_tiers: [],
+      },
+      {
+        slug: "chatgpt-proxy/claude-sonnet-4-5",
+        base_instructions: "sys",
+        service_tiers: [],
+      },
+      {
+        slug: "local-ollama/7.0-instruct",
+        base_instructions: "sys",
+        service_tiers: [],
+      },
+    ],
+  };
+
+  const first = patchCatalogPayload(catalog);
+  assert.equal(first.changed, true);
+  assert.deepEqual(first.patchedModels, ["any-weird-relay/gpt-5.4-turbo"]);
+  assert.deepEqual(
+    catalog.models[0].service_tiers.map((t: any) => t.id),
+    ["priority", "ultrafast"],
+  );
+  assert.deepEqual(catalog.models[1].service_tiers, []);
+  assert.deepEqual(catalog.models[2].service_tiers, []);
+  assert.deepEqual(catalog.models[3].service_tiers, []);
+
+  const second = patchCatalogPayload(catalog);
+  assert.equal(second.changed, false);
+});
+
+test("闪电加速目录同步：无目录配置的纯官方登录不改文件，配置了目录的反代模式原地补齐", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "relay-fast-test-"));
+  try {
+    const catalogPath = path.join(tmp, "magpie-models.json");
+    fs.writeFileSync(
+      catalogPath,
+      JSON.stringify({
+        models: [
+          { slug: "openai/gpt-6.2-astra", base_instructions: "x", service_tiers: [{ id: "priority", name: "Fast", description: "" }] },
+        ],
+      }),
+    );
+
+    fs.writeFileSync(path.join(tmp, "config.toml"), `model_provider = "openai"\n`);
+    assert.equal(parseCodexConfigSummary(fs.readFileSync(path.join(tmp, "config.toml"), "utf8")).isRelay, false);
+    const officialRes = syncRelayFastCatalog({ codexHome: tmp });
+    assert.equal(officialRes.isRelay, false);
+
+    // 反代但没配目录：config.toml 归用户 / magpie 所有，一个字节都不能改，也不另建目录文件。
+    const bareRelay = `model_provider = "magpie"\n`;
+    fs.writeFileSync(path.join(tmp, "config.toml"), bareRelay);
+    fs.writeFileSync(path.join(tmp, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.2", base_instructions: "x" }] }));
+    const bareRes = syncRelayFastCatalog({ codexHome: tmp, dataDir: path.join(tmp, "data") });
+    assert.equal(bareRes.isRelay, true);
+    assert.deepEqual(bareRes.patchedModels, []);
+    assert.equal(fs.readFileSync(path.join(tmp, "config.toml"), "utf8"), bareRelay);
+    assert.deepEqual(fs.readdirSync(tmp).sort(), ["config.toml", "magpie-models.json", "models_cache.json"]);
+
+    fs.writeFileSync(path.join(tmp, "config.toml"), `model_provider = "magpie"\nmodel_catalog_json = ${JSON.stringify(catalogPath)}\n`);
+    const relayRes = syncRelayFastCatalog({ codexHome: tmp });
+    assert.equal(relayRes.isRelay, true);
+    assert.deepEqual(relayRes.patchedModels, ["openai/gpt-6.2-astra"]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("GPT 对话开 Fast 到一半断开后切换非 GPT 模型：UI 闪电按钮 0ms 立即消失，且下一轮主动清除会话粘性 serviceTier", async () => {
+  const h = createHarness();
+  await h.settle();
+
+  const modelSlot = h.slots.get("composer.model")!;
+  assert.equal(modelSlot.container.children.length, 1);
+  assert.equal(modelSlot.container.children[0].dataset.tier, "fast", "所有 GPT 系列模型默认开启 Fast");
+
+  // 1. 第一轮用 GPT 发送（注入 serviceTier="priority"，threadModels 记录了当前会话为 GPT）
+  const gptTurn = h.runRequest("turn/start", {
+    threadId: "01a25bb7-1111-7222-8333-444455556666",
+    model: "codex-aeon/gpt-6.2-sol",
+    input: [{ type: "text", text: "写到一半断开了" }],
+  });
+  assert.equal(gptTurn.serviceTier, "priority");
+
+  // 2. 对话半途断开，用户在输入框下拉框将模型改成 DeepSeek（尚未发消息！此时 threadModels 里仍是旧的 GPT）
+  h.modelButton.textContent = "Deepseek-V4.1-Flash · routing group 极高";
+  assert.equal(
+    modelSlot.container.children.length,
+    0,
+    "即使尚未发新消息、threadModel 仍记着上一轮 GPT，只要下拉框切到非 GPT，闪电按钮必须立刻消失",
+  );
+
+  // 3. 用户用 DeepSeek 发出下一条消息：必须显式下发 serviceTier="default" 彻底清掉会话残留的粘性加速！
+  const firstNonGptTurn = h.runRequest("turn/start", {
+    threadId: "01a25bb7-1111-7222-8333-444455556666",
+    model: "group/deepseek-v4.1-flash",
+    input: [{ type: "text", text: "换 DeepSeek 继续" }],
+  });
+  assert.equal(firstNonGptTurn.serviceTier, "default", "必须清除上一轮 GPT 留在该会话上的粘性 serviceTier");
+  assert.equal(firstNonGptTurn.serviceTierForTurn, "default");
+
+  // 4. 继续用非 GPT（包括带 gpt 渠道名前缀的 Claude）发消息：不再携带任何加速字段
+  const secondNonGptTurn = h.runRequest("turn/start", {
+    threadId: "01a25bb7-1111-7222-8333-444455556666",
+    model: "gpt-relay/claude-sonnet-4-5",
+    input: [{ type: "text", text: "再换 Claude" }],
+  });
+  assert.equal(secondNonGptTurn.serviceTier, undefined);
+
+  // 5. 用户在下拉框重新切回 GPT 系列模型：闪电按钮 0ms 立即重新出现并恢复 Fast 注入
+  h.modelButton.textContent = "Auto GPT-6.2 Sol 极高";
+  assert.equal(modelSlot.container.children.length, 1);
+  assert.equal(modelSlot.container.children[0].dataset.tier, "fast");
+});
+
+test("点击切换到 Ultrafast 后遇到套餐不支持报错，自动降级为 Fast（serviceTier=priority）重发，绝不退回普通模式", async () => {
+  const h = createHarness();
+  await h.settle();
+
+  const slot = h.slots.get("composer.model")!;
+  // 默认 Fast -> 点一下切到 Ultrafast
+  slot.container.children[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(slot.container.children[0].dataset.tier, "ultrafast");
+
+  const firstParams = h.runRequest("turn/start", {
+    threadId: "01a25bb7-1111-7222-8333-444455556666",
+    model: "codex-aeon/gpt-6.2-sol",
+    effort: "high",
+    input: [
+      { type: "text", text: "帮我查个 bug" },
+      { type: "text", text: "\n[[codex-max-next-instruction]] hidden" },
+    ],
+  });
+  assert.equal(firstParams.serviceTier, "ultrafast");
+
+  // 429 限流不误降级
+  h.emitActivityError("429 Too Many Requests: Selected model is at capacity", "turn-error-429");
+  await h.settle();
+  assert.equal(h.startedTurns.length, 0);
+
+  // 非 Pro100/Pro200 套餐拒绝 ultrafast -> 自动降级到 Fast（priority）重发
+  h.emitActivityError(
+    '{"error":{"message":"service_tier ultrafast is only available on ChatGPT Pro coding plans"}}',
+    "turn-error-plan",
+  );
+  await h.settle();
+
+  assert.equal(h.startedTurns.length, 1);
+  assert.equal(h.startedTurns[0].options.serviceTier, "priority");
+  assert.deepEqual(h.startedTurns[0].input, [{ type: "text", text: "帮我查个 bug" }]);
+
+  const btn = slot.container.children[0];
+  assert.equal(btn.dataset.tier, "fast");
+  assert.equal(btn.dataset.downgraded, "true");
+});
+
+test("别的对话里出现的套餐报错不会把这一轮的输入重发进当前对话", async () => {
+  const h = createHarness();
+  await h.settle();
+  const slot = h.slots.get("composer.model")!;
+  slot.container.children[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
+  h.runRequest("turn/start", {
+    threadId: "01a25bb7-1111-7222-8333-444455556666",
+    model: "codex-aeon/gpt-6.2-sol",
+    input: [{ type: "text", text: "A 对话里的问题" }],
+  });
+
+  h.setSessionId("local:0b000000-2222-7333-8444-555566667777");
+  h.emitActivityError("service_tier ultrafast is only available on ChatGPT Pro coding plans", "turn-error-other-chat");
+  await h.settle();
+  assert.equal(h.startedTurns.length, 0, "切到 B 对话后看到的报错不能消费 A 的探测");
+
+  h.setSessionId("local:01a25bb7-1111-7222-8333-444455556666");
+  h.emitActivityError("service_tier ultrafast is only available on ChatGPT Pro coding plans", "turn-error-own-chat");
+  await h.settle();
+  assert.equal(h.startedTurns.length, 1);
+  assert.equal(h.startedTurns[0].id, "01a25bb7-1111-7222-8333-444455556666");
+});
+
+test("Codex 自带速度控件出现时，GPT 请求的档位以原生菜单的选择为准", async () => {
+  const h = createHarness();
+  await h.settle();
+  const native = { classList: { contains: () => false }, getAttribute: (name: string) => (name === "data-composer-navigation-target" ? "speed" : null) };
+  h.composerRow.querySelectorAll = (sel: string) => (sel === "button" ? [native] : []);
+  const entry = h.slots.get("composer.model")!;
+  if (typeof entry.cleanup === "function") entry.cleanup();
+  entry.cleanup = entry.render({ container: entry.container, slot: "composer.model" });
+  assert.equal(entry.container.children.length, 0, "原生控件在时不画第二个闪电");
+
+  const standard = h.runRequest("turn/start", { threadId: "01a25bb7-1111-7222-8333-444455556666", model: "codex-aeon/gpt-6.2-sol", input: [] });
+  assert.equal(standard.serviceTier, undefined, "原生选了标准速度时不能被改成 priority");
+  const chosen = h.runRequest("turn/start", { threadId: "01a25bb7-1111-7222-8333-444455556666", model: "codex-aeon/gpt-6.2-sol", serviceTier: "ultrafast", input: [] });
+  assert.equal(chosen.serviceTier, "ultrafast");
+});
+
+test("config.toml 读不了时目录同步只报错不抛异常，后台进程不会因此退出", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "relay-fast-unreadable-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "config.toml")); // 读目录在各平台都会抛 EISDIR
+    const result = syncRelayFastCatalog({ codexHome: tmp }) as any;
+    assert.equal(result.ok, false);
+    assert.match(String(result.error), /EISDIR|illegal operation/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("首帧零延迟渲染：任意 GPT 系列显示名（含空格、中圆点以及 Codex 裁掉 GPT- 前缀后的 6.2 Sol 文案）在第 0 毫秒即可显示 Fast", async () => {
+  const prewarmed = createHarness({
+    buttonLabel: "Codex Aeon · GPT-6.2-Astra · CodexDots 极高",
+  });
+  const slot = prewarmed.slots.get("composer.model")!;
+  assert.equal(slot.container.children.length, 1);
+  assert.equal(slot.container.children[0].dataset.tier, "fast");
+
+  // Codex 原生 stripGptPrefix 会把 "GPT-6.2 Sol · routing group" 渲染成 "6.2 Sol · routing group 极高"
+  const stripped = createHarness({
+    buttonLabel: "6.2 Sol · routing group 极高",
+    catalogModel: "auto/gpt-6.2-sol",
+  });
+  const strippedSlot = stripped.slots.get("composer.model")!;
+  assert.equal(strippedSlot.container.children.length, 1, "首帧未读目录时也能识别 6.2 Sol");
+  await stripped.settle();
+  assert.equal(strippedSlot.container.children.length, 1, "目录返回后反查回 auto/gpt-6.2-sol 仍正常显示");
+});
+
+// ---------------------------------------------------------------------------
+// 可逆补丁：清理只移除拓展自己新增且未被改动的值，用户原有的与手改的一律保留。
+// 全程使用临时目录，绝不碰真实 ~/.codex。
+// ---------------------------------------------------------------------------
+
+function createRelayWorkspace() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "relay-fast-reversible-"));
+  const codexHome = path.join(tmp, "codex-home");
+  const dataDir = path.join(tmp, "extension-data", "relay-fast");
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  const catalogPath = path.join(codexHome, "magpie-models.json");
+  const patchRecordPath = path.join(dataDir, "catalog-patch.json");
+  return { tmp, codexHome, dataDir, catalogPath, patchRecordPath };
+}
+
+function writeRelayConfig(workspace: ReturnType<typeof createRelayWorkspace>, extra = "") {
+  fs.writeFileSync(
+    path.join(workspace.codexHome, "config.toml"),
+    `model_provider = "magpie"\nmodel = "auto/gpt-6.2-sol"\nmodel_catalog_json = ${JSON.stringify(workspace.catalogPath)}\n${extra}`,
+  );
+}
+
+test("可逆补丁：清理只删自己新增且未改动的值，用户手改的档位与其它字段原样保留", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    const original = {
+      models: [
+        {
+          slug: "auto/gpt-6.2-sol",
+          base_instructions: "x",
+          service_tiers: [{ id: "priority", name: "Fast", description: "1.5x speed, increased usage" }],
+          description: "用户的模型描述",
+        },
+      ],
+    };
+    fs.writeFileSync(ws.catalogPath, `${JSON.stringify(original, null, 2)}\n`);
+
+    const synced = syncRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir }) as any;
+    assert.equal(synced.ok, true);
+    assert.deepEqual(synced.patchedModels, ["auto/gpt-6.2-sol"]);
+
+    const patched = JSON.parse(fs.readFileSync(ws.catalogPath, "utf8"));
+    assert.deepEqual(patched.models[0].service_tiers.map((t: any) => t.id), ["priority", "ultrafast"]);
+    assert.deepEqual(patched.models[0].additional_speed_tiers, ["fast"]);
+    assert.equal(patched.models[0].description, "用户的模型描述");
+
+    // 记录里只有 ultrafast 与 fast：原本就有的 priority 不记，清理时也不许动。
+    const record = JSON.parse(fs.readFileSync(ws.patchRecordPath, "utf8"));
+    assert.deepEqual(record.record.models["auto/gpt-6.2-sol"].addedTiers, ["ultrafast"]);
+    assert.equal(record.record.models["auto/gpt-6.2-sol"].addedFastFlag, true);
+
+    // 用户手动把拓展新增的 ultrafast 描述改掉：这是用户改过的值，清理时必须保留。
+    patched.models[0].service_tiers[1].description = "用户改过的描述";
+    fs.writeFileSync(ws.catalogPath, `${JSON.stringify(patched, null, 2)}\n`);
+
+    const cleaned = cleanupRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir }) as any;
+    assert.equal(cleaned.ok, true);
+    assert.ok(cleaned.removed.includes("auto/gpt-6.2-sol"), "fast 旗标属于自己新增，清理时应移除");
+    // fast 旗标仍与写入时一致会被移除；手改过的 ultrafast 留在文件里，所以同时出现在 removed 与 kept。
+    assert.ok(cleaned.kept.includes("auto/gpt-6.2-sol"), "手改过的 ultrafast 必须保留");
+
+    const after = JSON.parse(fs.readFileSync(ws.catalogPath, "utf8"));
+    assert.deepEqual(after.models[0].service_tiers, [
+      { id: "priority", name: "Fast", description: "1.5x speed, increased usage" },
+      { id: "ultrafast", name: "Ultrafast", description: "用户改过的描述" },
+    ], "用户原有的 priority 与手改过的 ultrafast 都保留");
+    assert.equal("additional_speed_tiers" in after.models[0], false, "拓展新增的 fast 旗标已清掉");
+    assert.equal(after.models[0].description, "用户的模型描述");
+
+    // 幂等：再清一次不再改文件，也不报错。
+    const before = fs.readFileSync(ws.catalogPath, "utf8");
+    const again = cleanupRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir }) as any;
+    assert.equal(again.ok, true);
+    assert.deepEqual(again.removed, []);
+    assert.equal(fs.readFileSync(ws.catalogPath, "utf8"), before);
+    assert.equal(fs.existsSync(ws.patchRecordPath), false, "清空后记录文件一并删除");
+  } finally {
+    fs.rmSync(ws.tmp, { recursive: true, force: true });
+  }
+});
+
+test("可逆补丁：用户在清理前把拓展新增的档位删了，清理不重复删、也不误删同名的其它模型", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    fs.writeFileSync(
+      ws.catalogPath,
+      JSON.stringify({
+        models: [
+          { slug: "auto/gpt-6.2-sol", base_instructions: "x" },
+          { slug: "gpt-relay/claude-sonnet-4-5", base_instructions: "x", service_tiers: [{ id: "priority", name: "Fast", description: "user" }] },
+        ],
+      }),
+    );
+    const first = syncRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir }) as any;
+    assert.equal(first.ok, true);
+
+    // 用户自己把 gpt 模型的 ultrafast 删了、又手写了 priority 的描述。
+    const patched = JSON.parse(fs.readFileSync(ws.catalogPath, "utf8"));
+    const gpt = patched.models[0];
+    gpt.service_tiers = [{ id: "priority", name: "Fast", description: "用户自己写的" }];
+    delete gpt.additional_speed_tiers;
+    fs.writeFileSync(ws.catalogPath, JSON.stringify(patched));
+
+    const cleaned = cleanupRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir }) as any;
+    assert.equal(cleaned.ok, true);
+    const after = JSON.parse(fs.readFileSync(ws.catalogPath, "utf8"));
+    assert.deepEqual(after.models[0].service_tiers, [{ id: "priority", name: "Fast", description: "用户自己写的" }]);
+    assert.equal("additional_speed_tiers" in after.models[0], false);
+    // 非 GPT 模型即使带 priority 也一字不动。
+    assert.deepEqual(after.models[1].service_tiers, [{ id: "priority", name: "Fast", description: "user" }]);
+  } finally {
+    fs.rmSync(ws.tmp, { recursive: true, force: true });
+  }
+});
+
+test("可逆补丁：config.toml 指向另一个目录文件时只清理当前生效的那一个，其它文件不遍历不修改", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    const otherCatalog = path.join(ws.codexHome, "other-models.json");
+    const otherRaw = JSON.stringify({ models: [{ slug: "auto/gpt-6.2-sol", base_instructions: "x", service_tiers: [] }] });
+    fs.writeFileSync(ws.catalogPath, JSON.stringify({ models: [{ slug: "auto/gpt-6.2-sol", base_instructions: "x" }] }));
+    fs.writeFileSync(otherCatalog, otherRaw);
+
+    syncRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir });
+    // 用户切换 config.toml 到另一个目录文件：旧文件里残留的补丁不许碰。
+    fs.writeFileSync(
+      path.join(ws.codexHome, "config.toml"),
+      `model_provider = "magpie"\nmodel = "auto/gpt-6.2-sol"\nmodel_catalog_json = ${JSON.stringify(otherCatalog)}\n`,
+    );
+
+    const cleaned = cleanupRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir }) as any;
+    assert.equal(cleaned.ok, true);
+    assert.equal(cleaned.catalogPath, otherCatalog);
+    assert.equal(fs.readFileSync(otherCatalog, "utf8"), otherRaw, "非拓展补丁过的目录不被改写");
+  } finally {
+    fs.rmSync(ws.tmp, { recursive: true, force: true });
+  }
+});
+
+test("cleanup.mjs 入口：通过 CODEX_MAX_EXTENSION_DATA_DIR 定位记录，CODEX_HOME 保持原始值且幂等", async () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    fs.writeFileSync(ws.catalogPath, JSON.stringify({ models: [{ slug: "auto/gpt-6.2-sol", base_instructions: "x" }] }));
+    syncRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir });
+
+    const cleanupScript = new URL("../extensions/relay-fast/cleanup.mjs", import.meta.url);
+    const run = () =>
+      new Promise<{ code: number; stdout: string }>((resolve, reject) => {
+        const child = spawn(process.execPath, [fileURLToPath(cleanupScript)], {
+          env: { ...process.env, CODEX_HOME: ws.codexHome, CODEX_MAX_EXTENSION_DATA_DIR: ws.dataDir },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        child.stdout.on("data", (chunk) => (stdout += chunk));
+        child.on("error", reject);
+        child.on("exit", (code) => resolve({ code: code ?? -1, stdout }));
+      });
+
+    const first = await run();
+    assert.equal(first.code, 0, first.stdout);
+    const parsed = JSON.parse(first.stdout.trim());
+    assert.equal(parsed.ok, true);
+    assert.ok(parsed.removed.includes("auto/gpt-6.2-sol"));
+    assert.equal(fs.existsSync(ws.patchRecordPath), false);
+
+    const before = fs.readFileSync(ws.catalogPath, "utf8");
+    const second = await run();
+    assert.equal(second.code, 0, second.stdout);
+    assert.deepEqual(JSON.parse(second.stdout.trim()).removed, []);
+    assert.equal(fs.readFileSync(ws.catalogPath, "utf8"), before, "第二次清理不改文件");
+  } finally {
+    fs.rmSync(ws.tmp, { recursive: true, force: true });
+  }
+});
+
+test("撤回只新增了 fast 的补丁时保留两个已有档位", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    const original = { models: [{ slug: "auto/gpt-6.2-sol", service_tiers: ["priority", "ultrafast"], additional_speed_tiers: [] }] };
+    fs.writeFileSync(ws.catalogPath, JSON.stringify(original));
+    syncRelayFastCatalog(ws);
+    const result = cleanupRelayFastCatalog(ws) as any;
+    assert.equal(result.ok, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(ws.catalogPath, "utf8")), original);
+  } finally { fs.rmSync(ws.tmp, { recursive: true, force: true }); }
+});
+
+test("用户改过拓展生成的模型后，撤回不能删除该模型", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    fs.writeFileSync(ws.catalogPath, JSON.stringify({ models: [{ slug: "other", base_instructions: "seed" }] }));
+    syncRelayFastCatalog(ws);
+    const edited = JSON.parse(fs.readFileSync(ws.catalogPath, "utf8"));
+    assert.equal(edited.models[0].slug, "auto/gpt-6.2-sol");
+    edited.models[0].display_name = "自定义";
+    fs.writeFileSync(ws.catalogPath, JSON.stringify(edited));
+    cleanupRelayFastCatalog(ws);
+    assert.deepEqual(JSON.parse(fs.readFileSync(ws.catalogPath, "utf8")), edited);
+  } finally { fs.rmSync(ws.tmp, { recursive: true, force: true }); }
+});
+
+test("切换模型目录时，同名且同值的用户档位也不可删除", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    fs.writeFileSync(ws.catalogPath, JSON.stringify({ models: [{ slug: "auto/gpt-6.2-sol" }] }));
+    syncRelayFastCatalog(ws);
+    const alt = { ...ws, catalogPath: path.join(ws.codexHome, "new-catalog.json") };
+    writeRelayConfig(alt);
+    fs.copyFileSync(ws.catalogPath, alt.catalogPath);
+    const before = fs.readFileSync(alt.catalogPath, "utf8");
+    cleanupRelayFastCatalog(alt);
+    assert.equal(fs.readFileSync(alt.catalogPath, "utf8"), before);
+  } finally { fs.rmSync(ws.tmp, { recursive: true, force: true }); }
+});

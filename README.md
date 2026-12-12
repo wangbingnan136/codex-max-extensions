@@ -1,0 +1,26 @@
+# codex-max 独立拓展
+
+每个子目录对应一个可单独安装的 ZIP。维护拓展和运行测试无需检出宿主。沿用上游的 [AGPL-3.0](LICENSE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。
+
+| 目录 | 功能 | 推荐组合 |
+| --- | --- | --- |
+| `extensions/color-themes` | 配色与壁纸 | 是 |
+| `extensions/memory-guard` | 内存守护 | 是 |
+| `extensions/reply-suggestions` | 后续建议 | 是 |
+| `extensions/usage-statusline` | 用量状态栏 | 是 |
+| `extensions/relay-fast` | 中转模型的加速档位，会修改当前模型目录 | 单独选择 |
+| `extensions/dot-chat` | Dot 协作者，带本机 MCP 和单独授权 | 单独选择 |
+
+## 构建和验收
+
+使用 Node.js 24、npm 和 Python 3。运行 `npm ci`、`npm test`、`python3 build.py`。打包仅用 Python 标准库，生成 `dist/catalog.json` 和 6 个独立 ZIP。发布时应先在空的输出目录构建，再将该目录中的索引和所有引用的 ZIP 一起作为发布附件。构建本身不会上传。
+
+在支持独立拓展的 codex-max 管理器里打开 **功能增强 → 官方目录与导入**，直接导入单个 ZIP。要本地预览整份目录，在启动管理器进程时设置 `CODEX_MAX_EXTENSION_CATALOG` 为此仓库的 `dist` 绝对路径。新版拓展需提高对应 `codexpp.json` 的三段式版本号。更新只安装版本号更高的包。
+
+## 编写可卸载的拓展
+
+- 清单文件在 ZIP 根目录。目录名与清单 ID 一致。包内禁止符号链接，限 256 项，压缩和解压总量各限 16 MiB。
+- 页面监听、计时器和服务用宿主的 `ctx` 绑定生命周期。自行创建的资源用 `ctx.effect` 返回清理函数。
+- 私有文件放在宿主分配的 `dataDir` 下，缓存放到 `cache/`。在 `privateData.credentials` 里列出专属凭据文件的文件名，网页设置使用 `ctx.storage`，专用数据库名用 `codex-plus-<id>`。
+- 需要撤回包外变更时，声明 `"cleanup": "cleanup.mjs"`。宿主用 Node 执行该文件，传入 `CODEX_HOME` 和 `CODEX_MAX_EXTENSION_DATA_DIR`。脚本必须可重复执行，只撤销仍能确认归属的改动。清理失败返回非零退出码。
+- 测试使用临时目录。发布前分别验证停用、卸载、保留设置重装、清除数据、旧版升级和用户修改同名配置的情形。

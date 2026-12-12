@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Dot 协作者设置</title>
+<style>
+  :root {
+    --bg: transparent;
+    --card: #f7f8fa;
+    --card-border: rgba(15, 23, 42, 0.1);
+    --text: #111827;
+    --muted: #6b7280;
+    --input-bg: #ffffff;
+    --input-border: rgba(15, 23, 42, 0.16);
+    --accent: #059669;
+    --accent-hover: #047857;
+    --accent-soft: rgba(5, 150, 105, 0.12);
+    --warn: #b45309;
+    --warn-soft: rgba(217, 119, 6, 0.12);
+    --danger: #dc2626;
+    --btn-bg: #ffffff;
+    --btn-hover: #f3f4f6;
+  }
+  html[data-theme="dark"] {
+    --card: rgba(255, 255, 255, 0.04);
+    --card-border: rgba(255, 255, 255, 0.11);
+    --text: #f3f4f6;
+    --muted: #9ca3af;
+    --input-bg: rgba(17, 24, 39, 0.72);
+    --input-border: rgba(255, 255, 255, 0.16);
+    --accent: #10b981;
+    --accent-hover: #059669;
+    --accent-soft: rgba(16, 185, 129, 0.16);
+    --warn: #fbbf24;
+    --warn-soft: rgba(245, 158, 11, 0.16);
+    --danger: #f87171;
+    --btn-bg: rgba(255, 255, 255, 0.06);
+    --btn-hover: rgba(255, 255, 255, 0.11);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 2px 0 8px;
+    font: 12.5px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+    color: var(--text);
+    background: var(--bg);
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: 10px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .card-title { font-size: 12.5px; font-weight: 600; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.muted { background: var(--btn-bg); color: var(--muted); border: 1px solid var(--card-border); }
+  .dot-ind { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .meta { font-size: 11.5px; color: var(--muted); word-break: break-word; }
+  .account-line { font-size: 12.5px; font-weight: 500; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  button {
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 7px;
+    padding: 5px 10px;
+    cursor: pointer;
+    border: 1px solid var(--input-border);
+    background: var(--btn-bg);
+    color: var(--text);
+    transition: background 0.12s ease, opacity 0.12s ease;
+  }
+  button:hover:not(:disabled) { background: var(--btn-hover); }
+  button:disabled { opacity: 0.55; cursor: default; }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  button.danger { color: var(--danger); }
+  .link-btn {
+    background: none;
+    border: none;
+    padding: 0;
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 500;
+  }
+  .link-btn:hover { background: none; text-decoration: underline; }
+  .pending-box {
+    border: 1px dashed var(--accent);
+    border-radius: 8px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background: var(--accent-soft);
+  }
+  .guide-box {
+    border: 1px solid var(--warn);
+    border-radius: 8px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background: var(--warn-soft);
+  }
+  .guide-title { font-size: 12px; font-weight: 600; color: var(--warn); }
+  .guide-steps { margin: 0; padding-left: 16px; font-size: 11.5px; color: var(--text); line-height: 1.55; }
+  .code-badge {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--input-bg);
+    border: 1px solid var(--card-border);
+    display: inline-block;
+    user-select: all;
+  }
+  .url-box {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    word-break: break-all;
+    user-select: all;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  label { font-size: 12px; font-weight: 550; }
+  textarea, input[type="text"], input[type="number"] {
+    width: 100%;
+    font: inherit;
+    font-size: 12px;
+    color: var(--text);
+    background: var(--input-bg);
+    border: 1px solid var(--input-border);
+    border-radius: 8px;
+    padding: 7px 9px;
+    outline: none;
+  }
+  textarea { resize: vertical; min-height: 76px; line-height: 1.45; }
+  textarea:focus, input:focus { border-color: var(--accent); }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .hint { font-size: 11px; color: var(--muted); line-height: 1.45; }
+  .err { font-size: 11.5px; color: var(--danger); }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="stack">
+  <section class="card" id="auth-card">
+    <div class="card-head">
+      <span class="card-title">ChatGPT 账号授权</span>
+      <span class="pill muted" id="auth-pill"><span class="dot-ind"></span><span id="auth-pill-text">检查中…</span></span>
+    </div>
+    <div id="auth-summary" class="meta">正在读取当前授权状态…</div>
+    <div id="auth-error" class="err hidden"></div>
+
+    <div id="dots-guide" class="guide-box hidden">
+      <div class="guide-title">如何开通主 Dot（只需 30 秒）</div>
+      <ol class="guide-steps">
+        <li>点击下方按钮打开 <code>https://chatgpt.com/dots</code>（登录同一个 ChatGPT 账号）</li>
+        <li>按页面提示点击「确认 / 授权」激活你的主 Dot，并随便发一句消息完成初始化</li>
+        <li>回到这里点「刷新状态」，看到绿标「Dot 就绪」就可以直接使用了</li>
+      </ol>
+      <div class="btn-row">
+        <button type="button" class="primary" id="btn-open-dots">去网页端开通 Dot</button>
+        <button type="button" id="btn-copy-dots-url">复制开通网址</button>
+      </div>
+    </div>
+
+    <div id="pending-panel" class="pending-box hidden">
+      <div id="pending-title" class="card-title">等待浏览器完成授权…</div>
+      <div id="pending-code-wrap" class="hidden">
+        <span class="code-badge" id="pending-code"></span>
+      </div>
+      <div id="pending-url" class="url-box"></div>
+      <div class="btn-row">
+        <button type="button" id="btn-copy-pending">复制链接 / 设备码</button>
+        <button type="button" id="btn-cancel-login">取消</button>
+      </div>
+    </div>
+
+    <div class="btn-row" id="auth-actions">
+      <button type="button" class="primary" id="btn-browser-login">浏览器授权登录</button>
+      <button type="button" id="btn-device-login">设备码登录</button>
+      <button type="button" id="btn-refresh-status" class="hidden">刷新状态</button>
+      <button type="button" id="btn-logout" class="danger hidden">退出授权</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="hint">
+      提示词设置已统一收到 Codex 主界面：切到输入框左下角「Dot」模式后，直接点底栏「提示词」即可现场修改或开关（默认使用 gpt-6.3-astra），无需在这里重复配置。
+    </div>
+
+    <div class="grid-2">
+      <div class="field">
+        <label for="waitSeconds">最长等待（秒）</label>
+        <input id="waitSeconds" type="number" min="15" max="300" step="1" />
+      </div>
+      <div class="field">
+        <label for="settleSeconds">分段静默（秒）</label>
+        <input id="settleSeconds" type="number" min="5" max="60" step="1" />
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="proxy">代理地址（可选）</label>
+      <input id="proxy" type="text" placeholder="留空自动探测系统代理；填 none 直连" />
+      <div class="hint">留空自动使用环境变量或 macOS 系统代理（如 http://127.0.0.1:1082）。</div>
+    </div>
+
+    <div class="btn-row">
+      <button type="button" class="primary" id="btn-save">保存网络设置</button>
+      <span id="save-note" class="meta"></span>
+    </div>
+  </section>
+</div>
+
+<script>
+const DOTS_WEB_URL = "https://chatgpt.com/dots";
+const api = window.codexPlusManager;
+const $ = (id) => document.getElementById(id);
+
+let pollTimer = null;
+let activeLoginId = "";
+let pendingCopyText = "";
+
+function setPill(kind, text) {
+  const pill = $("auth-pill");
+  pill.className = "pill" + (kind ? " " + kind : "");
+  $("auth-pill-text").textContent = text;
+}
+
+function showError(msg) {
+  const el = $("auth-error");
+  if (!msg) { el.classList.add("hidden"); el.textContent = ""; return; }
+  el.textContent = msg;
+  el.classList.remove("hidden");
+}
+
+function stopPolling() {
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+}
+
+function hidePending() {
+  activeLoginId = "";
+  pendingCopyText = "";
+  $("pending-panel").classList.add("hidden");
+  $("pending-code-wrap").classList.add("hidden");
+  stopPolling();
+}
+
+function renderStatus(st) {
+  showError("");
+  const isAuthed = Boolean(st?.authorized);
+  const isFallback = Boolean(st?.fallbackActive);
+  const dotOk = Boolean(st?.dot?.available);
+  const acc = st?.account;
+  const q = st?.quota;
+
+  $("btn-browser-login").disabled = false;
+  $("btn-device-login").disabled = false;
+  $("btn-refresh-status").textContent = "刷新状态";
+  $("btn-refresh-status").classList.remove("hidden");
+  $("btn-logout").classList.toggle("hidden", !isAuthed);
+  $("btn-browser-login").textContent = isAuthed ? "重新授权 / 换号" : "浏览器授权登录";
+  $("btn-browser-login").className = isAuthed ? "" : "primary";
+  const showDotsGuide = Boolean((isAuthed || isFallback) && acc && st?.dot && !dotOk);
+  $("dots-guide").classList.toggle("hidden", !showDotsGuide);
+
+  if (isAuthed && acc) {
+    setPill(dotOk ? "" : "warn", dotOk ? "已授权 · Dot 就绪" : "已授权 · 未检出 Dot");
+    const quotaText = q && q.codex_5h_used_percent != null
+      ? ` · Codex 额度 5h ${q.codex_5h_used_percent}% / 7d ${q.codex_7d_used_percent ?? 0}%`
+      : "";
+    const planText = acc.plan ? ` (${acc.plan})` : "";
+    const dotNote = dotOk ? "" : ` · ${st?.dot?.reason || "当前账号尚未开通主 Dot"}`;
+    $("auth-summary").textContent = `账号：${acc.emailMasked}${planText}${quotaText}${dotNote} · 代理：${st.proxy || "direct"}`;
+  } else if (isFallback && acc) {
+    setPill("warn", "未单独授权（借用本机）");
+    $("auth-summary").textContent =
+      `当前正临时只读借用本机凭据（${acc.emailMasked}，来自 ${st.source}）；建议点击下方「浏览器授权登录」绑定独立账号以自动续期。`;
+  } else {
+    setPill("muted", "未登录");
+    $("auth-summary").textContent = "尚未关联 ChatGPT 账号。点击下方「浏览器授权登录」即可一键完成授权。";
+  }
+}
+
+async function loadConfig() {
+  const cfg = (await api.config.get()) || {};
+  if (document.activeElement !== $("waitSeconds")) $("waitSeconds").value = String(cfg.waitSeconds ?? 180);
+  if (document.activeElement !== $("settleSeconds")) $("settleSeconds").value = String(cfg.settleSeconds ?? 22);
+  if (document.activeElement !== $("proxy")) $("proxy").value = typeof cfg.proxy === "string" ? cfg.proxy : "";
+}
+
+async function refreshStatus(live = true) {
+  try {
+    setPill("muted", "检测中…");
+    const st = await api.backend.call("status", { live });
+    renderStatus(st);
+    if (st?.login?.status === "pending") {
+      showPending(st.login);
+    }
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (/停用|disabled/i.test(msg)) {
+      setPill("muted", "需先启用拓展");
+      $("auth-summary").textContent = "请先点击最下方「启用此功能」，开启后点「刷新状态」即可一键授权登录 ChatGPT 账号。（下方参数随时可改）";
+      $("btn-browser-login").disabled = true;
+      $("btn-device-login").disabled = true;
+      $("btn-refresh-status").textContent = "我已启用，刷新";
+      $("btn-refresh-status").classList.remove("hidden");
+      $("btn-logout").classList.add("hidden");
+    } else {
+      setPill("warn", "检测失败");
+      showError(msg);
+    }
+  }
+}
+
+function showPending(info) {
+  activeLoginId = info.id || "";
+  $("pending-panel").classList.remove("hidden");
+  if (info.mode === "device") {
+    $("pending-title").textContent = "请在已打开的浏览器页面输入下方一次性设备码：";
+    $("pending-code").textContent = info.userCode || "";
+    $("pending-code-wrap").classList.remove("hidden");
+    $("pending-url").textContent = info.verificationUrl || "https://auth.openai.com/codex/device";
+    pendingCopyText = info.userCode || info.verificationUrl || "";
+    $("btn-copy-pending").textContent = "复制设备码";
+  } else {
+    $("pending-title").textContent = info.opened ? "已打开浏览器，请在页面里点确认授权…" : "请复制下方链接到浏览器完成授权：";
+    $("pending-code-wrap").classList.add("hidden");
+    $("pending-url").textContent = info.authUrl || "";
+    pendingCopyText = info.authUrl || "";
+    $("btn-copy-pending").textContent = "复制授权链接";
+  }
+  schedulePoll(info.mode === "device" ? 3000 : 1500);
+}
+
+function schedulePoll(delayMs) {
+  stopPolling();
+  if (!activeLoginId) return;
+  pollTimer = setTimeout(async () => {
+    try {
+      const res = await api.backend.call("pollLogin", { id: activeLoginId });
+      if (res.status === "connected") {
+        hidePending();
+        if (res.fullStatus) renderStatus(res.fullStatus);
+        else await refreshStatus(true);
+        api.toast("ChatGPT 账号授权成功");
+        return;
+      }
+      if (res.status === "failed" || res.status === "cancelled") {
+        hidePending();
+        showError(res.error || "授权未完成");
+        return;
+      }
+      if (res.status === "pending") {
+        schedulePoll(res.mode === "device" ? 3000 : 1500);
+      } else {
+        hidePending();
+      }
+    } catch (err) {
+      hidePending();
+      showError(String(err?.message || err));
+    }
+  }, delayMs);
+}
+
+$("btn-browser-login").addEventListener("click", async () => {
+  showError("");
+  try {
+    const started = await api.backend.call("startBrowserLogin", {});
+    showPending(started);
+  } catch (err) {
+    showError(String(err?.message || err));
+  }
+});
+
+$("btn-device-login").addEventListener("click", async () => {
+  showError("");
+  try {
+    const started = await api.backend.call("startDeviceLogin", {});
+    showPending(started);
+  } catch (err) {
+    showError(String(err?.message || err));
+  }
+});
+
+$("btn-copy-pending").addEventListener("click", async () => {
+  if (!pendingCopyText) return;
+  try {
+    await navigator.clipboard.writeText(pendingCopyText);
+    api.toast("已复制到剪贴板");
+  } catch {
+    api.toast("请直接选中上方文字复制");
+  }
+});
+
+$("btn-cancel-login").addEventListener("click", async () => {
+  hidePending();
+  await api.backend.call("cancelLogin", {}).catch(() => {});
+});
+
+$("btn-refresh-status").addEventListener("click", () => void refreshStatus(true));
+
+$("btn-open-dots").addEventListener("click", async () => {
+  showError("");
+  try {
+    const res = await api.backend.call("openDotsPage", {});
+    api.toast(res?.opened ? "已打开 chatgpt.com/dots，开通后点「刷新状态」" : "请复制网址到浏览器打开");
+  } catch (err) {
+    showError(String(err?.message || err));
+  }
+});
+
+$("btn-copy-dots-url").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(DOTS_WEB_URL);
+    api.toast("已复制 https://chatgpt.com/dots");
+  } catch {
+    api.toast("请手动复制：https://chatgpt.com/dots");
+  }
+});
+
+$("btn-logout").addEventListener("click", async () => {
+  showError("");
+  hidePending();
+  try {
+    const st = await api.backend.call("logout", {});
+    renderStatus(st);
+    api.toast("已退出 ChatGPT 授权");
+  } catch (err) {
+    showError(String(err?.message || err));
+  }
+});
+
+$("btn-save").addEventListener("click", async () => {
+  const waitVal = Math.max(15, Math.min(300, Math.round(Number($("waitSeconds").value) || 180)));
+  const settleVal = Math.max(5, Math.min(60, Math.round(Number($("settleSeconds").value) || 22)));
+  $("waitSeconds").value = String(waitVal);
+  $("settleSeconds").value = String(settleVal);
+  $("btn-save").disabled = true;
+  $("save-note").textContent = "保存中…";
+  try {
+    await api.config.set({
+      waitSeconds: waitVal,
+      settleSeconds: settleVal,
+      proxy: $("proxy").value.trim(),
+    });
+    $("save-note").textContent = "已保存";
+    api.toast("Dot 协作者网络设置已保存");
+  } catch (err) {
+    $("save-note").textContent = "";
+    showError(String(err?.message || err));
+  } finally {
+    $("btn-save").disabled = false;
+  }
+});
+
+api.onTheme((theme) => {
+  document.documentElement.dataset.theme = theme;
+});
+api.config.onChange(() => {
+  void loadConfig();
+});
+
+(async () => {
+  try {
+    document.documentElement.dataset.theme = await api.theme();
+  } catch {}
+  await loadConfig();
+  await refreshStatus(true);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,256 @@
+// 配色主题拓展（extensions/color-themes）：
+// - 四套精选主题都要有深浅两版，正文、次要文字、链接色按 WCAG AA（4.5:1）复算；
+// - 「我的壁纸」的取色、调色、显影度也走纯函数，同样复算对比度；
+// - CSS 只写 Codex 颜色变量，不写组件选择器。
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+const read = (file: string) => readFileSync(new URL(`../extensions/color-themes/${file}`, import.meta.url), "utf8");
+const tools = read("palette.js");
+const palettes = read("themes.js");
+const main = read("main.js");
+
+type Palette = Record<"bg" | "sidebar" | "card" | "popover" | "fg" | "muted" | "border" | "accent" | "accentText" | "accentFg", string>;
+type Theme = { name: string; description: string; light: Palette; dark: Palette };
+type AccentPreset = { name: string; light: string | null; dark: string | null };
+type Api = {
+  codexPlusColorThemes: Record<string, Theme>;
+  codexPlusColorThemeVariables: (theme: Theme, mode: "light" | "dark") => Record<string, string>;
+  codexPlusColorThemeCss: (theme: Theme) => string;
+  codexPlusWallpaperThemeCss: () => string;
+  codexPlusWallpaperAccents: Record<string, AccentPreset>;
+  codexPlusSamplePixels: (pixels: Array<[number, number, number]>) => { base: string; accent: string };
+  codexPlusDerivePalette: (sample: { base: string; accent: string }, mode: "light" | "dark", accentOverride?: string | null) => Palette;
+  codexPlusSurfaceVariables: (palette: Palette, reveal: number) => Record<string, string>;
+  codexPlusWallpaperScrim: (palette: Palette, reveal: number) => string;
+};
+
+const scope = new Function(`${tools}\n${palettes}\nreturn {
+  codexPlusColorThemes, codexPlusColorThemeVariables, codexPlusColorThemeCss,
+  codexPlusWallpaperThemeCss, codexPlusWallpaperAccents,
+  codexPlusSamplePixels, codexPlusDerivePalette, codexPlusSurfaceVariables, codexPlusWallpaperScrim,
+};`)() as Api;
+
+/** WCAG 相对亮度与对比度；主题颜色都是 #rrggbb。 */
+function luminance(hex: string): number {
+  const [r, g, b] = hex.replace("#", "").match(/../g)!.map((part) => parseInt(part, 16) / 255)
+    .map((channel) => (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+function contrast(a: string, b: string): number {
+  const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (high + 0.05) / (low + 0.05);
+}
+function alphaOf(rgba: string): number {
+  return Number(rgba.match(/,\s*([0-9.]+)\)$/)?.[1]);
+}
+function rgb(hex: string): [number, number, number] {
+  return hex.replace("#", "").match(/../g)!.map((part) => parseInt(part, 16)) as [number, number, number];
+}
+
+test("四套主题各有深浅两版，正文与次要文字达到 WCAG AA", () => {
+  const ids = Object.keys(scope.codexPlusColorThemes);
+  assert.deepEqual(ids, ["aurora", "vesper", "kanagawa", "everforest"]);
+
+  for (const id of ids) {
+    const theme = scope.codexPlusColorThemes[id];
+    assert.ok(theme.name && theme.description, `${id} 需要名称与说明`);
+    for (const mode of ["light", "dark"] as const) {
+      const palette = theme[mode];
+      const code = mode === "dark" ? palette.card : palette.sidebar;
+      const label = `${theme.name}/${mode}`;
+      assert.ok(contrast(palette.fg, palette.bg) >= 4.5, `${label} 正文对比度不足`);
+      assert.ok(contrast(palette.muted, palette.bg) >= 4.5, `${label} 次要文字对比度不足`);
+      assert.ok(contrast(palette.muted, code) >= 4.5, `${label} 代码块上的次要文字对比度不足`);
+      assert.ok(contrast(palette.accentText, palette.bg) >= 4.5, `${label} 链接色对比度不足`);
+      assert.ok(contrast(palette.accentFg, palette.accent) >= 4.5, `${label} 强调色上的文字对比度不足`);
+    }
+
+    const css = scope.codexPlusColorThemeCss(theme);
+    // 每条规则都从 :root 起头，只有变量，没有组件选择器。
+    assert.ok(css.split("\n").every((line) => line.startsWith(":root")), `${theme.name} 写了组件选择器`);
+    assert.match(css, /^:root\[data-theme="light"\],:root:not\(\[data-theme="dark"\]\)\{/m);
+    assert.match(css, /^:root\[data-theme="dark"\]\{/m);
+  }
+});
+
+test("主题映射覆盖 Codex 的主表面、文字、边框与强调色变量", () => {
+  for (const theme of Object.values(scope.codexPlusColorThemes)) {
+    for (const mode of ["light", "dark"] as const) {
+      const palette = theme[mode];
+      const variables = scope.codexPlusColorThemeVariables(theme, mode);
+      assert.equal(variables["--color-surface"], palette.bg, "聊天主表面");
+      assert.equal(variables["--color-token-main-surface-primary"], palette.bg);
+      assert.equal(variables["--color-token-side-bar-background"], palette.sidebar, "侧栏");
+      assert.equal(variables["--color-surface-tertiary"], palette.sidebar, "页面外框");
+      assert.equal(variables["--color-surface-elevated-secondary"], palette.card, "输入框");
+      assert.equal(variables["--color-token-text-primary"], palette.fg, "正文");
+      assert.equal(variables["--color-token-text-secondary"], palette.muted, "次要文字");
+      assert.equal(variables["--color-token-border"], palette.border, "边框");
+      assert.equal(variables["--color-accent"], palette.accent, "强调色");
+      assert.equal(variables["--color-token-focus-border"], palette.accent);
+    }
+  }
+});
+
+test("拓展注册四套主题与壁纸主题，并在设置页加「配色主题」分区", () => {
+  const registered: Array<{ id: string; name: string; css: string }> = [];
+  const section: { value: { title?: string; render?: unknown; options?: { id?: string } } | null } = { value: null };
+  const ctx = {
+    registerTheme: (definition: { id: string; name: string; css: string }) => registered.push(definition),
+    registerSettingsSection: (definition: { title?: string; render?: unknown }, options?: { id?: string }) => {
+      section.value = { ...definition, options };
+    },
+    themes: { current: null },
+  };
+  new Function("codexPlus", `${tools}\n${palettes}\n${main}`)({ extension: (apply: (value: typeof ctx) => void) => apply(ctx) });
+
+  assert.deepEqual(registered.map((theme) => theme.id), [
+    "color-theme-aurora", "color-theme-vesper", "color-theme-kanagawa", "color-theme-everforest",
+    "color-theme-wallpaper",
+  ]);
+  assert.deepEqual(registered.map((theme) => theme.name), ["极光琉璃", "黑金暮影", "神奈川浪", "苍松雾林", "我的壁纸"]);
+  assert.ok(registered.every((theme) => theme.css.includes("data-theme")));
+  const wallpaper = registered.find((theme) => theme.id === "color-theme-wallpaper")!;
+  assert.match(wallpaper.css, /--ct-wp-light-bg/, "壁纸主题的颜色来自运行时变量");
+  assert.ok(wallpaper.css.split("\n").every((line) => line.startsWith(":root")), "壁纸主题也不写组件选择器");
+  assert.equal(section.value?.title, "配色主题");
+  assert.equal(section.value?.options?.id, "appearance", "沿用原生「外观」分区的图标");
+  assert.equal(typeof section.value?.render, "function");
+});
+
+test("从图片像素里取出底色与高饱和强调色", () => {
+  const pixels: Array<[number, number, number]> = [];
+  for (let index = 0; index < 400; index += 1) pixels.push([160, 160, 160]);
+  for (let index = 0; index < 20; index += 1) pixels.push([230, 80, 40]);
+  const sample = scope.codexPlusSamplePixels(pixels);
+  assert.match(sample.base, /^#[0-9A-F]{6}$/);
+  assert.match(sample.accent, /^#[0-9A-F]{6}$/);
+  const [ar, , ab] = rgb(sample.accent);
+  assert.ok(ar > 180 && ar > ab, `强调色应接近画面里的橙色，实际 ${sample.accent}`);
+});
+
+test("壁纸调色板在派生表面上满足 WCAG AA（含三种智能吸色）", () => {
+  const sample = scope.codexPlusSamplePixels([[60, 90, 130], [60, 90, 130], [230, 120, 40]]);
+  for (const mode of ["light", "dark"] as const) {
+    const overrides: Array<string | null> = [null, ...Object.values(scope.codexPlusWallpaperAccents).map((preset) => preset[mode])];
+    for (const override of overrides) {
+      const palette = scope.codexPlusDerivePalette(sample, mode, override);
+      const label = `${mode}/${override || "auto"}`;
+      assert.ok(contrast(palette.fg, palette.bg) >= 4.5, `${label} 正文对比度不足`);
+      assert.ok(contrast(palette.muted, palette.bg) >= 4.5, `${label} 次要文字对比度不足`);
+      assert.ok(contrast(palette.muted, palette.card) >= 4.5, `${label} 卡片上的次要文字对比度不足`);
+      assert.ok(contrast(palette.accentText, palette.bg) >= 4.5, `${label} 链接色对比度不足`);
+      assert.ok(contrast(palette.accentFg, palette.accent) >= 4.5, `${label} 强调色上的文字对比度不足`);
+    }
+  }
+});
+
+test("显影度越高表面越透明，下拉菜单仍接近不透明，遮罩随之变淡", () => {
+  const palette = scope.codexPlusDerivePalette({ base: "#8090A0", accent: "#3060C0" }, "dark", null);
+  const opaque = scope.codexPlusSurfaceVariables(palette, 0);
+  const clear = scope.codexPlusSurfaceVariables(palette, 100);
+  for (const role of ["bg", "sidebar", "card"]) {
+    assert.ok(alphaOf(clear[role]) < alphaOf(opaque[role]), `${role} 应随显影度变透明`);
+  }
+  assert.ok(alphaOf(clear.popover) >= 0.9, "下拉菜单不跟着变透明");
+  assert.equal(clear.fg, palette.fg, "文字色保持不透明");
+  assert.ok(alphaOf(clear.bg) <= 0.05, "100% 显影度时主表面应近乎全透明，不再蒙白纱");
+  assert.ok(alphaOf(clear.sidebar) <= 0.12, "100% 显影度时侧栏只保留极轻区分");
+  assert.equal(alphaOf(scope.codexPlusWallpaperScrim(palette, 100)), 0, "100% 显影度时不额外叠加全屏蒙层");
+  assert.ok(alphaOf(scope.codexPlusWallpaperScrim(palette, 100)) < alphaOf(scope.codexPlusWallpaperScrim(palette, 0)));
+  assert.match(main, /\[data-app-shell-frame\]\[data-app-shell-page-surface="true"\]\{background-image:none;\}/, "壁纸模式下必须清空铺满全屏的侧栏渐变，禁止叠加第二层纱");
+  assert.match(main, /aside\.app-shell-left-panel\{background-color:var\(--app-shell-sidebar-docked-background\);\}/, "侧栏底色应仅作用在左侧栏元素本身");
+});
+
+test("覆盖 Codex 外框壁纸底色、侧栏文字与嵌套 data-theme 代码块变量", () => {
+  const aurora = scope.codexPlusColorThemes.aurora;
+  const auroraVars = scope.codexPlusColorThemeVariables(aurora, "light");
+  assert.equal(auroraVars["--wallpaper-chrome-fill"], aurora.light.sidebar);
+  assert.equal(auroraVars["--wallpaper-sidebar-text"], aurora.light.fg);
+  assert.equal(auroraVars["--color-border-subtle"], aurora.light.border);
+  assert.match(scope.codexPlusColorThemeCss(aurora), /^:root \[data-theme="light"\]\{/m);
+  assert.match(scope.codexPlusColorThemeCss(aurora), /^:root \[data-theme="dark"\]\{/m);
+
+  const wallpaperCss = scope.codexPlusWallpaperThemeCss();
+  assert.match(wallpaperCss, /--wallpaper-chrome-fill:transparent;/, "壁纸主题必须清空 body 外框底色，避免叠出 80% 灰白遮罩");
+  assert.match(wallpaperCss, /^:root \[data-theme="light"\]\{/m);
+  assert.match(wallpaperCss, /^:root \[data-theme="dark"\]\{/m);
+});
+
+test("浅底暗点缀色在深色模式提亮后，强调色上的文字仍满足 WCAG AA", () => {
+  for (const rawAccent of ["#000000", "#000080", "#200080", "#206000", "#006080"]) {
+    for (const base of ["#FFFFFF", "#808080", "#000000"]) {
+      for (const mode of ["light", "dark"] as const) {
+        const palette = scope.codexPlusDerivePalette({ base, accent: rawAccent }, mode, null);
+        assert.ok(
+          contrast(palette.accentFg, palette.accent) >= 4.5,
+          `${base}/${rawAccent}/${mode} 派生强调色 ${palette.accent} 配 ${palette.accentFg} 对比度不足`,
+        );
+      }
+    }
+  }
+});
+
+test("设置页开着时同步触发 renderSection 不踩 loadPromise 死区，无图片时禁用滑块", () => {
+  let renderedHtml = "";
+  let cleanup: unknown = null;
+  const fakeStyle = () => ({ id: "", textContent: "", setAttribute() {}, remove() {} });
+  const fakeDoc = {
+    documentElement: { getAttribute: () => "light", appendChild() {} },
+    head: { appendChild() {} },
+    body: { appendChild() {} },
+    getElementById: () => null,
+    createElement: () => fakeStyle(),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const container = {
+    isConnected: true,
+    innerHTML: "",
+    addEventListener() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const fakeIdb = {
+    open: () => {
+      const req: Record<string, unknown> = {};
+      queueMicrotask(() => {
+        req.error = new Error("offline");
+        if (typeof req.onerror === "function") (req.onerror as () => void)();
+      });
+      return req;
+    },
+  };
+  class FakeMutationObserver {
+    observe() {}
+    disconnect() {}
+  }
+  const ctx = {
+    registerTheme() {},
+    registerSettingsSection(definition: { render: (arg: { container: typeof container }) => unknown }) {
+      // 模拟设置页已打开时宿主在 registerSettingsSection 内立刻同步挂载分区。
+      cleanup = definition.render({ container });
+      renderedHtml = container.innerHTML;
+    },
+    themes: { current: null, apply() {} },
+    effect() {},
+    listen() {},
+    on() {},
+    onScan() {},
+    fail() {},
+    toast() {},
+  };
+  new Function("codexPlus", "document", "window", "indexedDB", "MutationObserver", `${tools}\n${palettes}\n${main}`)(
+    { extension: (apply: (value: typeof ctx) => void) => apply(ctx) },
+    fakeDoc,
+    { innerWidth: 1440, innerHeight: 900, addEventListener() {}, removeEventListener() {} },
+    fakeIdb,
+    FakeMutationObserver,
+  );
+
+  assert.equal(typeof cleanup, "function", "renderSection 应正常返回卸载清理函数，不抛 ReferenceError");
+  assert.match(renderedHtml, /data-ctg-reveal[^>]*disabled/, "未上传图片时显影度滑块应禁用");
+  assert.match(renderedHtml, /data-ctg-blur[^>]*disabled/, "未上传图片时柔焦度滑块应禁用");
+});

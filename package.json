@@ -1,0 +1,16 @@
+{
+  "name": "codex-max-extensions",
+  "version": "1.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "codex-max 独立拓展包与单元测试",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --test",
+    "build": "python3 build.py"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

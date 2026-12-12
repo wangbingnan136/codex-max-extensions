@@ -1,0 +1,59 @@
+{
+  "id": "memory-guard",
+  "name": "内存守护",
+  "version": "1.0.0",
+  "description": "在输入框下方显示 Codex 自身的内存与 CPU，点开可看各进程排名，回收页面 JS 堆、深度回收（重新加载页面），并单独列出 codex-max 自身、SSH 隧道守护和疑似残留进程。",
+  "engines": { "codexpp": 1 },
+  "renderer": ["guard.js", "main.js"],
+  "config": {
+    "cpuYellowPercent": {
+      "type": "number",
+      "title": "黄色 CPU 阈值（%）",
+      "description": "页面进程 CPU 持续超过该值时胶囊变黄",
+      "default": 50,
+      "min": 1,
+      "max": 1000
+    },
+    "cpuRedPercent": {
+      "type": "number",
+      "title": "红色 CPU 阈值（%）",
+      "description": "页面进程 CPU 持续超过该值时胶囊变红",
+      "default": 80,
+      "min": 1,
+      "max": 1000
+    },
+    "memoryYellowMb": {
+      "type": "number",
+      "title": "黄色内存阈值（MB）",
+      "description": "Codex 本体内存超过该值时胶囊变黄",
+      "default": 2048,
+      "min": 64,
+      "max": 65536
+    },
+    "memoryRedMb": {
+      "type": "number",
+      "title": "红色内存阈值（MB）",
+      "description": "Codex 本体内存超过该值时胶囊变红",
+      "default": 4096,
+      "min": 64,
+      "max": 65536
+    },
+    "sustainSeconds": {
+      "type": "number",
+      "title": "CPU 持续秒数",
+      "description": "CPU 超过阈值持续这么久才变色",
+      "default": 30,
+      "min": 5,
+      "max": 300
+    }
+  },
+  "permissions": {
+    "routes": [
+      "/memory/stats",
+      "/memory/reclaim",
+      "/memory/reclaim-deep",
+      "/memory/orphans/terminate",
+      "/manager/open"
+    ]
+  }
+}
