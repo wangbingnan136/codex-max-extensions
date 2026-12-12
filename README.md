@@ -12,15 +12,15 @@
 | `extensions/dot-chat` | Dot 协作者，带本机 MCP 和单独授权 | 单独选择 |
 | `extensions/capacity-auto-retry` | 容量错误自动重试，可配置间隔和次数 | 单独选择 |
 | `extensions/conversation-view` | 主对话和输入框居中宽度 | 单独选择 |
-| `extensions/usage-dashboard` | 用量统计、模型单价和额度 | 单独选择 |
-| `extensions/markdown-export` | 侧栏、归档会话导出 Markdown | 单独选择 |
+| `extensions/usage-dashboard` | 用量统计、模型单价和额度 | 是 |
+| `extensions/markdown-export` | 侧栏、归档会话导出 Markdown | 是 |
 | `extensions/thread-id-badge` | 侧栏创建时间和项目名 | 单独选择 |
 | `extensions/installed-plugins` | 插件侧栏、技能与提示词填入草稿 | 单独选择 |
 | `extensions/task-board` | 任务面板、任务读写与关联对话 | 单独选择 |
 | `extensions/ssh-connection-guard` | SSH 连续失败后暂停自动连接，首次连通补默认项目 | 单独选择 |
 | `extensions/sidebar-env-filter` | 侧栏按本机、远程或指定服务器筛选 | 单独选择 |
-| `extensions/session-delete` | 会话列表的删除按钮，本机会话可撤销 | 单独选择 |
-| `extensions/side-chat-save` | 自动保存 Side Chat 并收纳在主对话下方，卸载保留已存侧聊 | 单独选择 |
+| `extensions/session-delete` | 会话列表的删除按钮，本机会话可撤销 | 是 |
+| `extensions/side-chat-save` | 自动保存 Side Chat 并收纳在主对话下方，卸载保留已存侧聊 | 是 |
 | `extensions/turn-rewind` | 回答菜单里的轮次回退（实验性） | 单独选择 |
 | `extensions/thread-scroll-restore` | 切换对话时恢复上次浏览位置 | 单独选择 |
 

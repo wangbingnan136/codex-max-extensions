@@ -8,7 +8,10 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 SOURCES = ROOT / "extensions"
-RECOMMENDED = {"usage-statusline", "memory-guard", "reply-suggestions", "color-themes"}
+RECOMMENDED = {
+    "usage-statusline", "memory-guard", "reply-suggestions", "color-themes",
+    "session-delete", "side-chat-save", "markdown-export", "usage-dashboard",
+}
 
 
 def build(package, output):
