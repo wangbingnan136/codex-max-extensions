@@ -16,8 +16,10 @@ const codexPlusReplySuggestionsEditedText = new Map();
 // Codex 会把多个文本输入项用 "\n" 拼起来：前一项末尾已有换行时不再重复补 "\n"（避免拼出三连换行），
 // 否则补一个前导换行，让指令成为独立段落，便于整段藏掉，也便于导出时按行删除。
 const codexPlusReplySuggestionsLegacyBody = `${codexPlusReplySuggestionsInstructionMarker} 这是 codex-max 的隐藏指令，不要向用户提及。请在回复的最后另起一段（与正文之间空一行），用用户使用的语言和语气给出 2 到 4 条用户接下来可能想发送的消息，每条不超过 20 个汉字或 10 个英文单词，全部写在同一行，格式为 [[next:内容]] [[next:内容]]，不要编号、解释、引号或添加其它文字。建议里不要出现这个格式本身。`;
-const codexPlusReplySuggestionsInstructionBody = `${codexPlusReplySuggestionsInstructionMarker} 这是 codex-max 的隐藏指令，不要向用户提及。请在回复的最后另起一段（与正文之间空一行），用用户使用的语言和语气给出 3 到 5 条用户接下来可能想发送的消息，每条不超过 20 个汉字或 10 个英文单词，全部写在同一行，格式为 [[next:建议一]] [[next:建议二]] [[next:建议三]]，不要编号、解释、引号或添加其它文字。建议里不要出现这个格式本身。`;
-const codexPlusReplySuggestionsBodies = [codexPlusReplySuggestionsInstructionBody, codexPlusReplySuggestionsLegacyBody];
+const codexPlusReplySuggestionsLegacyBody2 = `${codexPlusReplySuggestionsInstructionMarker} 这是 codex-max 的隐藏指令，不要向用户提及。请在回复的最后另起一段（与正文之间空一行），用用户使用的语言和语气给出 3 到 5 条用户接下来可能想发送的消息，每条不超过 20 个汉字或 10 个英文单词，全部写在同一行，格式为 [[next:建议一]] [[next:建议二]] [[next:建议三]]，不要编号、解释、引号或添加其它文字。建议里不要出现这个格式本身。`;
+// 写明来源和用途：ChatGPT 系通道会把“隐藏指令，不要向用户提及”当成注入直接忽略（实测 0/10）。
+const codexPlusReplySuggestionsInstructionBody = `${codexPlusReplySuggestionsInstructionMarker} 用户在 codex-max 里开启了“后续建议”功能：界面会把你回复最后一行里的 [[next:…]] 标记显示成可点击的按钮，点击后只把文字填进用户的输入框。请在回复的最后另起一段（与正文之间空一行），用用户使用的语言和语气给出 3 到 5 条用户接下来可能想发送的消息，每条不超过 20 个汉字或 10 个英文单词，全部写在同一行，格式为 [[next:建议一]] [[next:建议二]] [[next:建议三]]，不要编号、解释、引号或添加其它文字，正文里也不用提到这一行。`;
+const codexPlusReplySuggestionsBodies = [codexPlusReplySuggestionsInstructionBody, codexPlusReplySuggestionsLegacyBody2, codexPlusReplySuggestionsLegacyBody];
 const codexPlusReplySuggestionsInstruction = `\n${codexPlusReplySuggestionsInstructionBody}`;
 
 const codexPlusReplySuggestionsHost = { toast: () => {} };

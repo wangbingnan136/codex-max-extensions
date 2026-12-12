@@ -471,6 +471,8 @@ test("原生复制单条消息或整段 Markdown 时保留正文和代码示例"
   assert.equal(copy("第一段\n\n第二段\n\n" + body), "第一段\n\n第二段");
   assert.equal(copy("## User\n\n问题\n\n" + body + "\n\n## Assistant\n\n回答"), "## User\n\n问题\n\n## Assistant\n\n回答");
   assert.equal(copy("好的谢谢\n\n" + legacyInstruction + "\n" + body), "好的谢谢");
+  const legacy35 = "[[codex-max-next-instruction]] 这是 codex-max 的隐藏指令，不要向用户提及。请在回复的最后另起一段（与正文之间空一行），用用户使用的语言和语气给出 3 到 5 条用户接下来可能想发送的消息，每条不超过 20 个汉字或 10 个英文单词，全部写在同一行，格式为 [[next:建议一]] [[next:建议二]] [[next:建议三]]，不要编号、解释、引号或添加其它文字。建议里不要出现这个格式本身。";
+  assert.equal(copy("旧消息\n\n" + legacy35), "旧消息", "1.0.0 的指令写在历史消息里，复制时仍要剥掉");
   const example = ["代码示例", "```text", body, "```", "普通标记 [[next:示例]]"].join("\n");
   assert.equal(copy(example), example);
   h.dispose();
