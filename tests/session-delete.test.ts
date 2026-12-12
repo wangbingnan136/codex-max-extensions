@@ -526,6 +526,7 @@ test("总开关关掉撤下行操作，重新打开恢复", () => {
   assert.equal(f.registered[0].definition.id, "session-delete");
   assert.equal(f.registered[0].options.id, "session-delete");
   assert.equal(f.registered[0].definition.placement, "inline");
+  assert.equal(f.registered[0].definition.uncreated, true, "宿主按声明在待创建会话行上画删除按钮");
   assert.match(f.registered[0].definition.icon, /^<svg /);
   const button: any = { dataset: {} };
   f.registered[0].definition.onMount({ button });

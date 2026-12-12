@@ -51,6 +51,8 @@
     codexPlusRowActionWhen(ctx, () => ctx.enhancementsEnabled, {
       id: "session-delete",
       placement: "inline",
+      // 待创建会话没有 id，删除只能交给原生关闭；宿主按这项声明决定是否在这种行上画按钮。
+      uncreated: true,
       label: "删除",
       icon: trashIconSvg(),
       className: buttonClass,
