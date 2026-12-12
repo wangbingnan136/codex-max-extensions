@@ -10,10 +10,15 @@
 | `extensions/usage-statusline` | 用量状态栏 | 是 |
 | `extensions/relay-fast` | 中转模型的加速档位，会修改当前模型目录 | 单独选择 |
 | `extensions/dot-chat` | Dot 协作者，带本机 MCP 和单独授权 | 单独选择 |
+| `extensions/capacity-auto-retry` | 容量错误自动重试，可配置间隔和次数 | 单独选择 |
+| `extensions/conversation-view` | 主对话和输入框居中宽度 | 单独选择 |
+| `extensions/usage-dashboard` | 用量统计、模型单价和额度 | 单独选择 |
+
+后三项需要已移除对应内置功能的第二阶段宿主。用量统计依赖本机历史读取授权。私有仓库可以使用本地目录或导入 ZIP，不需要把 GitHub 登录凭据交给桌面程序。
 
 ## 构建和验收
 
-使用 Node.js 24、npm 和 Python 3。运行 `npm ci`、`npm test`、`python3 build.py`。打包仅用 Python 标准库，生成 `dist/catalog.json` 和 6 个独立 ZIP。发布时应先在空的输出目录构建，再将该目录中的索引和所有引用的 ZIP 一起作为发布附件。构建本身不会上传。
+使用 Node.js 24、npm 和 Python 3。运行 `npm ci`、`npm test`、`python3 build.py`。打包仅用 Python 标准库，生成 `dist/catalog.json` 和 9 个独立 ZIP。发布时应先在空的输出目录构建，再将该目录中的索引和所有引用的 ZIP 一起作为发布附件。构建本身不会上传。
 
 在支持独立拓展的 codex-max 管理器里打开 **功能增强 → 官方目录与导入**，直接导入单个 ZIP。要本地预览整份目录，在启动管理器进程时设置 `CODEX_MAX_EXTENSION_CATALOG` 为此仓库的 `dist` 绝对路径。新版拓展需提高对应 `codexpp.json` 的三段式版本号。更新只安装版本号更高的包。
 

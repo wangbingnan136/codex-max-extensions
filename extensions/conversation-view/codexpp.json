@@ -1,0 +1,26 @@
+{
+  "id": "conversation-view",
+  "name": "对话居中宽度",
+  "version": "1.0.0",
+  "description": "让对话内容与输入框居中。按窗口可用空间自动收窄，停用后恢复原来的布局。",
+  "engines": {
+    "codexpp": 1
+  },
+  "renderer": [
+    "main.js"
+  ],
+  "permissions": {
+    "routes": [
+      "/diagnostics/log"
+    ]
+  },
+  "config": {
+    "maxWidth": {
+      "title": "对话最大宽度（像素）",
+      "type": "number",
+      "min": 320,
+      "max": 4000,
+      "default": 900
+    }
+  }
+}

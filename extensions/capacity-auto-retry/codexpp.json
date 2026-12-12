@@ -1,0 +1,42 @@
+{
+  "id": "capacity-auto-retry",
+  "name": "容量不足自动重试",
+  "version": "1.0.0",
+  "description": "模型容量不足时自动点击最新对话横幅里的重试按钮，并在浮标上显示等待、暂停和次数上限状态。",
+  "engines": {
+    "codexpp": 1
+  },
+  "renderer": [
+    "main.js"
+  ],
+  "config": {
+    "intervalSeconds": {
+      "type": "number",
+      "title": {
+        "zh": "重试间隔（秒）",
+        "en": "Retry interval (seconds)"
+      },
+      "description": {
+        "zh": "两次自动重试之间的等待时间，0 表示立即重试（内部保留 1 秒下限，避免连发）。",
+        "en": "Delay between automatic retries. Zero retries immediately, with a one-second floor to prevent a tight loop."
+      },
+      "default": 0,
+      "min": 0,
+      "max": 600
+    },
+    "maxAttempts": {
+      "type": "number",
+      "title": {
+        "zh": "最大重试次数",
+        "en": "Maximum attempts"
+      },
+      "description": {
+        "zh": "同一轮容量错误最多自动重试多少次；达到上限后可在浮标上手动继续。",
+        "en": "Maximum automatic retries for one capacity-error run. Continue manually from the chip after reaching the limit."
+      },
+      "default": 15,
+      "min": 1,
+      "max": 200
+    }
+  }
+}
