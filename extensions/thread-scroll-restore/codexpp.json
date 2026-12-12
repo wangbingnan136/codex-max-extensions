@@ -1,0 +1,16 @@
+{
+  "id": "thread-scroll-restore",
+  "name": "切换对话保留位置",
+  "version": "1.0.0",
+  "description": "切换对话时恢复上一次浏览位置。",
+  "engines": {
+    "codexpp": 1
+  },
+  "renderer": [
+    "scroll.js",
+    "main.js"
+  ],
+  "permissions": {
+    "native": true
+  }
+}

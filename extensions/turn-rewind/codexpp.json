@@ -1,0 +1,9 @@
+{
+  "id": "turn-rewind",
+  "name": "轮次回退",
+  "version": "1.0.0",
+  "description": "在回答菜单中撤销本轮及后续轮次的可恢复操作，AI 报告全部完成后才截断会话。仅支持本地聊天；恢复记录保存在本机，不是系统快照。实验性功能。",
+  "engines": { "codexpp": 1 },
+  "renderer": ["controller.js", "main.js"],
+  "permissions": { "native": true }
+}
