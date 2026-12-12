@@ -9,7 +9,6 @@
 | `extensions/reply-suggestions` | 后续建议 | 是 |
 | `extensions/usage-statusline` | 用量状态栏 | 是 |
 | `extensions/relay-fast` | 中转模型的加速档位，会修改模型目录，卸载时按目录撤回 | 单独选择 |
-| `extensions/dot-chat` | Dot 协作者，带本机 MCP 和单独授权 | 单独选择 |
 | `extensions/capacity-auto-retry` | 容量错误自动重试，可配置间隔和次数 | 单独选择 |
 | `extensions/conversation-view` | 主对话和输入框居中宽度 | 单独选择 |
 | `extensions/usage-dashboard` | 用量统计、模型单价和额度 | 是 |
@@ -28,11 +27,11 @@
 
 从 [最新发布页](https://github.com/wangbingnan136/codex-max-extensions/releases/latest) 下载单个 ZIP，或通过支持独立拓展的管理器选择安装。包声明的权限可在安装前查看。使用可信来源的拓展，后台与页面脚本能在本机运行代码。
 
-完整的 19 项功能需要支持第五阶段拓展接口的宿主，此时宿主已没有内置拓展。两个 SSH 拓展依赖宿主共享的连接状态接口，可单独或同时安装。会话删除、侧边对话保存、轮次回退、切换对话保留位置声明了 `native` 权限，旧版宿主仍内置这些功能，会拒绝安装。旧版如已内置同名功能，请勿重复安装。用量统计还需要本机用量历史授权。任务面板卸载后会保留用户创建的任务文件。
+完整的 18 项功能需要支持第五阶段拓展接口的宿主，此时宿主已没有内置拓展。两个 SSH 拓展依赖宿主共享的连接状态接口，可单独或同时安装。会话删除、侧边对话保存、轮次回退、切换对话保留位置声明了 `native` 权限，旧版宿主仍内置这些功能，会拒绝安装。旧版如已内置同名功能，请勿重复安装。用量统计还需要本机用量历史授权。任务面板卸载后会保留用户创建的任务文件。
 
 ## 构建和验收
 
-使用 Node.js 24、npm 和 Python 3。运行 `npm ci`、`npm test`、`python3 build.py`。打包仅用 Python 标准库，生成 `dist/catalog.json` 和 19 个独立 ZIP。发布时应先在空的输出目录构建，再将该目录中的索引和所有引用的 ZIP 一起作为发布附件。构建本身不会上传。
+使用 Node.js 24、npm 和 Python 3。运行 `npm ci`、`npm test`、`python3 build.py`。打包仅用 Python 标准库，生成 `dist/catalog.json` 和 18 个独立 ZIP。发布时应先在空的输出目录构建，再将该目录中的索引和所有引用的 ZIP 一起作为发布附件。构建本身不会上传。
 
 在支持独立拓展的 codex-max 管理器里打开 **功能增强 → 官方目录与导入**，直接导入单个 ZIP。要本地预览整份目录，在启动管理器进程时设置 `CODEX_MAX_EXTENSION_CATALOG` 为此仓库的 `dist` 绝对路径。新版拓展需提高对应 `codexpp.json` 的三段式版本号。更新只安装版本号更高的包。
 
