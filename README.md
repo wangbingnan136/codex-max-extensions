@@ -13,12 +13,20 @@
 | `extensions/capacity-auto-retry` | 容量错误自动重试，可配置间隔和次数 | 单独选择 |
 | `extensions/conversation-view` | 主对话和输入框居中宽度 | 单独选择 |
 | `extensions/usage-dashboard` | 用量统计、模型单价和额度 | 单独选择 |
+| `extensions/markdown-export` | 侧栏、归档会话导出 Markdown | 单独选择 |
+| `extensions/thread-id-badge` | 侧栏创建时间和项目名 | 单独选择 |
+| `extensions/installed-plugins` | 插件侧栏、技能与提示词填入草稿 | 单独选择 |
+| `extensions/task-board` | 任务面板、任务读写与关联对话 | 单独选择 |
 
-后三项需要已移除对应内置功能的第二阶段宿主。用量统计依赖本机历史读取授权。私有仓库可以使用本地目录或导入 ZIP，不需要把 GitHub 登录凭据交给桌面程序。
+## 安装
+
+从 [最新发布页](https://github.com/wangbingnan136/codex-max-extensions/releases/latest) 下载单个 ZIP，或通过支持独立拓展的管理器选择安装。包声明的权限可在安装前查看。使用可信来源的拓展，后台与页面脚本能在本机运行代码。
+
+完整的 13 项功能需要支持第三阶段拓展接口的宿主。旧版如已内置同名功能，请勿重复安装。用量统计还需要本机用量历史授权。任务面板卸载后会保留用户创建的任务文件。
 
 ## 构建和验收
 
-使用 Node.js 24、npm 和 Python 3。运行 `npm ci`、`npm test`、`python3 build.py`。打包仅用 Python 标准库，生成 `dist/catalog.json` 和 9 个独立 ZIP。发布时应先在空的输出目录构建，再将该目录中的索引和所有引用的 ZIP 一起作为发布附件。构建本身不会上传。
+使用 Node.js 24、npm 和 Python 3。运行 `npm ci`、`npm test`、`python3 build.py`。打包仅用 Python 标准库，生成 `dist/catalog.json` 和 13 个独立 ZIP。发布时应先在空的输出目录构建，再将该目录中的索引和所有引用的 ZIP 一起作为发布附件。构建本身不会上传。
 
 在支持独立拓展的 codex-max 管理器里打开 **功能增强 → 官方目录与导入**，直接导入单个 ZIP。要本地预览整份目录，在启动管理器进程时设置 `CODEX_MAX_EXTENSION_CATALOG` 为此仓库的 `dist` 绝对路径。新版拓展需提高对应 `codexpp.json` 的三段式版本号。更新只安装版本号更高的包。
 

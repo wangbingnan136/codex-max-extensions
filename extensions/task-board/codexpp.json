@@ -1,0 +1,19 @@
+{
+  "id": "task-board",
+  "name": "任务面板",
+  "version": "1.0.0",
+  "description": "管理任务、状态与关联的 Codex 对话。任务数据保存在本机，每个任务一个 Markdown 文件。",
+  "engines": {
+    "codexpp": 1
+  },
+  "renderer": [
+    "styles.js",
+    "page.js",
+    "main.js"
+  ],
+  "permissions": {
+    "routes": [
+      "/task-board"
+    ]
+  }
+}

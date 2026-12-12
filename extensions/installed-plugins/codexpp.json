@@ -1,0 +1,19 @@
+{
+  "id": "installed-plugins",
+  "name": "已安装插件",
+  "version": "1.0.0",
+  "description": "在 Codex 新标签页的「文件 / 终端 / 变更」旁加入插件入口，浏览、搜索和筛选已安装插件，并将插件提及或示例提示词填入聊天草稿。",
+  "engines": {
+    "codexpp": 1
+  },
+  "renderer": [
+    "main.js"
+  ],
+  "permissions": {
+    "routes": [
+      "/plugins/read",
+      "/plugins/installed",
+      "/user-scripts/list"
+    ]
+  }
+}

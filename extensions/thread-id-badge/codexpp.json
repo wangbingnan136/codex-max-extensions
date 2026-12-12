@@ -1,0 +1,15 @@
+{
+  "id": "thread-id-badge",
+  "name": "会话创建时间与项目",
+  "description": "在侧栏会话标题前显示本地创建时间和项目名称。无法确认的字段留空。",
+  "version": "1.0.0",
+  "engines": {
+    "codexpp": 1
+  },
+  "renderer": [
+    "main.js"
+  ],
+  "permissions": {
+    "routes": []
+  }
+}
