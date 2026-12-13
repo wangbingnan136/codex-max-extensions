@@ -11,6 +11,7 @@ const codexPlusImageCapsuleMapMarker = "[[codex-max-image-map]]";
 const codexPlusImageCapsuleStyleId = "codex-plus-image-capsule-style";
 const codexPlusImageCapsuleHiddenAttr = "data-codex-plus-image-map-hidden";
 const codexPlusImageCapsuleTileHiddenAttr = "data-codex-plus-inline-tile-hidden";
+const codexPlusImageCapsuleSentTileHiddenAttr = "data-codex-plus-sent-tile-hidden";
 const codexPlusImageCapsuleLaneCollapsedAttr = "data-codex-plus-inline-lane-collapsed";
 const codexPlusImageCapsuleFallbackAttr = "data-codex-plus-image-capsule";
 const codexPlusImageCapsuleChipAttr = "data-codex-plus-inline-img";
@@ -209,6 +210,60 @@ function codexPlusImageCapsuleStripMapLines(text) {
   if (!before) return after;
   if (!after) return before;
   return `${before}\n${after}`;
+}
+
+// Markdown may split the generated mapping into a paragraph, lists, and a closing paragraph.
+// Keep the original nodes so the host can still re-render them and disabling the extension restores display.
+function codexPlusImageCapsuleFindRenderedMap(bubble) {
+  const none = { blocks: [], text: "" };
+  const closing = "Always resolve every [Image #N], 图片N, or 图N mentioned by the user to its exact mapped image above.";
+  const normalize = (value) => String(value || "").replaceAll(String.fromCharCode(96), "").replace(/\s+/g, " ").trim();
+  for (const start of bubble.querySelectorAll("p, li, div")) {
+    if (start.closest("pre, code, blockquote") || start.querySelector("p, li, div, ul, ol")) continue;
+    if (!normalize(start.textContent).startsWith(
+      codexPlusImageCapsuleMapMarker + " Inline image references",
+    )) continue;
+    const blocks = [];
+    for (let block = start; block && blocks.length < 40; block = block.nextElementSibling) {
+      if (block.matches("pre, blockquote")) break;
+      blocks.push(block);
+      if (normalize(block.textContent).endsWith(closing)) {
+        return { blocks, text: blocks.map((node) => node.textContent || "").join("\n") };
+      }
+    }
+  }
+  return none;
+}
+
+function codexPlusImageCapsuleMappedNumbers(text) {
+  const out = [];
+  for (const match of text.matchAll(/Attached image (\d+)\s*\(raw tag\s*\[Image #\d+\]\)\s*=\s*user's\s*\[Image #(\d+)\]/g)) {
+    if (Number(match[1]) !== out.length + 1) return [];
+    out.push(Number(match[2]));
+  }
+  return new Set(out).size === out.length ? out : [];
+}
+
+function codexPlusImageCapsuleSentTiles(bubble, mappedCount) {
+  const selector = ".composer-attachment-surface, [data-message-attachment]";
+  for (let box = bubble.parentElement, depth = 0; box && depth < 4; box = box.parentElement, depth++) {
+    if (box.querySelectorAll("[data-user-message-bubble]").length !== 1) break;
+    const collect = (query) => [...box.querySelectorAll(query)].filter((tile) =>
+      !tile.contains(bubble) && !bubble.contains(tile)
+      && !tile.closest("[data-codex-composer-root], [data-markdown-text-style], [data-response-annotation-target]")
+      && (tile.compareDocumentPosition(bubble) & 4) !== 0
+      && !tile.parentElement?.closest(query) && tile.querySelector("img")
+    );
+    const native = collect(selector);
+    if (native.length) return native;
+    if (mappedCount > 0) {
+      const buttons = collect("button:has(img), [role='button']:has(img)").filter((tile) =>
+        !tile.textContent?.trim()
+      );
+      if (buttons.length === mappedCount) return buttons;
+    }
+  }
+  return [];
 }
 
 function codexPlusImageCapsuleIsImageInputItem(item) {
@@ -596,6 +651,9 @@ if (typeof globalThis !== "undefined") {
     codexPlusImageCapsuleExtractImageNumbers,
     codexPlusImageCapsuleBuildMapBlock,
     codexPlusImageCapsuleStripMapLines,
+    codexPlusImageCapsuleFindRenderedMap,
+    codexPlusImageCapsuleMappedNumbers,
+    codexPlusImageCapsuleSentTiles,
     codexPlusImageCapsuleSyncTurnParams,
     codexPlusImageCapsuleInsertNode,
     codexPlusImageCapsuleCollectDocChips,
@@ -632,7 +690,8 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         margin-bottom: 0 !important;
         margin-block-end: 0 !important;
       }
-      [${codexPlusImageCapsuleTileHiddenAttr}="true"] {
+      [${codexPlusImageCapsuleTileHiddenAttr}="true"],
+      [${codexPlusImageCapsuleSentTileHiddenAttr}="true"] {
         display: none !important;
       }
       [data-composer-attachments][${codexPlusImageCapsuleLaneCollapsedAttr}="true"] {
@@ -1107,19 +1166,18 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
 
       // 2. 隐藏已发用户气泡中的 [[codex-max-image-map]] 段落，并把 [Image #N] 渲染成胶囊
       const hiddenNow = new Set();
+      const hiddenTilesNow = new Set();
       for (const bubble of document.querySelectorAll("[data-user-message-bubble]")) {
-        for (const p of bubble.querySelectorAll("p")) {
-          if (p.closest("pre, code, blockquote") || p.querySelector("code, img, a, button")) continue;
-          const txt = (p.textContent || "").trim();
-          if (txt.startsWith(codexPlusImageCapsuleMapMarker)) {
-            p.setAttribute(codexPlusImageCapsuleHiddenAttr, "true");
-            hiddenNow.add(p);
-            const prev = p.previousElementSibling;
-            if (prev?.getAttribute?.("data-markdown-copy") === "blank-lines") {
-              prev.setAttribute(codexPlusImageCapsuleHiddenAttr, "true");
-              hiddenNow.add(prev);
-            }
+        const map = codexPlusImageCapsuleFindRenderedMap(bubble);
+        const preceding = map.blocks[0]?.previousElementSibling;
+        if (preceding?.getAttribute("data-markdown-copy") === "blank-lines") {
+          map.blocks.unshift(preceding);
+        }
+        for (const block of map.blocks) {
+          if (block.getAttribute(codexPlusImageCapsuleHiddenAttr) !== "true") {
+            block.setAttribute(codexPlusImageCapsuleHiddenAttr, "true");
           }
+          hiddenNow.add(block);
         }
 
         // 纯文本气泡兜底隐藏
@@ -1137,24 +1195,11 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         }
 
         // 把已发用户气泡里的 [Image #N] 渲染为紧凑胶囊，并关联同条消息的缩略图（点击调用原生放大）
-        const turnContainer = bubble.parentElement;
-        const turnTiles = turnContainer
-          ? [...turnContainer.querySelectorAll(".composer-attachment-surface")].filter(
-              (el) => !bubble.contains(el) && el.querySelector("img") && !el.parentElement?.classList?.contains("composer-attachment-surface"),
-            )
-          : [];
-        const refs = codexPlusImageCapsuleExtractImageNumbers(bubble.textContent || "");
-        if (!refs.ordered.length) continue;
-
-        // 建立 number -> 原生缩略图 tile 的映射（按出现顺序一一对应本条消息里的图片）
+        const mapped = codexPlusImageCapsuleMappedNumbers(map.text);
+        const turnTiles = codexPlusImageCapsuleSentTiles(bubble, mapped.length);
         const numToTile = new Map();
-        const usedTiles = new Set();
-        for (const num of refs.ordered) {
-          const nextTile = turnTiles.find((t) => !usedTiles.has(t));
-          if (nextTile) {
-            usedTiles.add(nextTile);
-            numToTile.set(num, nextTile);
-          }
+        if (mapped.length && turnTiles.length === mapped.length) {
+          mapped.forEach((num, idx) => numToTile.set(num, turnTiles[idx]));
         }
 
         // 替换纯文本节点里的 [Image #N] 为行内胶囊 span
@@ -1163,7 +1208,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         while (walker.nextNode()) {
           const tn = walker.currentNode;
           const parent = tn.parentElement;
-          if (!parent || parent.closest("pre, code, .codex-plus-sent-img-chip") || parent.getAttribute(codexPlusImageCapsuleHiddenAttr) === "true") continue;
+          if (!parent || parent.closest("pre, code, .codex-plus-sent-img-chip") || parent.closest(`[${codexPlusImageCapsuleHiddenAttr}="true"]`)) continue;
           if (tn.nodeValue && /\[Image #\d+\]/.test(tn.nodeValue)) textNodes.push(tn);
         }
         for (const tn of textNodes) {
@@ -1184,17 +1229,6 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
             chip.setAttribute(codexPlusImageCapsuleChipLabelAttr, codexPlusImageCapsuleFormatLabel(num, zh));
             chip.setAttribute("role", "button");
             chip.setAttribute("tabindex", "0");
-            const linkedTile = numToTile.get(num);
-            const linkedImg = linkedTile?.querySelector("img");
-            const imgSrc = linkedImg?.currentSrc || linkedImg?.getAttribute("src") || "";
-            if (imgSrc) {
-              chip.style.setProperty("--codex-plus-thumb", codexPlusImageCapsuleCssUrl(imgSrc));
-              chip.dataset.codexPlusThumbSrc = imgSrc;
-              chip.dataset.codexPlusThumbName = linkedTile?.getAttribute("aria-label") || linkedImg?.getAttribute("alt") || "";
-            }
-            if (linkedTile) {
-              chip._codexPlusLinkedTile = linkedTile;
-            }
             frag.appendChild(chip);
             last = m.index + m[0].length;
           }
@@ -1204,14 +1238,43 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
           }
         }
 
-        // 若本条消息里每个原生图片缩略图都已对应到气泡里的行内胶囊，则隐藏重复的大缩略图卡片
-        if (turnTiles.length > 0 && usedTiles.size === turnTiles.length) {
-          for (const tile of turnTiles) {
-            tile.setAttribute(codexPlusImageCapsuleTileHiddenAttr, "true");
+        const chips = [...bubble.querySelectorAll(".codex-plus-sent-img-chip")].filter(
+          (chip) => !chip.closest(`[${codexPlusImageCapsuleHiddenAttr}="true"]`)
+        );
+        // Older turns can lack a map. Keep the native cards if any pairing is ambiguous.
+        if (!map.blocks.length && !bubble.textContent?.includes(codexPlusImageCapsuleMapMarker)) {
+          const numbers = [...new Set(chips.map((chip) => Number(chip.getAttribute(codexPlusImageCapsuleChipAttr))))];
+          if (turnTiles.length === numbers.length) {
+            numbers.forEach((num, idx) => numToTile.set(num, turnTiles[idx]));
           }
+        }
+        for (const chip of chips) {
+          const tile = numToTile.get(Number(chip.getAttribute(codexPlusImageCapsuleChipAttr)));
+          const img = tile?.querySelector("img");
+          const src = img?.currentSrc || img?.getAttribute("src") || "";
+          if (!tile || !src) {
+            chip.style.removeProperty("--codex-plus-thumb");
+            delete chip.dataset.codexPlusThumbSrc;
+            delete chip.dataset.codexPlusThumbName;
+            delete chip._codexPlusLinkedTile;
+            continue;
+          }
+          if (chip.dataset.codexPlusThumbSrc !== src) {
+            chip.style.setProperty("--codex-plus-thumb", codexPlusImageCapsuleCssUrl(src));
+            chip.dataset.codexPlusThumbSrc = src;
+          }
+          chip.dataset.codexPlusThumbName = tile.getAttribute("aria-label") || img.getAttribute("alt") || "";
+          chip._codexPlusLinkedTile = tile;
+          if (tile.getAttribute(codexPlusImageCapsuleSentTileHiddenAttr) !== "true") {
+            tile.setAttribute(codexPlusImageCapsuleSentTileHiddenAttr, "true");
+          }
+          hiddenTilesNow.add(tile);
         }
       }
 
+      for (const tile of document.querySelectorAll(`[${codexPlusImageCapsuleSentTileHiddenAttr}]`)) {
+        if (!hiddenTilesNow.has(tile)) tile.removeAttribute(codexPlusImageCapsuleSentTileHiddenAttr);
+      }
       for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleHiddenAttr}="true"]`)) {
         if (!hiddenNow.has(el)) el.removeAttribute(codexPlusImageCapsuleHiddenAttr);
       }
@@ -1459,6 +1522,9 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         fallbackMarked.clear();
         for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleTileHiddenAttr}]`)) {
           el.removeAttribute(codexPlusImageCapsuleTileHiddenAttr);
+        }
+        for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleSentTileHiddenAttr}]`)) {
+          el.removeAttribute(codexPlusImageCapsuleSentTileHiddenAttr);
         }
         for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleLaneCollapsedAttr}]`)) {
           el.removeAttribute(codexPlusImageCapsuleLaneCollapsedAttr);

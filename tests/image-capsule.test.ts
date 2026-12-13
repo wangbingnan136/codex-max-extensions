@@ -172,3 +172,73 @@ test("does not touch structured Codex control envelopes", () => {
   });
   assert.equal(next, params);
 });
+
+
+test("finds the complete rendered map across Markdown siblings without hiding adjacent user text", () => {
+  const core = loadCore();
+  const nodes = [
+    { textContent: "我的正文 [Image #7]" },
+    { textContent: "[[codex-max-image-map]] Inline image references ([Image #N] / 图片N / 图N)" },
+    { textContent: "Attached image 1 (raw tag [Image #1]) = user's [Image #7] (a.png)" },
+    { textContent: "Always resolve every [Image #N], 图片N, or 图N mentioned by the user to its exact mapped image above." },
+    { textContent: "还有一句正文" },
+  ].map((node) => Object.assign(node, {
+    closest: () => null,
+    querySelector: () => null,
+    matches: () => false,
+    nextElementSibling: null as any,
+  }));
+  nodes.forEach((node, i) => node.nextElementSibling = nodes[i + 1] || null);
+  const bubble = { querySelectorAll: () => nodes };
+  const map = core.codexPlusImageCapsuleFindRenderedMap(bubble);
+  assert.deepEqual(Array.from(map.blocks), nodes.slice(1, 4));
+  assert.deepEqual(Array.from(core.codexPlusImageCapsuleMappedNumbers(map.text)), [7]);
+
+  nodes[1].closest = () => ({}) as any;
+  assert.equal(core.codexPlusImageCapsuleFindRenderedMap(bubble).blocks.length, 0);
+  nodes[1].closest = () => null;
+  nodes[2].nextElementSibling = null;
+  assert.equal(core.codexPlusImageCapsuleFindRenderedMap(bubble).blocks.length, 0);
+});
+
+test("takes current attachment ordinal from rendered rows even when filenames and history contain references", () => {
+  const core = loadCore();
+  const text = "Attached image 1 (raw tag [Image #1]) = user's [Image #9] (a.png)\n"
+    + "Attached image 2 (raw tag [Image #2]) = user's [Image #4] (b.png)\n"
+    + "Earlier turns in this conversation: [Image #1] = old.png";
+  assert.deepEqual(Array.from(core.codexPlusImageCapsuleMappedNumbers(text)), [9, 4]);
+  assert.deepEqual(Array.from(core.codexPlusImageCapsuleMappedNumbers(text.replace("Attached image 2", "Attached image 3"))), []);
+});
+
+test("finds only preceding image buttons in the same sent turn when native classes are absent", () => {
+  const core = loadCore();
+  const oldTile = {};
+  const bubble: any = { parentElement: null, contains: () => false };
+  const candidate = (position: number, excluded = false, caption = "") => ({
+    parentElement: { closest: () => null },
+    textContent: caption,
+    contains: () => false,
+    closest: () => excluded ? {} : null,
+    compareDocumentPosition: () => position,
+    querySelector: () => ({}),
+  });
+  const inline = candidate(4);
+  const afterBubble = candidate(2);
+  const composer = candidate(4, true);
+  const file = candidate(4, false, "PDF");
+  const outer = {
+    querySelectorAll: (selector: string) => selector === "[data-user-message-bubble]"
+      ? [bubble, {}] : [oldTile],
+  };
+  bubble.parentElement = {
+    parentElement: outer,
+    querySelectorAll: (selector: string) => {
+      if (selector === "[data-user-message-bubble]") return [bubble];
+      if (selector.startsWith(".composer-attachment-surface")) return [];
+      return [inline, afterBubble, composer, file];
+    },
+  };
+  assert.deepEqual(Array.from(core.codexPlusImageCapsuleSentTiles(bubble, 1)), [inline]);
+  assert.deepEqual(Array.from(core.codexPlusImageCapsuleSentTiles(bubble, 2)), []);
+  assert.deepEqual(Array.from(core.codexPlusImageCapsuleSentTiles(bubble, 0)), []);
+});
