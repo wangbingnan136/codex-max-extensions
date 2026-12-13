@@ -36,25 +36,24 @@ codexPlus.extension({
         : runtimeConfig.defaultTier,
       "fast",
     );
-    let downgradedScopes = pruneExpiredDowngrades(ctx.storage.get(RELAY_FAST_STORAGE_DOWNGRADED, {}));
+    let downgradedScopes = cleanDowngrades(ctx.storage.get(RELAY_FAST_STORAGE_DOWNGRADED, {}));
     const verifiedScopes = new Set(
       Array.isArray(ctx.storage.get(RELAY_FAST_STORAGE_VERIFIED, []))
         ? ctx.storage.get(RELAY_FAST_STORAGE_VERIFIED, [])
         : [],
     );
 
-    function pruneExpiredDowngrades(raw) {
+    function cleanDowngrades(raw) {
       const next = {};
       if (!raw || typeof raw !== "object") return next;
-      const now = Date.now();
       for (const [key, at] of Object.entries(raw)) {
-        if (relayFastIsScopeDowngraded(raw, key, now)) next[key] = Number(at);
+        if (relayFastIsScopeDowngraded(raw, key)) next[key] = Number(at);
       }
       return next;
     }
 
     function saveDowngradedScopes() {
-      downgradedScopes = pruneExpiredDowngrades(downgradedScopes);
+      downgradedScopes = cleanDowngrades(downgradedScopes);
       ctx.storage.set(RELAY_FAST_STORAGE_DOWNGRADED, downgradedScopes);
     }
 

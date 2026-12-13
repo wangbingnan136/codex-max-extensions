@@ -438,6 +438,23 @@ test("点击切换到 Ultrafast 后遇到套餐不支持报错，自动降级为
   assert.equal(btn.dataset.downgraded, "true");
 });
 
+test("Ultrafast 被拒后永久记住降级，过多久都不再自动试 Ultra", async () => {
+  const h = createHarness({
+    initialStorage: {
+      manualOverride: true,
+      desiredTier: "ultrafast",
+      downgradedScopes: { "codex-aeon": Date.now() - 30 * 24 * 60 * 60 * 1000 },
+    },
+  });
+  await h.settle();
+  const params = h.runRequest("turn/start", {
+    threadId: "01a25bb7-1111-7222-8333-444455557777",
+    model: "codex-aeon/gpt-6.2-sol",
+    input: [{ type: "text", text: "hi" }],
+  });
+  assert.equal(params.serviceTier, "priority");
+});
+
 test("别的对话里出现的套餐报错不会把这一轮的输入重发进当前对话", async () => {
   const h = createHarness();
   await h.settle();
@@ -734,6 +751,56 @@ test("用户改过拓展生成的模型后，撤回不能删除该模型", () =>
     fs.writeFileSync(ws.catalogPath, JSON.stringify(edited));
     cleanupRelayFastCatalog(ws);
     assert.deepEqual(JSON.parse(fs.readFileSync(ws.catalogPath, "utf8")), edited);
+  } finally { fs.rmSync(ws.tmp, { recursive: true, force: true }); }
+});
+
+test("补齐当前模型时只记整条新增，第二次同步与清理都能读回记录并原样撤回", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    const original = { models: [{ slug: "other", base_instructions: "seed" }] };
+    fs.writeFileSync(ws.catalogPath, JSON.stringify(original));
+    assert.equal((syncRelayFastCatalog(ws) as any).ok, true);
+    assert.equal((syncRelayFastCatalog(ws) as any).ok, true, "记录不能把自己写坏");
+    const cleaned = cleanupRelayFastCatalog(ws) as any;
+    assert.equal(cleaned.ok, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(ws.catalogPath, "utf8")), original);
+  } finally { fs.rmSync(ws.tmp, { recursive: true, force: true }); }
+});
+
+test("拓展补的模型被配置工具重写后，新的档位补丁取代旧的整条归属，清理只撤档位", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    fs.writeFileSync(ws.catalogPath, JSON.stringify({ models: [{ slug: "other", base_instructions: "seed" }] }));
+    syncRelayFastCatalog(ws);
+    const regenerated = { models: [{ slug: "auto/gpt-6.2-sol", base_instructions: "magpie", service_tiers: [{ id: "priority", name: "P" }], additional_speed_tiers: ["fast"] }] };
+    fs.writeFileSync(ws.catalogPath, JSON.stringify(regenerated));
+    assert.equal((syncRelayFastCatalog(ws) as any).ok, true);
+    assert.equal((syncRelayFastCatalog(ws) as any).ok, true);
+    assert.equal(cleanupRelayFastCatalog(ws).ok, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(ws.catalogPath, "utf8")), regenerated);
+  } finally { fs.rmSync(ws.tmp, { recursive: true, force: true }); }
+});
+
+test("旧版写坏的混合记录（整条新增又带档位）读取时自愈，同步不再永久失败", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    const catalog = { models: [{ slug: "auto/gpt-6.2-sol", base_instructions: "magpie", service_tiers: [{ id: "priority", name: "P" }], additional_speed_tiers: ["fast"] }] };
+    fs.writeFileSync(ws.catalogPath, JSON.stringify(catalog));
+    fs.writeFileSync(ws.patchRecordPath, JSON.stringify({
+      schema: 2,
+      owner: "relay-fast",
+      catalogs: { [ws.catalogPath]: { realPath: fs.realpathSync(ws.catalogPath), record: { models: { "auto/gpt-6.2-sol": {
+        addedTiers: ["priority", "ultrafast"], addedFastFlag: true, createdSpeed: true,
+        addedModel: "auto/gpt-6.2-sol", createdDigest: "d".repeat(64),
+      } } } } },
+    }));
+    assert.equal((syncRelayFastCatalog(ws) as any).ok, true);
+    assert.match(fs.readFileSync(ws.catalogPath, "utf8"), /ultrafast/);
+    assert.equal(cleanupRelayFastCatalog(ws).ok, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(ws.catalogPath, "utf8")), catalog);
   } finally { fs.rmSync(ws.tmp, { recursive: true, force: true }); }
 });
 
