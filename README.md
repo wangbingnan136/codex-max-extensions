@@ -1,34 +1,68 @@
 # codex-max 独立拓展
 
-每个子目录对应一个可单独安装的 ZIP。维护拓展和运行测试无需检出宿主。沿用上游的 [AGPL-3.0](LICENSE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。
+**把 Codex 的工作台，装成你顺手的样子。**
 
-| 目录 | 功能 | 推荐组合 |
+从输入框里的图片胶囊，到会话整理、任务面板和用量观察。19 个拓展分别打包，可单独安装、升级和卸载。
+
+[浏览拓展官网](https://wangbingnan136.github.io/codex-max-extensions/) · [下载最新发布](https://github.com/wangbingnan136/codex-max-extensions/releases/latest) · [阅读开发文档](docs/API.md)
+
+## 快速安装
+
+1. 使用支持独立拓展接口的 codex-max，打开 **功能增强 → 官方目录与导入**。
+2. 从官方目录安装，或在[最新发布](https://github.com/wangbingnan136/codex-max-extensions/releases/latest)下载所需拓展的 ZIP 后导入。选择对应插件的 ZIP，无需解压。
+3. 安装前查看权限。旧宿主如已内置同名功能，请勿重复安装；当前目录完整功能需要支持第五阶段拓展接口的宿主。
+
+## 拓展图鉴
+
+按用途选装。标为「推荐组合」的 8 项对应发布目录的推荐配置，其他功能可按需补充。
+
+### 写作与对话
+
+| 拓展 | 能做什么 | 标记 |
 | --- | --- | --- |
-| `extensions/color-themes` | 配色与壁纸 | 是 |
-| `extensions/memory-guard` | 内存守护 | 是 |
-| `extensions/reply-suggestions` | 后续建议 | 是 |
-| `extensions/usage-statusline` | 用量状态栏 | 是 |
-| `extensions/relay-fast` | 中转模型的加速档位，会修改模型目录，卸载时按目录撤回 | 单独选择 |
-| `extensions/capacity-auto-retry` | 容量错误自动重试，可配置间隔和次数 | 单独选择 |
-| `extensions/conversation-view` | 主对话和输入框居中宽度 | 单独选择 |
-| `extensions/usage-dashboard` | 用量统计、模型单价和额度 | 是 |
-| `extensions/markdown-export` | 侧栏、归档会话导出 Markdown | 是 |
-| `extensions/thread-id-badge` | 侧栏创建时间和项目名 | 单独选择 |
-| `extensions/installed-plugins` | 插件侧栏、技能与提示词填入草稿 | 单独选择 |
-| `extensions/task-board` | 任务面板、任务读写与关联对话 | 单独选择 |
-| `extensions/ssh-connection-guard` | SSH 连续失败后暂停自动连接，首次连通补默认项目 | 单独选择 |
-| `extensions/sidebar-env-filter` | 侧栏按本机、远程或指定服务器筛选 | 单独选择 |
-| `extensions/session-delete` | 会话列表的删除按钮，本机会话可撤销 | 是 |
-| `extensions/side-chat-save` | 自动保存 Side Chat 并收纳在主对话下方，卸载保留已存侧聊 | 是 |
-| `extensions/turn-rewind` | 回答菜单里的轮次回退（实验性） | 单独选择 |
-| `extensions/thread-scroll-restore` | 切换对话时恢复上次浏览位置 | 单独选择 |
-| `extensions/image-capsule` | 在输入框光标处插入 `[图片 N]` 行内胶囊，发送时按正文顺序重排图片并向模型注入编号映射 | 单独选择 |
+| [图片附件胶囊](extensions/image-capsule) | 像 agy-max 一样将粘贴/添加的图片以行内胶囊 [图片 N] 插入输入框光标处，支持悬停预览、点击放大、退格同步删除，并在发送时按正文顺序重排图片且向模型注入精确编号映射。 | 单独选择 |
+| [后续建议](extensions/reply-suggestions) | 在输入框上方给出最后一条回复的 3 到 5 条可点击后续消息，回复流式输出时先隐藏；点击后只填入输入框草稿，不会自动发送。停用后不再注入生成指令，也不再显示建议。 | 推荐组合 |
+| [对话居中宽度](extensions/conversation-view) | 让对话内容与输入框居中。按窗口可用空间自动收窄，停用后恢复原来的布局。 | 单独选择 |
+| [侧边对话保存](extensions/side-chat-save) | 本地 Side Chat 回复结束后自动保存，并折叠收纳在主对话卡片下方；支持展开、独立为主对话、归档与删除。卸载后已保存的侧聊仍保留。 | 推荐组合 / 原生权限 / 独立后台 |
+| [轮次回退](extensions/turn-rewind) | 在回答菜单中撤销本轮及后续轮次的可恢复操作，AI 报告全部完成后才截断会话。仅支持本地聊天；恢复记录保存在本机，不是系统快照。实验性功能。 | 原生权限 |
+| [切换对话保留位置](extensions/thread-scroll-restore) | 切换对话时恢复上一次浏览位置。 | 原生权限 |
+| [Markdown 导出](extensions/markdown-export) | 在侧栏及归档会话的操作菜单内导出 Markdown。文件保存位置由你选择。 | 推荐组合 |
 
-## 安装
+### 项目与会话
 
-从 [最新发布页](https://github.com/wangbingnan136/codex-max-extensions/releases/latest) 下载单个 ZIP，或通过支持独立拓展的管理器选择安装。包声明的权限可在安装前查看。使用可信来源的拓展，后台与页面脚本能在本机运行代码。
+| 拓展 | 能做什么 | 标记 |
+| --- | --- | --- |
+| [任务面板](extensions/task-board) | 管理任务、状态与关联的 Codex 对话。任务数据保存在本机，每个任务一个 Markdown 文件；正常卸载会保留这些文件，只有明确清除拓展数据时才会删除。 | 独立后台 |
+| [会话删除](extensions/session-delete) | 在会话列表悬停显示删除按钮，并支持撤销。本机会话删除后可在提示里撤销；远端/SSH 会话永久删除，始终要确认。 | 推荐组合 / 原生权限 |
+| [会话创建时间与项目](extensions/thread-id-badge) | 在侧栏会话标题前显示本地创建时间和项目名称。无法确认的字段留空。 | 单独选择 |
+| [侧栏环境切换器](extensions/sidebar-env-filter) | 按本机、远程环境或指定 SSH 服务器筛选侧栏项目与会话。 | 单独选择 |
+| [已安装插件](extensions/installed-plugins) | 在 Codex 新标签页的「文件 / 终端 / 变更」旁加入插件入口，浏览、搜索和筛选已安装插件，并将插件提及或示例提示词填入聊天草稿。 | 单独选择 |
+| [SSH 连接守护](extensions/ssh-connection-guard) | 连续失败达到阈值后暂停已保存主机的自动连接。首次连通且没有远程项目时添加默认项目。停用后停止监控，已有项目和暂停状态保留。 | 单独选择 |
 
-完整的 19 项功能需要支持第五阶段拓展接口的宿主，此时宿主已没有内置拓展。两个 SSH 拓展依赖宿主共享的连接状态接口，可单独或同时安装。会话删除、侧边对话保存、轮次回退、切换对话保留位置声明了 `native` 权限，旧版宿主仍内置这些功能，会拒绝安装。旧版如已内置同名功能，请勿重复安装。用量统计还需要本机用量历史授权。任务面板和侧边对话保存从 1.1.0 起由各自的后台保存数据：普通卸载会保留，选择清除数据时删除。旧版宿主保存的任务和侧聊账本，新版宿主首次启动时会搬进拓展数据目录。
+### 用量与运行
+
+| 拓展 | 能做什么 | 标记 |
+| --- | --- | --- |
+| [用量状态栏](extensions/usage-statusline) | 在输入框下方显示解码速度、首 token 延迟、缓存命中率、缓存热度和上下文占用，并在已完成消息旁显示该轮最后一次模型调用的 token 用量。缓存有效期、将冷提醒比例与趁热压缩门槛均可自由配置。支持为当前聊天设置自动压缩阈值。 | 推荐组合 |
+| [用量统计](extensions/usage-dashboard) | 汇总本机 Token、缓存和耗时，展示模型单价、用量趋势和官方额度。需要在 Codex 设置中允许读取本机用量历史。 | 推荐组合 |
+| [内存守护](extensions/memory-guard) | 在输入框下方显示 Codex 自身的内存与 CPU，点开可看各进程排名，回收页面 JS 堆、深度回收（重新加载页面），并单独列出 codex-max 自身、SSH 隧道守护和疑似残留进程。 | 推荐组合 |
+| [容量不足自动重试](extensions/capacity-auto-retry) | 模型容量不足时自动点击最新对话横幅里的重试按钮，并在浮标上显示等待、暂停和次数上限状态。 | 单独选择 |
+| [闪电加速](extensions/relay-fast) | 检测到 GPT 系列模型时自动补齐输入框闪电加速开关并注入 Fast / Ultrafast；切换到非 GPT 模型时立即隐藏开关并清理会话残留加速档位，非 Pro100 / Pro200 套餐拒绝 Ultrafast 时自动降级为 Fast。 | 独立后台 |
+
+### 外观
+
+| 拓展 | 能做什么 | 标记 |
+| --- | --- | --- |
+| [配色主题](extensions/color-themes) | 在 codex-max 设置页里用卡片画廊给 Codex 换配色：极光琉璃、黑金暮影、神奈川浪、苍松雾林，每套都有深浅两版并跟随 Codex 的外观设置；「我的壁纸」可上传一张本地图片，自动吸取画面主色并作为一层背景垫在界面后面。 | 推荐组合 |
+
+## 兼容性、权限与数据
+
+- 会话删除、侧边对话保存、轮次回退及切换会话保留位置使用原生权限。原生接口随宿主版本变化，旧宿主可能拒绝安装。轮次回退为实验性功能。
+- 用量统计需要允许读取本机用量历史。SSH 连接保护与环境筛选使用宿主共享的连接状态接口，可以分别安装。
+- 任务面板与侧边对话保存从 1.1.0 起由各自后台管理数据。兼容宿主首次启动时迁移旧任务和侧聊账本。普通卸载保留这些数据，主动清除数据会删除。
+- 只安装可信来源的 ZIP。拓展的页面脚本及后台可在本机运行，权限和数据用途以对应清单与宿主提示为准。
+
+沿用 [AGPL-3.0](LICENSE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。
 
 ## 插件开发标准
 
@@ -103,3 +137,9 @@ python3 build.py --out "dist/<tag>"   # 用空目录，生成 catalog.json 和�
 
 - 试装：在 codex-max 管理器里打开 **功能增强 → 官方目录与导入**，导入单个 ZIP。要预览整份目录，就在启动管理器时把 `CODEX_MAX_EXTENSION_CATALOG` 设为 `dist/<tag>` 的绝对路径。
 - 发布：提交并推送后，把 `dist/<tag>/catalog.json` 和全部 ZIP 作为 GitHub Release 附件，命令是 `gh release create <tag> --latest dist/<tag>/catalog.json dist/<tag>/*.zip`。构建本身不会上传。
+
+### 7. 维护介绍页
+
+更新拓展清单后，运行 `python3 scripts/render_catalog.py` 刷新 README 功能表和 `docs/index.html`。提交前运行 `python3 scripts/render_catalog.py --check` 核对两处内容。视觉样式在 `docs/site.css`。
+
+GitHub 仓库的 **Settings → Pages** 选择 **Deploy from a branch**，发布源设为 `main` 的 `/docs`。部署后打开官网链接确认首页与目录可访问。
