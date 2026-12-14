@@ -128,10 +128,12 @@ class FakeElement {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type)!.push(fn);
   }
+  dispatch(type: string, event: any = {}) {
+    const payload = { target: this, button: 0, stopPropagation() {}, preventDefault() {}, ...event };
+    for (const fn of this.listeners.get(type) || []) fn(payload);
+  }
   click() {
-    for (const fn of this.listeners.get("click") || []) {
-      fn({ stopPropagation() {}, preventDefault() {} });
-    }
+    this.dispatch("click");
   }
   matches(selector: string): boolean {
     return selector.split(",").some((part) => matchesSimpleSelector(this, part.trim()));
@@ -221,15 +223,27 @@ function createFakeDom() {
     querySelector: (sel: string) => root.querySelector(sel),
   };
 
+  const winListeners = new Map<string, Set<(e: any) => void>>();
   const win = {
     innerWidth: 1440,
+    innerHeight: 900,
     navigator: { language: "zh-CN" },
     requestAnimationFrame: (fn: () => void) => {
       fn();
       return 1;
     },
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type: string, fn: (e: any) => void) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type)!.add(fn);
+    },
+    removeEventListener(type: string, fn: (e: any) => void) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatch(type: string, event: any = {}) {
+      for (const fn of [...(winListeners.get(type) || [])]) {
+        fn({ preventDefault() {}, stopPropagation() {}, ...event });
+      }
+    },
   };
 
   return { doc, win, body, head };
@@ -449,7 +463,7 @@ function attachNativePlanFixtures(doc: any, opts: {
 
 test("manifest declares plan-corner-note cleanly with zero host privileges", () => {
   assert.equal(manifest.id, "plan-corner-note");
-  assert.equal(manifest.version, "1.0.0");
+  assert.equal(manifest.version, "1.1.0");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.renderer, ["main.js"]);
   assert.deepEqual(manifest.permissions?.routes || [], []);
@@ -683,4 +697,57 @@ test("two mount-dispose cycles leave no duplicate cards or leaked native-hidden 
     assert.equal(doc.querySelectorAll(`[${core.CARD_ATTR}="true"]`).length, 0);
     assert.equal(fixtures.triggerWrap!.getAttribute(core.NATIVE_HIDDEN_ATTR), null);
   }
+});
+
+test("supports dragging the note to a clamped custom position, remembers it, and snaps back on reset", () => {
+  const { doc, win } = createFakeDom();
+  const host = createFakeHost(doc, { sessionId: "sess-drag" });
+  const fixtures = attachNativePlanFixtures(doc, {
+    sessionId: "sess-drag",
+    plan: [
+      { step: "拖拽测试步 1", status: "completed" },
+      { step: "拖拽测试步 2", status: "in_progress" },
+    ],
+  });
+
+  const core = loadExtension({ doc, win, codexPlus: host.codexPlus });
+
+  // 边界夹紧纯函数测试（防拖出视口）
+  assert.deepEqual({ ...core.clampFloatingPosition(-40, -10, 300, 200, 1440, 900) }, { left: 8, top: 8 });
+  assert.deepEqual({ ...core.clampFloatingPosition(2000, 1500, 300, 200, 1440, 900) }, { left: 1132, top: 692 });
+
+  const cardHost = fixtures.summaryStack!.querySelector(`[${core.CARD_ATTR}="true"]`)!;
+  cardHost.rect = { x: 1120, y: 140, width: 300, height: 180, top: 140, left: 1120, right: 1420, bottom: 320 };
+  const head = cardHost.querySelector(".codex-plus-plan-corner-head")!;
+
+  // 初始吸附在「更改」卡片下，没有归位按钮
+  assert.equal(cardHost.dataset.placement, "summary");
+  assert.equal(cardHost.querySelector(".codex-plus-plan-corner-reset"), null);
+
+  // 按住标题栏向左下拖动（dx=-420, dy=+120）
+  head.dispatch("pointerdown", { clientX: 1200, clientY: 160, button: 0 });
+  win.dispatch("pointermove", { clientX: 780, clientY: 280 });
+  assert.equal(cardHost.dataset.placement, "custom");
+  assert.equal(cardHost.getAttribute("data-dragging"), "true");
+  assert.equal(cardHost.style.left, "700px");
+  assert.equal(cardHost.style.top, "260px");
+
+  win.dispatch("pointerup", { clientX: 780, clientY: 280 });
+  assert.equal(cardHost.getAttribute("data-dragging"), null);
+  assert.deepEqual({ ...(host.storageMap.get("position") as any) }, { left: 700, top: 260 });
+
+  // 松手伴随的 click 不应误触发折叠
+  const toggleBtn = cardHost.querySelector(".codex-plus-plan-corner-toggle")!;
+  toggleBtn.click();
+  assert.equal(host.storageMap.get("expanded"), undefined, "drag release click must not collapse card");
+
+  // 头部出现「贴回右上角」归位按钮，点击后立刻回到「更改」卡片下方并清除记忆坐标
+  const resetBtn = cardHost.querySelector(".codex-plus-plan-corner-reset");
+  assert.ok(resetBtn, "custom placement should render snap-back button");
+  resetBtn!.click();
+  assert.equal(host.storageMap.has("position"), false);
+  assert.equal(cardHost.dataset.placement, "summary");
+  assert.equal(fixtures.summaryStack!.querySelectorAll(`[${core.CARD_ATTR}="true"]`).length, 1);
+
+  host.disposeAll();
 });

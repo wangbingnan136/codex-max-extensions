@@ -8,6 +8,10 @@ const STYLE_ID = "codex-plus-ext-plan-corner-note-style";
 const CARD_ATTR = "data-codex-plus-plan-corner-card";
 const NATIVE_HIDDEN_ATTR = "data-codex-plus-plan-native-hidden";
 const STORAGE_EXPANDED_KEY = "expanded";
+const STORAGE_POSITION_KEY = "position";
+const DRAG_THRESHOLD_PX = 5;
+const DEFAULT_CARD_WIDTH = 300;
+const VIEWPORT_MARGIN_PX = 8;
 
 const STEP_STATUS_SET = new Set(["completed", "in_progress", "pending"]);
 
@@ -236,8 +240,8 @@ function extractTodoFromFiberChain(node, options = {}) {
 
   if (!todo) return null;
   return normalizePlanSnapshot(todo, {
-    sessionId: conversationId,
-    turnId,
+    sessionId: conversationId || options.fallbackSessionId || "",
+    turnId: turnId || options.fallbackTurnId || "",
     isTurnInProgress: isTurnInProgress ?? false,
     isTurnCancelled,
   });
@@ -337,9 +341,8 @@ function resolveCurrentPlanFromDom(doc, sessionId) {
   // 1. 最快路径：进行中的原生固定栏（含本机与远程 SSH）
   const bar = findNativeInProgressPlanBar(doc, sessionId);
   if (bar) {
-    const snapshot = extractTodoFromFiberChain(bar, { maxUp: 22, maxDown: 8 });
+    const snapshot = extractTodoFromFiberChain(bar, { maxUp: 22, maxDown: 8, fallbackSessionId: sessionId });
     if (snapshot) {
-      if (!snapshot.sessionId && sessionId) snapshot.sessionId = sessionId;
       return { snapshot, nativeBar: bar };
     }
   }
@@ -360,10 +363,13 @@ function resolveCurrentPlanFromDom(doc, sessionId) {
     if (!fiber) continue;
     checked += 1;
 
-    const snapshot = extractTodoFromFiberChain(turnNode, { maxUp: 10, maxDown: 36 });
+    const snapshot = extractTodoFromFiberChain(turnNode, {
+      maxUp: 10,
+      maxDown: 36,
+      fallbackSessionId: sessionId,
+      fallbackTurnId: key,
+    });
     if (snapshot) {
-      if (!snapshot.sessionId && sessionId) snapshot.sessionId = sessionId;
-      if (!snapshot.turnId && key) snapshot.turnId = key;
       return { snapshot, nativeBar: bar };
     }
     // 明确识别到最新一轮已经有自己的消息但没有 todo-list，立即停止向上回溯旧轮次
@@ -386,6 +392,8 @@ function createLocaleStrings(lang) {
       expandLabel: "展开步骤列表",
       collapseLabel: "收起步骤列表",
       dismissLabel: "关闭已完成便签",
+      dragHint: "按住拖动位置，点击展开或收起",
+      resetPositionLabel: "贴回右上角",
     };
   }
   return {
@@ -396,6 +404,29 @@ function createLocaleStrings(lang) {
     expandLabel: "Expand plan steps",
     collapseLabel: "Collapse plan steps",
     dismissLabel: "Dismiss completed plan",
+    dragHint: "Drag to move, click to collapse or expand",
+    resetPositionLabel: "Snap back to top-right",
+  };
+}
+
+function normalizeStoredPosition(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const left = Number(raw.left);
+  const top = Number(raw.top);
+  if (!Number.isFinite(left) || !Number.isFinite(top)) return null;
+  return { left: Math.round(left), top: Math.round(top) };
+}
+
+function clampFloatingPosition(left, top, width, height, viewportW, viewportH, margin = VIEWPORT_MARGIN_PX) {
+  const vw = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1280;
+  const vh = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 800;
+  const w = Number.isFinite(width) && width > 0 ? width : DEFAULT_CARD_WIDTH;
+  const h = Number.isFinite(height) && height > 0 ? height : 120;
+  const maxLeft = Math.max(margin, vw - w - margin);
+  const maxTop = Math.max(margin, vh - Math.min(h, Math.max(48, vh - margin * 2)) - margin);
+  return {
+    left: Math.round(Math.min(maxLeft, Math.max(margin, left))),
+    top: Math.round(Math.min(maxTop, Math.max(margin, top))),
   };
 }
 
@@ -413,11 +444,26 @@ function buildStyleText() {
   font-family: inherit;
 }
 
-.codex-plus-plan-corner-host[data-placement="overlay"] {
+.codex-plus-plan-corner-host[data-placement="overlay"],
+.codex-plus-plan-corner-host[data-placement="custom"] {
   position: fixed;
-  z-index: 42;
+  z-index: 2147483500;
   width: 300px;
-  max-width: calc(100vw - 32px);
+  max-width: calc(100vw - 16px);
+}
+
+.codex-plus-plan-corner-host[data-dragging="true"] {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.codex-plus-plan-corner-host[data-dragging="true"] .codex-plus-plan-corner-card {
+  box-shadow: var(--shadow-lg, 0 18px 42px -10px rgba(0, 0, 0, 0.24), 0 4px 12px rgba(0, 0, 0, 0.1));
+}
+
+.codex-plus-plan-corner-host[data-dragging="true"] .codex-plus-plan-corner-head,
+.codex-plus-plan-corner-host[data-dragging="true"] .codex-plus-plan-corner-toggle {
+  cursor: grabbing;
 }
 
 .codex-plus-plan-corner-card {
@@ -457,9 +503,11 @@ function buildStyleText() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 9px 10px 9px 12px;
+  gap: 6px;
+  padding: 9px 10px 9px 10px;
   background: var(--cpn-header-bg);
+  cursor: grab;
+  touch-action: none;
 }
 
 .codex-plus-plan-corner-toggle {
@@ -476,7 +524,20 @@ function buildStyleText() {
   color: inherit;
   font: inherit;
   text-align: left;
-  cursor: pointer;
+  cursor: grab;
+}
+
+.codex-plus-plan-corner-grip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  color: var(--cpn-text-3);
+  opacity: 0.55;
+  transition: opacity 140ms ease;
+}
+
+.codex-plus-plan-corner-head:hover .codex-plus-plan-corner-grip {
+  opacity: 0.95;
 }
 
 .codex-plus-plan-corner-title-wrap {
@@ -520,6 +581,7 @@ function buildStyleText() {
   transform: rotate(180deg);
 }
 
+.codex-plus-plan-corner-reset,
 .codex-plus-plan-corner-close {
   flex: 0 0 auto;
   width: 20px;
@@ -536,6 +598,7 @@ function buildStyleText() {
   transition: background-color 140ms ease, color 140ms ease;
 }
 
+.codex-plus-plan-corner-reset:hover,
 .codex-plus-plan-corner-close:hover {
   background: color-mix(in srgb, currentColor 10%, transparent);
   color: var(--cpn-text);
@@ -704,6 +767,24 @@ function svgClose() {
   </svg>`;
 }
 
+function svgGrip() {
+  return `<svg width="8" height="12" viewBox="0 0 8 12" fill="none" aria-hidden="true">
+    <circle cx="2" cy="2.5" r="1" fill="currentColor"/>
+    <circle cx="6" cy="2.5" r="1" fill="currentColor"/>
+    <circle cx="2" cy="6" r="1" fill="currentColor"/>
+    <circle cx="6" cy="6" r="1" fill="currentColor"/>
+    <circle cx="2" cy="9.5" r="1" fill="currentColor"/>
+    <circle cx="6" cy="9.5" r="1" fill="currentColor"/>
+  </svg>`;
+}
+
+function svgSnapCorner() {
+  return `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.5" stroke="currentColor" stroke-width="1.35"/>
+    <rect x="8.3" y="4.2" width="3.5" height="3.5" rx="0.8" fill="currentColor"/>
+  </svg>`;
+}
+
 function createPlanCornerController(ctx, env = {}) {
   const doc = env.document || document;
   const win = env.window || window;
@@ -717,6 +798,7 @@ function createPlanCornerController(ctx, env = {}) {
   };
 
   let expanded = Boolean(ctx.storage?.get?.(STORAGE_EXPANDED_KEY, config.defaultExpanded));
+  let customPosition = normalizeStoredPosition(ctx.storage?.get?.(STORAGE_POSITION_KEY, null));
   const dismissedKeys = new Set();
   const timingTracker = createStepTimingTracker(nowFn);
 
@@ -730,6 +812,9 @@ function createPlanCornerController(ctx, env = {}) {
   let observedPortals = [];
   let heartbeatDispose = null;
   let timerTickDispose = null;
+  let dragCleanup = null;
+  let isDragging = false;
+  let suppressToggleClick = false;
   let syncScheduled = false;
   let disposed = false;
 
@@ -779,9 +864,33 @@ function createPlanCornerController(ctx, env = {}) {
     return el;
   };
 
+  const floatingParent = () => {
+    if (overlayContainer && overlayContainer.isConnected) return overlayContainer;
+    return doc.body || null;
+  };
+
+  const applyCustomPositionStyle = (el, pos) => {
+    const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    const width = rect && rect.width > 0 ? rect.width : DEFAULT_CARD_WIDTH;
+    const height = rect && rect.height > 0 ? rect.height : 120;
+    const clamped = clampFloatingPosition(
+      pos.left,
+      pos.top,
+      width,
+      height,
+      win.innerWidth || 1280,
+      win.innerHeight || 800,
+    );
+    el.style.left = `${clamped.left}px`;
+    el.style.top = `${clamped.top}px`;
+    el.style.right = "";
+    return clamped;
+  };
+
   const positionOverlayHost = (el) => {
     const main = Array.from(doc.querySelectorAll("main[data-app-shell-main-surface]")).find(isVisibleElement)
       || findActiveThreadScroller(doc);
+    el.style.left = "";
     if (!main) {
       el.style.top = "54px";
       el.style.right = "16px";
@@ -796,9 +905,21 @@ function createPlanCornerController(ctx, env = {}) {
 
   const mountCardHost = () => {
     const el = ensureHostElement();
+    if (customPosition) {
+      const parent = floatingParent();
+      if (!parent) return false;
+      el.dataset.placement = "custom";
+      if (el.parentElement !== parent) {
+        parent.appendChild(el);
+      }
+      customPosition = applyCustomPositionStyle(el, customPosition);
+      currentPlacement = "custom";
+      return true;
+    }
     const summaryStack = findSummaryStackHost(doc);
     if (summaryStack) {
       el.dataset.placement = "summary";
+      el.style.left = "";
       el.style.top = "";
       el.style.right = "";
       if (el.parentElement !== summaryStack.container) {
@@ -807,16 +928,94 @@ function createPlanCornerController(ctx, env = {}) {
       currentPlacement = "summary";
       return true;
     }
-    if (overlayContainer && overlayContainer.isConnected) {
+    const parent = floatingParent();
+    if (parent) {
       el.dataset.placement = "overlay";
       positionOverlayHost(el);
-      if (el.parentElement !== overlayContainer) {
-        overlayContainer.appendChild(el);
+      if (el.parentElement !== parent) {
+        parent.appendChild(el);
       }
       currentPlacement = "overlay";
       return true;
     }
     return false;
+  };
+
+  const stopDrag = () => {
+    if (dragCleanup) {
+      dragCleanup();
+      dragCleanup = null;
+    }
+    isDragging = false;
+    if (hostEl) hostEl.removeAttribute("data-dragging");
+  };
+
+  const beginDragFromHead = (startEvent) => {
+    if (disposed || startEvent.button !== 0) return;
+    if (startEvent.target?.closest?.(".codex-plus-plan-corner-reset, .codex-plus-plan-corner-close")) return;
+    const el = ensureHostElement();
+    const rect = el.getBoundingClientRect();
+    const startX = Number(startEvent.clientX);
+    const startY = Number(startEvent.clientY);
+    if (!Number.isFinite(startX) || !Number.isFinite(startY)) return;
+    const originLeft = rect.left;
+    const originTop = rect.top;
+    const cardWidth = rect.width > 0 ? rect.width : DEFAULT_CARD_WIDTH;
+    const cardHeight = rect.height > 0 ? rect.height : 120;
+    let moved = false;
+    let latestPos = { left: Math.round(originLeft), top: Math.round(originTop) };
+
+    stopDrag();
+
+    const onMove = (moveEvent) => {
+      const dx = Number(moveEvent.clientX) - startX;
+      const dy = Number(moveEvent.clientY) - startY;
+      if (!moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+      if (!moved) {
+        moved = true;
+        isDragging = true;
+        suppressToggleClick = true;
+        const parent = floatingParent();
+        if (parent && el.parentElement !== parent) {
+          parent.appendChild(el);
+        }
+        el.dataset.placement = "custom";
+        el.setAttribute("data-dragging", "true");
+        currentPlacement = "custom";
+      }
+      moveEvent.preventDefault?.();
+      latestPos = clampFloatingPosition(
+        originLeft + dx,
+        originTop + dy,
+        cardWidth,
+        cardHeight,
+        win.innerWidth || 1280,
+        win.innerHeight || 800,
+      );
+      el.style.left = `${latestPos.left}px`;
+      el.style.top = `${latestPos.top}px`;
+      el.style.right = "";
+    };
+
+    const onEnd = () => {
+      stopDrag();
+      if (!moved) return;
+      customPosition = latestPos;
+      ctx.storage?.set?.(STORAGE_POSITION_KEY, customPosition);
+      if (lastSnapshot) renderCard(lastSnapshot, lastTimings);
+      setTimeout(() => {
+        suppressToggleClick = false;
+      }, 0);
+    };
+
+    win.addEventListener("pointermove", onMove);
+    win.addEventListener("pointerup", onEnd);
+    win.addEventListener("pointercancel", onEnd);
+    dragCleanup = () => {
+      win.removeEventListener("pointermove", onMove);
+      win.removeEventListener("pointerup", onEnd);
+      win.removeEventListener("pointercancel", onEnd);
+    };
   };
 
   const refreshLiveDurationTexts = () => {
@@ -846,10 +1045,11 @@ function createPlanCornerController(ctx, env = {}) {
     const el = ensureHostElement();
     const strings = createLocaleStrings(currentLang());
     const canDismiss = canDismissPlanSnapshot(snapshot);
+    const hasCustomPos = Boolean(customPosition);
     const doneDurDigest = config.showStepDuration
       ? timings.map((t) => (t?.running ? "r" : t?.durationMs != null ? Math.round(t.durationMs / 100) : "")).join(",")
       : "off";
-    const renderKey = `${snapshot.signature}|exp:${expanded ? 1 : 0}|dismiss:${canDismiss ? 1 : 0}|dur:${doneDurDigest}|lang:${strings.title}`;
+    const renderKey = `${snapshot.signature}|exp:${expanded ? 1 : 0}|dismiss:${canDismiss ? 1 : 0}|custom:${hasCustomPos ? 1 : 0}|dur:${doneDurDigest}|lang:${strings.title}`;
     if (renderKey === lastRenderKey && el.firstElementChild) {
       refreshLiveDurationTexts();
       return;
@@ -861,23 +1061,39 @@ function createPlanCornerController(ctx, env = {}) {
     card.setAttribute("aria-label", strings.title);
     card.setAttribute(EXT_ATTR, EXT_ID);
 
-    // 头部
+    // 头部（按住拖动，轻点展开/收起）
     const head = doc.createElement("div");
     head.className = "codex-plus-plan-corner-head";
+    head.title = strings.dragHint;
+    head.addEventListener("pointerdown", beginDragFromHead);
 
     const toggleBtn = doc.createElement("button");
     toggleBtn.type = "button";
     toggleBtn.className = "codex-plus-plan-corner-toggle";
     toggleBtn.setAttribute("aria-expanded", String(expanded));
     toggleBtn.setAttribute("aria-label", expanded ? strings.collapseLabel : strings.expandLabel);
-    toggleBtn.addEventListener("click", () => {
+    toggleBtn.addEventListener("click", (event) => {
+      if (suppressToggleClick) {
+        suppressToggleClick = false;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       expanded = !expanded;
       ctx.storage?.set?.(STORAGE_EXPANDED_KEY, expanded);
-      if (lastSnapshot) renderCard(lastSnapshot);
+      if (lastSnapshot) {
+        renderCard(lastSnapshot, lastTimings);
+        if (customPosition && hostEl) {
+          customPosition = applyCustomPositionStyle(hostEl, customPosition);
+        }
+      }
     });
 
     const titleWrap = doc.createElement("span");
     titleWrap.className = "codex-plus-plan-corner-title-wrap";
+    const gripSpan = doc.createElement("span");
+    gripSpan.className = "codex-plus-plan-corner-grip";
+    gripSpan.innerHTML = svgGrip();
     const statusIcon = doc.createElement("span");
     statusIcon.className = "codex-plus-plan-corner-icon";
     statusIcon.style.marginTop = "0";
@@ -885,7 +1101,7 @@ function createPlanCornerController(ctx, env = {}) {
     const titleSpan = doc.createElement("span");
     titleSpan.className = "codex-plus-plan-corner-title";
     titleSpan.textContent = strings.title;
-    titleWrap.append(statusIcon, titleSpan);
+    titleWrap.append(gripSpan, statusIcon, titleSpan);
 
     const metaSpan = doc.createElement("span");
     metaSpan.className = "codex-plus-plan-corner-meta";
@@ -900,6 +1116,22 @@ function createPlanCornerController(ctx, env = {}) {
 
     toggleBtn.append(titleWrap, metaSpan);
     head.appendChild(toggleBtn);
+
+    if (hasCustomPos) {
+      const resetBtn = doc.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "codex-plus-plan-corner-reset";
+      resetBtn.setAttribute("aria-label", strings.resetPositionLabel);
+      resetBtn.title = strings.resetPositionLabel;
+      resetBtn.innerHTML = svgSnapCorner();
+      resetBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        customPosition = null;
+        ctx.storage?.remove?.(STORAGE_POSITION_KEY);
+        syncNow();
+      });
+      head.appendChild(resetBtn);
+    }
 
     if (canDismiss) {
       const closeBtn = doc.createElement("button");
@@ -1053,12 +1285,15 @@ function createPlanCornerController(ctx, env = {}) {
   const syncNow = () => {
     syncScheduled = false;
     if (disposed || ctx.disposed || ctx.enhancementsEnabled === false) {
+      stopDrag();
       syncHeartbeat(false);
       syncDurationTick(false);
       syncNativeHidden(false, null);
       unmountCard();
       return;
     }
+
+    if (isDragging) return;
 
     syncPortalObserver();
 
@@ -1098,6 +1333,9 @@ function createPlanCornerController(ctx, env = {}) {
     lastSnapshot = snapshot;
     lastTimings = timings;
     renderCard(snapshot, timings);
+    if (customPosition && hostEl) {
+      customPosition = applyCustomPositionStyle(hostEl, customPosition);
+    }
     syncNativeHidden(true, domResult.nativeBar);
     syncHeartbeat(Boolean(snapshot.isTurnInProgress || domResult.nativeBar));
     syncDurationTick(timings.some((t) => t.running));
@@ -1133,12 +1371,13 @@ function createPlanCornerController(ctx, env = {}) {
     if (container) scheduleSync();
     return () => {
       if (overlayContainer === container) overlayContainer = null;
-      if (currentPlacement === "overlay") unmountCard();
+      if (currentPlacement === "overlay" || currentPlacement === "custom") unmountCard();
     };
   };
 
   const dispose = () => {
     disposed = true;
+    stopDrag();
     syncHeartbeat(false);
     syncDurationTick(false);
     portalObserver?.disconnect();
@@ -1156,7 +1395,7 @@ function createPlanCornerController(ctx, env = {}) {
     applyConfig,
     setOverlayContainer,
     dispose,
-    getState: () => ({ expanded, placement: currentPlacement, lastSnapshot, lastTimings }),
+    getState: () => ({ expanded, placement: currentPlacement, customPosition, lastSnapshot, lastTimings }),
   };
 }
 
@@ -1173,6 +1412,8 @@ globalThis.__codexPlusPlanCornerNoteCore = {
   canDismissPlanSnapshot,
   formatStepDuration,
   createStepTimingTracker,
+  normalizeStoredPosition,
+  clampFloatingPosition,
   isNativeStepText,
   extractTodoFromFiberChain,
   findSummaryStackHost,
@@ -1214,7 +1455,8 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
     ctx.on("theme/change", () => controller.scheduleSync());
     ctx.on("locale/change", () => controller.scheduleSync());
     ctx.listen(window, "resize", () => {
-      if (controller.getState().placement === "overlay") controller.scheduleSync();
+      const p = controller.getState().placement;
+      if (p === "overlay" || p === "custom") controller.scheduleSync();
     });
     ctx.listen(document, "visibilitychange", () => {
       if (!document.hidden) controller.scheduleSync();
