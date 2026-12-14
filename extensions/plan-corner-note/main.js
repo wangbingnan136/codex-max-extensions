@@ -33,6 +33,12 @@ function normalizePlanStep(raw) {
   };
 }
 
+// 宿主返回裸会话 ID，输入框和 React 有时带 local: 前缀。新建页的临时 ID 不属于对话。
+function normalizeSessionId(value) {
+  const id = String(value || "").trim().replace(/^local:/i, "");
+  return /^client-new-thread:/i.test(id) ? "" : id;
+}
+
 function normalizePlanSnapshot(raw, meta = {}) {
   const rawSteps = Array.isArray(raw?.plan)
     ? raw.plan
@@ -51,7 +57,7 @@ function normalizePlanSnapshot(raw, meta = {}) {
   const explanation = typeof raw?.explanation === "string" && raw.explanation.trim()
     ? raw.explanation.trim()
     : "";
-  const sessionId = String(meta.sessionId || "").trim();
+  const sessionId = normalizeSessionId(meta.sessionId);
   const turnId = String(meta.turnId || "").trim();
   const isTurnInProgress = Boolean(meta.isTurnInProgress);
   const isTurnCancelled = Boolean(meta.isTurnCancelled);
@@ -286,21 +292,22 @@ function findActiveThreadScroller(doc) {
   return scrollers.length ? scrollers[scrollers.length - 1] : null;
 }
 
-function findNativeInProgressPlanBar(doc, sessionId) {
-  const nodes = Array.from(doc.querySelectorAll('[data-in-progress-fixed-content="true"]'))
-    .filter((el) => !isOwnExtNode(el));
-  if (!nodes.length) return null;
+const COMPOSER_ID_ATTR = "data-above-composer-conversation-id";
 
-  // 优先匹配当前会话 id 对应的 portal（多标签页时其余标签页处于 display:none）
-  if (sessionId) {
-    const matched = nodes.find((el) => {
-      const portal = el.closest?.("[data-above-composer-conversation-id]");
-      return portal?.getAttribute("data-above-composer-conversation-id") === sessionId;
-    });
-    if (matched) return matched;
+function findNativeInProgressPlan(doc, sessionId, composer) {
+  for (const bar of doc.querySelectorAll('[data-in-progress-fixed-content="true"]')) {
+    if (isOwnExtNode(bar)) continue;
+    // 自己隐藏过的固定栏仍可读取，但隐藏标记不能证明它属于当前标签页。
+    const owner = bar.closest("[data-codex-composer-root]");
+    if (owner && owner !== composer) continue;
+    const portal = bar.closest(`[${COMPOSER_ID_ATTR}]`);
+    const portalId = normalizeSessionId(portal?.getAttribute(COMPOSER_ID_ATTR));
+    if (portal && portalId !== sessionId) continue;
+    if (!isVisibleElement(bar) && bar.getAttribute(NATIVE_HIDDEN_ATTR) !== "true") continue;
+    const snapshot = extractTodoFromFiberChain(bar, { maxUp: 22, maxDown: 8, fallbackSessionId: portalId });
+    if (snapshot?.sessionId === sessionId) return { snapshot, nativeBar: bar };
   }
-
-  return nodes.find((el) => isVisibleElement(el) || el.getAttribute(NATIVE_HIDDEN_ATTR) === "true") || null;
+  return null;
 }
 
 function locateNativePlanTargets(bar) {
@@ -337,23 +344,32 @@ function locateNativePlanTargets(bar) {
   };
 }
 
-function resolveCurrentPlanFromDom(doc, sessionId) {
-  // 1. 最快路径：进行中的原生固定栏（含本机与远程 SSH）
-  const bar = findNativeInProgressPlanBar(doc, sessionId);
-  if (bar) {
-    const snapshot = extractTodoFromFiberChain(bar, { maxUp: 22, maxDown: 8, fallbackSessionId: sessionId });
-    if (snapshot) {
-      return { snapshot, nativeBar: bar };
-    }
-  }
+function resolveCurrentPlanFromDom(doc, currentSessionId) {
+  const empty = { snapshot: null, nativeBar: null };
+  const sessionId = normalizeSessionId(currentSessionId);
+  if (!sessionId) return empty;
 
-  // 2. 次快路径：当前可见对话区的最新一轮（支持刚跑完保留 + 切回会话恢复）
-  const scroller = findActiveThreadScroller(doc);
-  if (!scroller) return { snapshot: null, nativeBar: bar };
+  // 切换时侧栏可能仍指向上个对话。首页、草稿或输入框与侧栏不一致时先撤下便签。
+  const composer = Array.from(doc.querySelectorAll("[data-codex-composer-root]")).find((el) => {
+    const placement = el.getAttribute("data-composer-placement");
+    return (!placement || placement === "thread" || placement === "home") && !isOwnExtNode(el) && isVisibleElement(el);
+  });
+  if (composer?.getAttribute("data-composer-placement") === "home") return empty;
+  const marker = composer?.querySelector(`[${COMPOSER_ID_ATTR}]`);
+  if (marker && normalizeSessionId(marker.getAttribute(COMPOSER_ID_ATTR)) !== sessionId) return empty;
+
+  const running = findNativeInProgressPlan(doc, sessionId, composer);
+  if (running) return running;
+
+  // 只用滚动区自身的标记补全缺失的 ID，不能把未知来源的旧轮次直接归给当前会话。
+  const scroller = composer?.closest(".thread-scroll-container") || findActiveThreadScroller(doc);
+  if (!scroller) return empty;
+  const scrollMarker = scroller.querySelector(`[${COMPOSER_ID_ATTR}]`);
+  const scrollId = normalizeSessionId(scrollMarker?.getAttribute(COMPOSER_ID_ATTR));
+  if (scrollMarker && scrollId !== sessionId) return empty;
 
   const turns = Array.from(scroller.querySelectorAll("[data-content-search-turn-key]"))
     .filter((el) => !isOwnExtNode(el));
-  if (!turns.length) return { snapshot: null, nativeBar: bar };
 
   // 只看最新一轮（最多往回兼容 1 个没有 fiber 的占位节点），避免把更早轮次的老计划拖到新对话轮次里
   for (let i = turns.length - 1, checked = 0; i >= 0 && checked < 2; i -= 1) {
@@ -366,11 +382,11 @@ function resolveCurrentPlanFromDom(doc, sessionId) {
     const snapshot = extractTodoFromFiberChain(turnNode, {
       maxUp: 10,
       maxDown: 36,
-      fallbackSessionId: sessionId,
+      fallbackSessionId: scrollId,
       fallbackTurnId: key,
     });
     if (snapshot) {
-      return { snapshot, nativeBar: bar };
+      return snapshot.sessionId === sessionId ? { snapshot, nativeBar: null } : empty;
     }
     // 明确识别到最新一轮已经有自己的消息但没有 todo-list，立即停止向上回溯旧轮次
     if (i === turns.length - 1 && (turnNode.textContent || "").trim().length > 0) {
@@ -378,7 +394,7 @@ function resolveCurrentPlanFromDom(doc, sessionId) {
     }
   }
 
-  return { snapshot: null, nativeBar: bar };
+  return empty;
 }
 
 function createLocaleStrings(lang) {
@@ -1293,22 +1309,15 @@ function createPlanCornerController(ctx, env = {}) {
       return;
     }
 
-    if (isDragging) return;
-
     syncPortalObserver();
 
-    const sessionId = typeof ctx.currentSessionId === "function" ? String(ctx.currentSessionId() || "") : "";
-    const hasConversation = Boolean(findActiveThreadScroller(doc) || findNativeInProgressPlanBar(doc, sessionId));
-    if (!hasConversation) {
-      syncHeartbeat(false);
-      syncDurationTick(false);
-      syncNativeHidden(false, null);
-      unmountCard();
-      return;
-    }
-
-    const domResult = resolveCurrentPlanFromDom(doc, sessionId);
+    const domResult = resolveCurrentPlanFromDom(doc, ctx.currentSessionId?.());
     const snapshot = domResult.snapshot;
+    if (lastSnapshot && lastSnapshot.sessionId !== snapshot?.sessionId) {
+      stopDrag();
+      suppressToggleClick = false;
+    }
+    if (isDragging) return;
 
     const visible = shouldShowPlanSnapshot(snapshot, config, dismissedKeys);
     if (!visible) {

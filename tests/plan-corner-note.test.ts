@@ -461,6 +461,17 @@ function attachNativePlanFixtures(doc: any, opts: {
   return { scroller, turnEl, summaryStack, nativeBar, triggerWrap, siblingPortal };
 }
 
+function attachComposer(doc: any, sessionId: string, placement = "thread") {
+  const root = new FakeElement("div");
+  root.setAttribute("data-codex-composer-root", "");
+  root.setAttribute("data-composer-placement", placement);
+  const portal = new FakeElement("div");
+  portal.setAttribute("data-above-composer-conversation-id", sessionId);
+  root.appendChild(portal);
+  doc.body.appendChild(root);
+  return root;
+}
+
 test("manifest declares plan-corner-note cleanly with zero host privileges", () => {
   assert.equal(manifest.id, "plan-corner-note");
   assert.equal(manifest.version, "1.1.0");
@@ -678,6 +689,115 @@ test("falls back to overlay top-right when no Changes card exists and hides stal
   host.runScan();
   assert.equal(doc.querySelectorAll(`[${core.CARD_ATTR}="true"]`).length, 0);
 
+  host.disposeAll();
+});
+
+test("switching to a planless thread or new chat releases the hidden native pill and restores A on return", () => {
+  const { doc, win } = createFakeDom();
+  const host = createFakeHost(doc, { sessionId: "sess-a" });
+  const a = attachNativePlanFixtures(doc, {
+    sessionId: "sess-a", withSummaryCard: false,
+    plan: [{ step: "Windows v0.2.3", status: "in_progress" }],
+  });
+  const core = loadExtension({ doc, win, codexPlus: host.codexPlus });
+  const cards = () => doc.querySelectorAll(`[${core.CARD_ATTR}="true"]`);
+  assert.equal(cards().length, 1);
+  // 切换标签只隐藏旧 DOM。便签自己加过的隐藏标记不能作为当前会话的证据。
+  a.scroller.rect.width = a.nativeBar!.rect.width = 0;
+  for (const next of ["sess-b", ""]) {
+    host.setSessionId(next);
+    host.runScan();
+    assert.equal(cards().length, 0);
+    assert.equal(a.nativeBar!.getAttribute(core.NATIVE_HIDDEN_ATTR), null);
+    assert.equal(a.triggerWrap!.getAttribute(core.NATIVE_HIDDEN_ATTR), null);
+    host.setSessionId("sess-a");
+    a.scroller.rect.width = a.nativeBar!.rect.width = 300;
+    host.runScan();
+    assert.match(cards()[0].textContent, /Windows v0\.2\.3/);
+    assert.equal(cards().length, 1);
+    a.scroller.rect.width = a.nativeBar!.rect.width = 0;
+  }
+  host.disposeAll();
+});
+
+test("home, draft and mismatched composers block a stale sidebar session even with a mounted plan", () => {
+  const { doc, win } = createFakeDom();
+  const host = createFakeHost(doc, { sessionId: "sess-a" });
+  const a = attachNativePlanFixtures(doc, {
+    sessionId: "sess-a", plan: [{ step: "A", status: "in_progress" }],
+  });
+  const core = loadExtension({ doc, win, codexPlus: host.codexPlus });
+  for (const [placement, marker] of [["home", ""], ["thread", "local:client-new-thread:new"], ["thread", "sess-b"]]) {
+    const composer = attachComposer(doc, marker, placement);
+    host.runScan();
+    assert.equal(doc.querySelector(`[${core.CARD_ATTR}="true"]`), null, placement + marker);
+    assert.equal(a.nativeBar!.getAttribute(core.NATIVE_HIDDEN_ATTR), null);
+    composer.remove();
+  }
+  host.disposeAll();
+});
+
+test("two running plans use only the matching portal, including local-prefixed IDs", () => {
+  const { doc, win } = createFakeDom();
+  const host = createFakeHost(doc, { sessionId: "sess-a" });
+  const [a, b] = ["a", "b"].map((id) => attachNativePlanFixtures(doc, {
+    sessionId: "local:sess-" + id, withSummaryCard: false,
+    plan: [{ step: "plan-" + id, status: "in_progress" }],
+  }));
+  const core = loadExtension({ doc, win, codexPlus: host.codexPlus });
+  for (const id of ["b", "a"]) {
+    host.setSessionId("sess-" + id);
+    host.runScan();
+    const steps = doc.querySelectorAll(".codex-plus-plan-corner-step");
+    assert.deepEqual(steps.map((el) => el.textContent), ["plan-" + id]);
+    assert.equal(a.nativeBar!.getAttribute(core.NATIVE_HIDDEN_ATTR), id === "a" ? "true" : null);
+    assert.equal(b.nativeBar!.getAttribute(core.NATIVE_HIDDEN_ATTR), id === "b" ? "true" : null);
+  }
+  host.disposeAll();
+});
+
+test("stale or unowned fibers cannot supply a plan for the new thread", () => {
+  const { doc } = createFakeDom();
+  const core = loadExtension();
+  const a = attachNativePlanFixtures(doc, {
+    sessionId: "sess-a", plan: [{ step: "stale", status: "in_progress" }],
+  });
+  const portal = a.nativeBar!.parentElement!;
+  portal.setAttribute("data-above-composer-conversation-id", "sess-b");
+  const resolve = () => core.resolveCurrentPlanFromDom(doc, "sess-b");
+  assert.equal(resolve().snapshot, null, "portal reused before the plan fiber updated");
+  portal.remove();
+  assert.equal(resolve().snapshot, null, "previous chat's last turn is still visible");
+  delete (a.turnEl as any).__reactFiber$test.memoizedProps.conversationId;
+  assert.equal(resolve().snapshot, null, "unidentified turn cannot inherit the active id");
+  a.scroller.appendChild(attachComposer(doc, "local:sess-b"));
+  assert.equal(resolve().snapshot?.sessionId, "sess-b", "scroller's own composer can identify a turn");
+});
+
+test("changing threads during a drag releases the old plan and allows a completed plan in the new thread", () => {
+  const { doc, win } = createFakeDom();
+  const host = createFakeHost(doc, { sessionId: "sess-a" });
+  const a = attachNativePlanFixtures(doc, {
+    sessionId: "sess-a", withSummaryCard: false,
+    plan: [{ step: "running A", status: "in_progress" }],
+  });
+  const core = loadExtension({ doc, win, codexPlus: host.codexPlus });
+  const head = doc.querySelector(".codex-plus-plan-corner-head")!;
+  head.dispatch("pointerdown", { clientX: 50, clientY: 30 });
+  win.dispatch("pointermove", { clientX: 70, clientY: 60 });
+  a.scroller.rect.width = a.nativeBar!.rect.width = 0;
+  attachNativePlanFixtures(doc, {
+    sessionId: "sess-b", inProgress: false, withSummaryCard: false,
+    plan: [{ step: "finished B", status: "completed" }],
+  });
+  host.setSessionId("sess-b");
+  host.runScan();
+  win.dispatch("pointerup");
+  assert.equal(host.storageMap.has("position"), false);
+  assert.equal(a.nativeBar!.getAttribute(core.NATIVE_HIDDEN_ATTR), null);
+  assert.equal(doc.querySelector(".codex-plus-plan-corner-step")?.textContent, "finished B");
+  doc.querySelector(".codex-plus-plan-corner-close")!.click();
+  assert.equal(doc.querySelectorAll(`[${core.CARD_ATTR}="true"]`).length, 0);
   host.disposeAll();
 });
 
