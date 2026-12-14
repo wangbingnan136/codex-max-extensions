@@ -5,7 +5,6 @@ const RELAY_FAST_DEFAULT_PATTERN =
 const RELAY_FAST_RESERVED_PROVIDERS = new Set(["", "openai", "amazon-bedrock", "amazonbedrock"]);
 const RELAY_FAST_NON_GPT_FAMILY_REGEX =
   /(?:^|[\s/:_·.-])(?:claude|anthropic|deepseek|gemini|gemma|kimi|moonshot|qwen|tongyi|glm|chatglm|zhipu|minimax|abab|doubao|ernie|hunyuan|hy\d+|grok|llama|mistral|mixtral|baichuan|step)(?:$|[\s/:_·.\d-])/i;
-const RELAY_FAST_DOWNGRADE_TTL_MS = 12 * 60 * 60 * 1000;
 const RELAY_FAST_REPLY_SUGGESTION_MARKER = "[[codex-max-next-instruction]]";
 
 function relayFastNormalizeTier(tier, fallback = "fast") {
@@ -64,16 +63,16 @@ function relayFastScopeKey(modelName, providerName = "") {
   return provider ? `${provider}:${raw}` : raw;
 }
 
-function relayFastIsScopeDowngraded(downgradedMap, scopeKey, now = Date.now()) {
+// Ultrafast 被拒一次就一直记住，不再定期自动重试；用户手动点回 Ultra 时才清掉。
+function relayFastIsScopeDowngraded(downgradedMap, scopeKey) {
   if (!downgradedMap || typeof downgradedMap !== "object" || !scopeKey) return false;
   const at = Number(downgradedMap[scopeKey]);
-  if (!Number.isFinite(at) || at <= 0) return false;
-  return now - at < RELAY_FAST_DOWNGRADE_TTL_MS;
+  return Number.isFinite(at) && at > 0;
 }
 
-function relayFastResolveEffectiveTier({ desiredTier, downgradedMap, scopeKey, autoDowngrade = true, now = Date.now() }) {
+function relayFastResolveEffectiveTier({ desiredTier, downgradedMap, scopeKey, autoDowngrade = true }) {
   const desired = relayFastNormalizeTier(desiredTier, "fast");
-  if (desired === "ultrafast" && autoDowngrade !== false && relayFastIsScopeDowngraded(downgradedMap, scopeKey, now)) {
+  if (desired === "ultrafast" && autoDowngrade !== false && relayFastIsScopeDowngraded(downgradedMap, scopeKey)) {
     return { effectiveTier: "fast", downgraded: true };
   }
   return { effectiveTier: desired, downgraded: false };

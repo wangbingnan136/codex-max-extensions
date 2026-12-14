@@ -199,6 +199,7 @@ export function patchCatalogPayload(payload, { modelPattern, extraModelSlug = ""
   const patchedModels = [];
 
   const normalizedExtra = String(extraModelSlug || "").trim();
+  let addedSlug = "";
   if (
     normalizedExtra &&
     matchesTargetModel(normalizedExtra, modelPattern) &&
@@ -218,6 +219,7 @@ export function patchCatalogPayload(payload, { modelPattern, extraModelSlug = ""
       });
       changed = true;
       patchedModels.push(normalizedExtra);
+      addedSlug = normalizedExtra;
       onAddition?.({ addedModel: normalizedExtra });
     }
   }
@@ -227,6 +229,8 @@ export function patchCatalogPayload(payload, { modelPattern, extraModelSlug = ""
     const slug = String(entry.slug || "").trim();
     if (!slug || !matchesTargetModel(slug, modelPattern)) continue;
 
+    // 刚整条新增的模型由 createdDigest 整体认领，档位不再单独记账，否则记录会混成读不回的形状。
+    const record = slug === addedSlug ? undefined : onAddition;
     let entryChanged = false;
     const tiers = Array.isArray(entry.service_tiers) ? [...entry.service_tiers] : [];
     const hasTier = (id) => tiers.some((tier) => tierId(tier) === id);
@@ -234,12 +238,12 @@ export function patchCatalogPayload(payload, { modelPattern, extraModelSlug = ""
     if (!hasTier("priority")) {
       tiers.push({ ...FAST_TIER });
       entryChanged = true;
-      onAddition?.({ slug, addedTiers: ["priority"] });
+      record?.({ slug, addedTiers: ["priority"] });
     }
     if (!hasTier("ultrafast")) {
       tiers.push({ ...ULTRA_TIER });
       entryChanged = true;
-      onAddition?.({ slug, addedTiers: ["ultrafast"] });
+      record?.({ slug, addedTiers: ["ultrafast"] });
     }
     if (entryChanged) {
       entry.service_tiers = tiers;
@@ -250,7 +254,7 @@ export function patchCatalogPayload(payload, { modelPattern, extraModelSlug = ""
       speedTiers.push("fast");
       entry.additional_speed_tiers = speedTiers;
       entryChanged = true;
-      onAddition?.({ slug, addedFastFlag: true });
+      record?.({ slug, addedFastFlag: true });
     }
 
     if (entryChanged) {
@@ -318,9 +322,9 @@ function normalizeAdditions(record, label = "补丁记录") {
       next[flag] = true;
     }
     if (next.addedModel) {
-      if (!next.createdDigest || next.addedTiers || next.addedFastFlag || next.createdTiers || next.createdSpeed) {
-        throw new Error(`${label}.${slug} 的新增模型记录不完整`);
-      }
+      if (!next.createdDigest) throw new Error(`${label}.${slug} 的新增模型记录不完整`);
+      // 1.0.2 会把同一轮补的档位也并进整条新增记录；整条归属由摘要把关，档位字段丢掉即可读回。
+      for (const key of ["addedTiers", "addedFastFlag", "createdTiers", "createdSpeed"]) delete next[key];
     } else if (!next.addedTiers && !next.addedFastFlag) {
       throw new Error(`${label}.${slug} 没有可撤回的新增内容`);
     }
@@ -333,7 +337,10 @@ function normalizeAdditions(record, label = "补丁记录") {
 function mergeAdditions(target, source) {
   for (const slug of Object.keys(source.models)) {
     const entry = source.models[slug];
-    const current = target.models[slug] || {};
+    // 整条新增与档位补丁互斥：新的整条新增取代旧记录；在拓展补过的模型上又补档位，
+    // 说明该模型已被配置工具重写，旧的整条归属作废，只记新档位。
+    const previous = target.models[slug];
+    const current = entry.addedModel || previous?.addedModel ? {} : previous || {};
     const next = { ...current };
     if (entry.addedTiers?.length) next.addedTiers = [...new Set([...(current.addedTiers || []), ...entry.addedTiers])];
     if (entry.addedFastFlag) next.addedFastFlag = true;
