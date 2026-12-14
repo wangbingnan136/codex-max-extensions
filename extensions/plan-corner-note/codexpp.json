@@ -1,0 +1,65 @@
+{
+  "id": "plan-corner-note",
+  "name": "角落计划便签",
+  "version": "1.0.0",
+  "description": "将原生 update_plan 悬浮待办搬到右上角「更改」卡片下方，常驻展示当前步骤、单步耗时与总体进度，不挡聊天和输入框；支持折叠、手动关闭已完成便签与深浅主题自适应，停用后立即恢复原生待办。",
+  "engines": {
+    "codexpp": 1
+  },
+  "renderer": [
+    "main.js"
+  ],
+  "permissions": {
+    "routes": []
+  },
+  "config": {
+    "hideNative": {
+      "type": "boolean",
+      "title": {
+        "zh": "隐藏输入框上方的原生待办提示",
+        "en": "Hide native plan pill above composer"
+      },
+      "description": {
+        "zh": "角落便签成功显示时隐藏输入框上方原来的小黑框触发条，拿不到数据时自动保留原生显示。",
+        "en": "Hide the native pill above the composer while the corner note is active; keeps native UI as fallback when plan data is unavailable."
+      },
+      "default": true
+    },
+    "keepAfterComplete": {
+      "type": "boolean",
+      "title": {
+        "zh": "全部完成后保留便签",
+        "en": "Keep note visible after all steps finish"
+      },
+      "description": {
+        "zh": "本轮所有步骤完成后留在右上角方便核对，可点右上角关闭；开始下一轮普通对话时会自动收起。",
+        "en": "Keep the completed checklist visible until dismissed or until a newer turn without a plan starts."
+      },
+      "default": true
+    },
+    "defaultExpanded": {
+      "type": "boolean",
+      "title": {
+        "zh": "默认展开步骤清单",
+        "en": "Expand step list by default"
+      },
+      "description": {
+        "zh": "首次出现待办便签时默认展开全部步骤；手动折叠后会记住你的选择。",
+        "en": "Show the full checklist on first appearance; manual collapse state is remembered."
+      },
+      "default": true
+    },
+    "showStepDuration": {
+      "type": "boolean",
+      "title": {
+        "zh": "显示单步耗时",
+        "en": "Show per-step duration"
+      },
+      "description": {
+        "zh": "在步骤右侧实时显示当前步用时，完成后定格单步耗时。",
+        "en": "Display live elapsed time on active steps and final duration once completed."
+      },
+      "default": true
+    }
+  }
+}

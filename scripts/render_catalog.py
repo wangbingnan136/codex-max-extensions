@@ -13,7 +13,7 @@ REPO = "https://github.com/wangbingnan136/codex-max-extensions"
 PAGES = "https://wangbingnan136.github.io/codex-max-extensions/"
 RELEASE = REPO + "/releases/latest"
 GROUPS = {
-    "写作与对话": ("image-capsule", "reply-suggestions", "conversation-view", "side-chat-save", "turn-rewind", "thread-scroll-restore", "markdown-export"),
+    "写作与对话": ("image-capsule", "plan-corner-note", "reply-suggestions", "conversation-view", "side-chat-save", "turn-rewind", "thread-scroll-restore", "markdown-export"),
     "项目与会话": ("task-board", "session-delete", "thread-id-badge", "sidebar-env-filter", "installed-plugins", "ssh-connection-guard"),
     "用量与运行": ("usage-statusline", "usage-dashboard", "memory-guard", "capacity-auto-retry", "relay-fast"),
     "外观": ("color-themes",),
