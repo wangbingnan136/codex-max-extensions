@@ -1,5 +1,4 @@
-// 内存守护：胶囊变色的阈值与「持续 30 秒」判定。
-// 进程采样与分组在 Rust 的 memory.rs 里测；这里只守页面侧的状态机。
+// 内存守护：页面侧的阈值、回收结果和操作确认。进程采样与分组在 Rust 的 memory.rs 里测。
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -111,3 +110,33 @@ test("回收结果同时报告 JS 堆回收量和渲染进程 RSS 前后", () =>
   );
   assert.equal(summary.summary({ freedBytes: 5 * 1024 * 1024 }), "已回收 5.0 MB JS 堆");
 });
+
+for (const [action, route] of [
+  ["codexPlusMemoryDeepReclaim", "/memory/reclaim-deep"],
+  ["codexPlusMemoryTerminateOrphans", "/memory/orphans/terminate"],
+]) {
+  test(`${route} 使用宿主自带的取消按钮，只有确认后才执行`, async () => {
+    const run = new Function("host", `${source}
+      Object.assign(codexPlusMemoryHost, host);
+      codexPlusMemoryState.sample = { groups: { orphans: { processes: [{}] } } };
+      return ${action};
+    `);
+    const calls: string[] = [];
+    const questions: unknown[] = [];
+    let answer: { value: string } | null = null;
+    const invoke = run({
+      ask: ({ options }: { options: unknown }) => {
+        questions.push(options);
+        return answer;
+      },
+      call: (path: string) => calls.push(path),
+    });
+
+    await invoke();
+    assert.deepEqual(questions, [[{ value: "yes", label: "继续" }]]);
+    assert.deepEqual(calls, []);
+    answer = { value: "yes" };
+    await invoke();
+    assert.deepEqual(calls, [route]);
+  });
+}

@@ -858,7 +858,7 @@
     if (codexPlusMemoryState.reclaiming || codexPlusMemoryState.deepReclaiming) return;
     const answer = await codexPlusMemoryHost.ask({
       title: "深度回收会重新加载 Codex 页面：窗口会闪一下，后台任务继续运行；输入框里还没发送的草稿可能丢失。继续吗？",
-      options: [{ value: "no", label: "取消" }, { value: "yes", label: "继续" }],
+      options: [{ value: "yes", label: "继续" }],
     });
     if (answer?.value !== "yes") return;
     codexPlusMemoryState.deepReclaiming = true;
@@ -885,7 +885,7 @@
     if (!count || codexPlusMemoryState.terminating) return;
     const answer = await codexPlusMemoryHost.ask({
       title: `结束这 ${count} 个疑似残留进程？只发送 SIGTERM，Codex 正在使用的进程不受影响。`,
-      options: [{ value: "no", label: "取消" }, { value: "yes", label: "继续" }],
+      options: [{ value: "yes", label: "继续" }],
     });
     if (answer?.value !== "yes") return;
     codexPlusMemoryState.terminating = true;
