@@ -588,6 +588,29 @@ test("derives clean title from first user prompt and formats relative time", () 
   assert.equal(api.relativeTime(now - 2 * 86400_000, now), "2d");
 });
 
+test("opening a saved side chat reaches the desktop when the legacy dispatcher is absent", async () => {
+  const { api, context } = harness();
+  const childId = "22222222-2222-4222-8222-222222222222";
+  const desktopWindow = context.window;
+  const origin = "app://-";
+  const openedPaths: string[] = [];
+  const receive = (event: Pick<MessageEvent, "source" | "origin" | "data">) => {
+    if (event.source === desktopWindow && event.origin === origin && event.data?.type === "navigate-to-route") {
+      openedPaths.push(event.data.path);
+    }
+  };
+  context.MessageEvent = MessageEvent;
+  context.loadOptionalCodexAppModule = async () => null;
+  desktopWindow.dispatchEvent = receive;
+  desktopWindow.postMessage = (data: unknown, targetOrigin: string) => {
+    assert.equal(targetOrigin, "/");
+    queueMicrotask(() => receive({ data, origin, source: desktopWindow }));
+  };
+
+  assert.equal(await api.openChild(childId), true);
+  assert.deepEqual(openedPaths, [`/local/${childId}`]);
+});
+
 test("sidebar pocket renders nested children, falls back when parent absent, and supports fold/detach/archive/delete+undo", async () => {
   const parentId = "11111111-1111-4111-8111-111111111111";
   const childId = "22222222-2222-4222-8222-222222222222";

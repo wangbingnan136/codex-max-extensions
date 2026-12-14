@@ -721,18 +721,21 @@ display: block;
   }
 
   async function openSavedSideChat(id) {
+    const message = { type: "navigate-to-route", path: `/local/${id}` };
     try {
       const module = await loadOptionalCodexAppModule("app-shared-");
       const dispatcher = codexServiceTierDispatcherFromModule(module);
       if (typeof dispatcher?.dispatchHostMessage === "function") {
-        await dispatcher.dispatchHostMessage({ type: "navigate-to-route", path: `/local/${id}` });
+        await dispatcher.dispatchHostMessage(message);
         return true;
       }
     } catch {}
-    if (typeof window?.dispatchEvent === "function" && typeof MessageEvent === "function") {
-      window.dispatchEvent(new MessageEvent("message", { data: { type: "navigate-to-route", path: `/local/${id}` } }));
-      return true;
-    }
+    try {
+      if (typeof window.postMessage === "function") {
+        window.postMessage(message, "/");
+        return true;
+      }
+    } catch {}
     return false;
   }
 
