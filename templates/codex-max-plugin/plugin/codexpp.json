@@ -1,0 +1,8 @@
+{
+  "id": "hello-codex-max",
+  "name": "示例：给 Codex 打个招呼",
+  "version": "1.0.0",
+  "description": "在输入框上方加一个示例按钮，点击后显示提示，不读取或保存数据。",
+  "engines": { "codexpp": 1 },
+  "renderer": ["main.js"]
+}
