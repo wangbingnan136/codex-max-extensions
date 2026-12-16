@@ -53,16 +53,18 @@ test("侧栏环境切换器准确识别本地与远程项目并按环境匹配�
   assert.equal(matches(`host:${B}`, remoteThread), true);
 });
 
-test("主机状态徽章与可见/隐藏分区规则准确覆盖在线、异常、暂停和手动隐藏", () => {
+test("主机状态提示与可见/隐藏分区规则准确覆盖在线、异常、暂停和手动隐藏", () => {
   const { describeStatus, partitionHosts } = pureFunctions();
   assert.deepEqual(describeStatus({ state: "connected", connected: true, autoConnect: true, failures: 0 }),
-    { dot: "online", text: "已连接", badge: null });
+    { dot: "online", text: "在线", tone: "" });
   assert.deepEqual(describeStatus({ state: "connecting", connected: false, autoConnect: true, failures: 0 }),
-    { dot: "connecting", text: "连接中…", badge: null });
+    { dot: "connecting", text: "连接中", tone: "warn" });
   assert.deepEqual(describeStatus({ state: "error", connected: false, autoConnect: true, failures: 2 }),
-    { dot: "error", text: "连接异常", badge: { text: "失败 ×2", tone: "danger" } });
+    { dot: "error", text: "失败 ×2", tone: "danger" });
   assert.deepEqual(describeStatus({ state: "disconnected", connected: false, autoConnect: false, failures: 3 }),
-    { dot: "offline", text: "未连接", badge: { text: "已暂停", tone: "warn" } });
+    { dot: "paused", text: "已暂停", tone: "warn" });
+  assert.deepEqual(describeStatus({ state: "disconnected", connected: false, autoConnect: true, failures: 0 }),
+    { dot: "offline", text: "", tone: "" });
 
   const hosts = [
     { hostId: "remote-ssh:vps", connected: true, state: "connected", projectCount: 1, threadCount: 0 },
@@ -71,7 +73,6 @@ test("主机状态徽章与可见/隐藏分区规则准确覆盖在线、异常�
     { hostId: "remote-ssh:active-idle", connected: false, state: "disconnected", projectCount: 0, threadCount: 0 },
   ];
 
-  // 空闲离线主机默认进 hiddenHosts，当前激活主机和手动取消隐藏的主机保留在 visibleHosts。
   const part1 = partitionHosts(hosts, {
     activeHostId: "remote-ssh:active-idle",
     manualHidden: new Set(["remote-ssh:vps"]),
@@ -80,7 +81,6 @@ test("主机状态徽章与可见/隐藏分区规则准确覆盖在线、异常�
   assert.deepEqual(part1.visibleHosts.map((h: any) => h.hostId), ["remote-ssh:idle-b", "remote-ssh:active-idle"]);
   assert.deepEqual(part1.hiddenHosts.map((h: any) => h.hostId), ["remote-ssh:vps", "remote-ssh:idle-a"]);
 
-  // 所有主机都离线无项目且未手动隐藏时，不隐藏成空白。
   const allIdle = [
     { hostId: "remote-ssh:off-1", connected: false, state: "disconnected", projectCount: 0, threadCount: 0 },
     { hostId: "remote-ssh:off-2", connected: false, state: "disconnected", projectCount: 0, threadCount: 0 },
@@ -90,7 +90,20 @@ test("主机状态徽章与可见/隐藏分区规则准确覆盖在线、异常�
   assert.equal(part2.hiddenHosts.length, 0);
 });
 
-function lifecycleHarness(initialStorage: Record<string, any> = {}) {
+function fakeTarget(attrs: Record<string, string>, extra: Record<string, any> = {}) {
+  const el: any = {
+    ...extra,
+    getAttribute(name: string) { return attrs[name] ?? null; },
+    matches(selector: string) {
+      const m = selector.match(/^\[([^=\]]+)\]$/);
+      return m ? Object.prototype.hasOwnProperty.call(attrs, m[1]) : false;
+    },
+    closest(selector: string) { return this.matches(selector) ? this : null; },
+  };
+  return el;
+}
+
+function lifecycleHarness(initialStorage: Record<string, any> = {}, options: { withTopbar?: boolean; withBody?: boolean } = {}) {
   const attributes = new Map<any, Map<string, string>>();
   const listeners = new Map<string, Set<Function>>();
   const eventListeners = new Map<string, Set<Function>>();
@@ -102,15 +115,19 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}) {
   let settingsOpened = 0;
   let snapshot: any = { hosts: {} };
 
-  const node = (id?: string) => {
+  const nodesById = new Map<string, any>();
+  const styles = new Map<string, any>();
+
+  const makeNode = (id?: string) => {
     const nodeListeners = new Map<string, Set<Function>>();
     return {
       id,
+      className: "",
       attrs: new Map<string, string>(),
+      style: {} as Record<string, string>,
       parentElement: null as any,
       innerHTML: "",
       isConnected: true,
-      nodeListeners,
       setAttribute(key: string, value: string) { this.attrs.set(key, value); attributes.set(this, this.attrs); },
       getAttribute(key: string) { return this.attrs.get(key) ?? null; },
       removeAttribute(key: string) { this.attrs.delete(key); },
@@ -122,32 +139,79 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}) {
       dispatch(type: string, event: any) {
         for (const fn of [...(nodeListeners.get(type) || [])]) fn(event);
       },
-      remove() { this.isConnected = false; if (this.id) { roots.delete(this.id); styles.delete(this.id); } },
+      getBoundingClientRect() { return { left: 152, top: 56, bottom: 82, width: 88, height: 26 }; },
+      remove() {
+        this.isConnected = false;
+        if (this.parentElement?.children) {
+          const idx = this.parentElement.children.indexOf(this);
+          if (idx >= 0) this.parentElement.children.splice(idx, 1);
+        }
+        if (this.id) { nodesById.delete(this.id); styles.delete(this.id); }
+      },
       querySelector() { return null; },
       contains() { return false; },
     };
   };
 
-  const roots = new Map<string, any>();
-  const header = { appendChild(root: any) { root.parentElement = header; roots.set(root.id, root); } };
-  const local = node();
-  const remote = node();
-  const hiddenBadge = node();
+  const titleBtn = { id: "", className: "Button-title", parentElement: null as any };
+  const trailingBar = { id: "", className: "ms-auto flex items-center", parentElement: null as any };
+  const topRow: any = {
+    children: [titleBtn, trailingBar],
+    insertBefore(el: any, before: any) {
+      el.parentElement = topRow;
+      const idx = this.children.indexOf(before);
+      if (idx >= 0) this.children.splice(idx, 0, el);
+      else this.children.push(el);
+      if (el.id) nodesById.set(el.id, el);
+    },
+    appendChild(el: any) {
+      el.parentElement = topRow;
+      this.children.push(el);
+      if (el.id) nodesById.set(el.id, el);
+    },
+  };
+  titleBtn.parentElement = topRow;
+  trailingBar.parentElement = topRow;
+
+  const header: any = {
+    firstElementChild: options.withTopbar ? topRow : null,
+    children: options.withTopbar ? [topRow] : [],
+    appendChild(el: any) {
+      el.parentElement = header;
+      this.children.push(el);
+      if (el.id) nodesById.set(el.id, el);
+    },
+  };
+  const body: any = {
+    children: [],
+    appendChild(el: any) {
+      el.parentElement = body;
+      this.children.push(el);
+      if (el.id) nodesById.set(el.id, el);
+    },
+  };
+
+  const local = makeNode();
+  const remote = makeNode();
+  const hiddenBadge = makeNode();
   hiddenBadge.setAttribute("data-codex-plus-env-badge", "stale");
   const marked = [local, remote, hiddenBadge];
-  const navRoot = { querySelector: (selector: string) => selector === "nav" ? { firstElementChild: header } : scroll };
   const scroll = { querySelectorAll: () => [] };
-  const document = {
+  const navRoot = {
+    getBoundingClientRect: () => ({ left: 52, right: 520, top: 46, bottom: 980, width: 468, height: 934 }),
+    querySelector: (selector: string) => selector === "nav" ? { firstElementChild: header } : scroll,
+  };
+  const document: any = {
     activeElement: null,
+    body: options.withBody ? body : undefined,
     documentElement: { appendChild(style: any) { styles.set(style.id, style); } },
-    createElement: () => node(),
-    getElementById: (id: string) => roots.get(id) || styles.get(id) || null,
+    createElement: () => makeNode(),
+    getElementById: (id: string) => nodesById.get(id) || styles.get(id) || null,
     querySelector: (selector: string) => selector === "[data-sidebar-navigation-root]" ? navRoot : null,
     querySelectorAll: (selector: string) => marked.filter((item) => item.hasAttribute(selector.slice(1, -1))),
     addEventListener(type: string, fn: Function) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type)!.add(fn); },
     removeEventListener(type: string, fn: Function) { listeners.get(type)?.delete(fn); },
   };
-  const styles = new Map<string, any>();
   const storage = new Map<string, any>(Object.entries(initialStorage));
   const ctx = {
     enhancementsEnabled: true,
@@ -172,42 +236,33 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}) {
     { extension: (fn: Function) => fn(ctx) }, document);
   load();
   return {
-    ctx, roots, styles, scans, listeners, eventListeners, connectionListeners, disposers, settingsReads, settingsWrites,
-    storage, marked, load,
+    ctx, nodesById, styles, scans, listeners, eventListeners, connectionListeners, disposers, settingsReads, settingsWrites,
+    storage, marked, topRow, header, body, load,
     dispose() { disposers.splice(0).reverse().forEach((fn) => fn()); },
     publish(next: any) { snapshot = next; [...connectionListeners].forEach((fn) => fn(snapshot)); },
     openSettings: () => settingsOpened,
   };
 }
 
-function fakeTarget(attrs: Record<string, string>, extra: Record<string, any> = {}) {
-  const el: any = {
-    ...extra,
-    getAttribute(name: string) { return attrs[name] ?? null; },
-    matches(selector: string) {
-      const m = selector.match(/^\[([^=\]]+)\]$/);
-      return m ? Object.prototype.hasOwnProperty.call(attrs, m[1]) : false;
-    },
-    closest(selector: string) { return this.matches(selector) ? this : null; },
-  };
-  return el;
-}
-
-test("真实包启停、方案A卡片与下拉搜索交互、隐藏偏好及清理均只依赖公开接口", () => {
+test("方案3顶栏零占位胶囊、无框顶层搜索下拉、隐藏偏好与卸载清理均只依赖公开接口", () => {
   assert.equal(manifest.id, "sidebar-env-filter");
-  assert.equal(manifest.version, "1.1.1");
+  assert.equal(manifest.version, "1.2.0");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.permissions.routes, ["/connections/catalog"]);
 
-  const h = lifecycleHarness({ filter: "remote" });
+  const h = lifecycleHarness({ filter: "remote" }, { withTopbar: true, withBody: true });
   assert.equal(h.settingsReads.some(([k]) => k === "filter"), true);
-  const root = h.roots.get("codex-plus-sidebar-env-switcher");
-  assert.equal(root.getAttribute("data-codex-plus-ext"), "sidebar-env-filter");
-  assert.equal(h.styles.get("codex-plus-sidebar-env-filter-style").getAttribute("data-codex-plus-ext"), "sidebar-env-filter");
-  assert.match(root.innerHTML, /本机/);
-  assert.match(root.innerHTML, /全部远程/);
 
-  // 注入多台远程服务器，验证统计与下拉展开、搜索、切换、隐藏、折叠和跳转管理。
+  // 胶囊精准插在顶栏 Codex 标题按钮与右侧 ms-auto 工具栏之间。
+  const root = h.nodesById.get("codex-plus-sidebar-env-switcher");
+  assert.ok(root);
+  assert.equal(root.parentElement, h.topRow);
+  assert.equal(root.getAttribute("data-mount"), "topbar");
+  assert.equal(root.getAttribute("data-codex-plus-ext"), "sidebar-env-filter");
+  assert.equal(h.topRow.children[1], root);
+  assert.match(root.innerHTML, /远程/);
+
+  // 注入多台服务器并点开胶囊：下拉菜单挂到 body portal 且宽度收敛在 272px 内。
   h.publish({
     hosts: {
       "remote-ssh:vps-a": { displayName: "tencent-vps", state: "connected", autoConnect: true, failures: 0 },
@@ -216,54 +271,50 @@ test("真实包启停、方案A卡片与下拉搜索交互、隐藏偏好及清�
       "remote-ssh:idle-d": { displayName: "idle-box", state: "disconnected", autoConnect: true, failures: 0 },
     },
   });
-  assert.match(root.innerHTML, /服务器/);
-
-  // 点远程卡片展开下拉，验证看到在线主机、搜索框、已隐藏提示与快捷项。
   root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
-  assert.match(root.innerHTML, /data-codex-env-search="true"/);
-  assert.match(root.innerHTML, /tencent-vps/);
-  assert.match(root.innerHTML, /已隐藏 3 台/);
+  const portal = h.nodesById.get("codex-plus-sidebar-env-menu-portal");
+  assert.ok(portal);
+  assert.equal(portal.parentElement, h.body);
+  assert.equal(portal.style.width, "272px");
+  assert.match(portal.innerHTML, /data-codex-env-search="true"/);
+  assert.match(portal.innerHTML, /全部环境/);
+  assert.match(portal.innerHTML, /本机/);
+  assert.match(portal.innerHTML, /tencent-vps/);
+  assert.match(portal.innerHTML, /展开其余 3 台主机/);
 
-  // 在下拉搜索框输入关键词，能跨已隐藏主机搜到 colab-old。
-  root.dispatch("input", {
+  // 搜索框可跨已隐藏主机搜到暂停的 colab-old。
+  portal.dispatch("input", {
     isComposing: false,
     target: fakeTarget({ "data-codex-env-search": "true" }, { value: "colab", selectionStart: 5 }),
   });
-  assert.match(root.innerHTML, /colab-old/);
-  assert.match(root.innerHTML, /已暂停/);
-  assert.doesNotMatch(root.innerHTML, /tencent-vps/);
+  assert.match(portal.innerHTML, /colab-old/);
+  assert.match(portal.innerHTML, /已暂停/);
+  assert.doesNotMatch(portal.innerHTML, /tencent-vps/);
 
-  // 选中远程主机 tencent-vps，验证持久化和卡片更新。
-  root.dispatch("click", { target: fakeTarget({ "data-codex-env-pick": "host:remote-ssh:vps-a" }), preventDefault() {}, stopPropagation() {} });
+  // 选中 tencent-vps 后，胶囊切换为 tencent-vps 且 portal 关闭。
+  portal.dispatch("click", { target: fakeTarget({ "data-codex-env-pick": "host:remote-ssh:vps-a" }), preventDefault() {}, stopPropagation() {} });
   assert.equal(h.storage.get("filter"), "host:remote-ssh:vps-a");
+  assert.equal(h.nodesById.has("codex-plus-sidebar-env-menu-portal"), false);
   assert.match(root.innerHTML, /tencent-vps/);
 
-  // 手动隐藏当前正在看的服务器，应自动切回全部并记录 hiddenHosts。
+  // 隐藏当前正在看的服务器，应自动切回全部并记录 hiddenHosts。
   root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
-  root.dispatch("click", {
+  const portal2 = h.nodesById.get("codex-plus-sidebar-env-menu-portal");
+  portal2.dispatch("click", {
     target: fakeTarget({ "data-codex-env-hide": "remote-ssh:vps-a", "data-currently-hidden": "false" }),
     preventDefault() {}, stopPropagation() {},
   });
   assert.equal(h.storage.get("filter"), "all");
   assert.deepEqual(h.storage.get("hiddenHosts"), ["remote-ssh:vps-a"]);
 
-  // 点卡片 1「本机」，切换到 local。
-  root.dispatch("click", { target: fakeTarget({ "data-codex-env-pick": "local" }), preventDefault() {}, stopPropagation() {} });
-  assert.equal(h.storage.get("filter"), "local");
-
-  // 折叠与展开卡片区。
-  root.dispatch("click", { target: fakeTarget({ "data-codex-env-collapse": "true" }), preventDefault() {}, stopPropagation() {} });
-  assert.equal(h.storage.get("collapsed"), true);
-  assert.match(root.innerHTML, /codex-plus-env-collapsed-bar/);
-
-  // 点「+」打开 SSH 管理设置。
-  root.dispatch("click", { target: fakeTarget({ "data-codex-env-open-manager": "true" }), preventDefault() {}, stopPropagation() {} });
+  // 点「+ 管理 SSH」调用公开设置入口。
+  portal2.dispatch("click", { target: fakeTarget({ "data-codex-env-open-manager": "true" }), preventDefault() {}, stopPropagation() {} });
   assert.equal(h.openSettings(), 1);
 
-  // 卸载清理无残留。
+  // 卸载彻底清理所有节点、空状态条、portal、样式与监听。
   h.marked[0].setAttribute("data-codex-plus-env-hidden", "true");
   h.dispose();
-  assert.equal(h.roots.size, 0);
+  assert.equal(h.nodesById.size, 0);
   assert.equal(h.styles.size, 0);
   assert.equal(h.connectionListeners.size, 0);
   assert.equal(h.scans.size, 0);
@@ -271,97 +322,22 @@ test("真实包启停、方案A卡片与下拉搜索交互、隐藏偏好及清�
   assert.equal([...h.listeners.values()].every((items) => items.size === 0), true);
   assert.equal(h.marked.some((item) => item.hasAttribute("data-codex-plus-env-hidden") || item.hasAttribute("data-codex-plus-env-badge")), false);
   h.publish({ hosts: {} });
-  assert.equal(h.roots.size, 0, "停用后的目录异步回调不能重建 UI");
+  assert.equal(h.nodesById.size, 0, "停用后的目录异步回调不能重建 UI");
   h.load();
-  assert.equal(h.roots.size, 1);
+  assert.equal(h.nodesById.has("codex-plus-sidebar-env-switcher"), true);
   assert.equal(h.styles.size, 1);
   h.dispose();
-  assert.equal(h.roots.size + h.styles.size + h.connectionListeners.size + h.scans.size, 0);
+  assert.equal(h.nodesById.size + h.styles.size + h.connectionListeners.size + h.scans.size, 0);
 });
 
-test("存在 document.body 时下拉菜单挂载到顶层 portal，避免被侧栏 overflow:hidden 裁切并在关闭或卸载时清理", () => {
-  const nodesById = new Map<string, any>();
-  const makeNode = (id?: string) => {
-    const nodeListeners = new Map<string, Set<Function>>();
-    return {
-      id,
-      attrs: new Map<string, string>(),
-      style: {} as Record<string, string>,
-      parentElement: null as any,
-      innerHTML: "",
-      isConnected: true,
-      setAttribute(k: string, v: string) { this.attrs.set(k, v); },
-      getAttribute(k: string) { return this.attrs.get(k) ?? null; },
-      removeAttribute(k: string) { this.attrs.delete(k); },
-      hasAttribute(k: string) { return this.attrs.has(k); },
-      addEventListener(type: string, fn: Function) {
-        if (!nodeListeners.has(type)) nodeListeners.set(type, new Set());
-        nodeListeners.get(type)!.add(fn);
-      },
-      dispatch(type: string, event: any) {
-        for (const fn of [...(nodeListeners.get(type) || [])]) fn(event);
-      },
-      getBoundingClientRect() { return { left: 60, top: 140, bottom: 264, width: 280, height: 124 }; },
-      querySelector() { return null; },
-      contains() { return false; },
-      remove() { this.isConnected = false; if (this.id) nodesById.delete(this.id); },
-    };
-  };
-  const header = { appendChild(el: any) { el.parentElement = header; if (el.id) nodesById.set(el.id, el); } };
-  const body = { appendChild(el: any) { el.parentElement = body; if (el.id) nodesById.set(el.id, el); } };
-  const navRoot = { querySelector: (sel: string) => sel === "nav" ? { firstElementChild: header } : { querySelectorAll: () => [] } };
-  const document = {
-    activeElement: null,
-    body,
-    documentElement: { appendChild(el: any) { if (el.id) nodesById.set(el.id, el); } },
-    createElement: () => makeNode(),
-    getElementById: (id: string) => nodesById.get(id) || null,
-    querySelector: (sel: string) => sel === "[data-sidebar-navigation-root]" ? navRoot : null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const disposers: Function[] = [];
-  const storage = new Map<string, any>();
-  const ctx = {
-    enhancementsEnabled: true,
-    storage: {
-      get: (k: string, fb: any) => storage.has(k) ? storage.get(k) : fb,
-      set: (k: string, v: any) => storage.set(k, v),
-    },
-    connections: {
-      snapshot: () => ({ hosts: { "remote-ssh:vps": { displayName: "tencent-vps", state: "connected", autoConnect: true, failures: 0 } } }),
-      subscribe: () => () => {},
-      openSettings() {},
-    },
-    onScan: () => () => {},
-    on: () => () => {},
-    effect(fn: Function) { const d = fn(); if (d) disposers.push(d); },
-  };
-  new Function("codexPlus", "document", source)({ extension: (fn: Function) => fn(ctx) }, document);
-
-  const root = nodesById.get("codex-plus-sidebar-env-switcher");
+test("缺少原生顶栏两列结构与 document.body 时平稳回退到 header 与内联菜单", () => {
+  const h = lifecycleHarness({ filter: "local" }, { withTopbar: false, withBody: false });
+  const root = h.nodesById.get("codex-plus-sidebar-env-switcher");
   assert.ok(root);
-  assert.equal(nodesById.has("codex-plus-sidebar-env-menu-portal"), false);
-
-  // 点击展开下拉：菜单应挂到 body portal 上并定位，而非留在 root 内被裁切。
+  assert.equal(root.parentElement, h.header);
+  assert.equal(root.getAttribute("data-mount"), "header");
   root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
-  const portal = nodesById.get("codex-plus-sidebar-env-menu-portal");
-  assert.ok(portal);
-  assert.equal(portal.parentElement, body);
-  assert.equal(portal.getAttribute("data-codex-plus-ext"), "sidebar-env-filter");
-  assert.equal(portal.style.left, "60px");
-  assert.equal(portal.style.top, "268px");
-  assert.match(portal.innerHTML, /tencent-vps/);
-
-  // 在 portal 内点击选择远程主机后，状态切换且 portal 被移除。
-  portal.dispatch("click", { target: fakeTarget({ "data-codex-env-pick": "host:remote-ssh:vps" }), preventDefault() {}, stopPropagation() {} });
-  assert.equal(storage.get("filter"), "host:remote-ssh:vps");
-  assert.equal(nodesById.has("codex-plus-sidebar-env-menu-portal"), false);
-
-  // 重新打开再卸载，确认 portal 与 root 一起干净清理。
-  root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
-  assert.equal(nodesById.has("codex-plus-sidebar-env-menu-portal"), true);
-  disposers.splice(0).reverse().forEach((fn) => fn());
-  assert.equal(nodesById.size, 0);
+  assert.match(root.innerHTML, /data-inline="true"/);
+  h.dispose();
+  assert.equal(h.nodesById.size, 0);
 });
