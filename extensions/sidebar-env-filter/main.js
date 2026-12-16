@@ -362,6 +362,7 @@ function installSidebarEnvStyle() {
   const codexPlusSidebarEnvRootId = "codex-plus-sidebar-env-switcher";
   const codexPlusSidebarEnvPortalId = "codex-plus-sidebar-env-menu-portal";
   const codexPlusSidebarEnvEmptyId = "codex-plus-sidebar-env-empty";
+  const codexPlusSidebarEnvDynamicStyleId = "codex-plus-sidebar-env-filter-dynamic";
 
   function codexPlusSidebarEnvShortHost(hostId, displayName) {
     const cleanName = typeof displayName === "string" ? displayName.trim() : "";
@@ -375,6 +376,39 @@ function installSidebarEnvStyle() {
     if (raw === "local" || raw === "remote") return raw;
     if (raw.startsWith("host:") && raw.length > 5) return raw;
     return "all";
+  }
+
+  function codexPlusSidebarEnvEscapeAttrValue(value) {
+    return String(value ?? "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  }
+
+  /**
+   * 按当前筛选生成首帧生效的纯 CSS 规则：
+   * 1. 在绘制前直接隐藏不匹配的新增线程行与本机/远程项目，消除延迟隐藏造成的一闪一闪；
+   * 2. 在筛选状态下隐藏「最近」底部的加载转圈哨兵，防止列表变矮后触发 Codex 无限连续拉取历史对话。
+   */
+  function buildCodexSidebarEnvDynamicCss(env) {
+    const normalized = normalizeCodexPlusSidebarEnv(env);
+    if (normalized === "all") return "";
+    const sentinelRule = `[data-app-action-sidebar-scroll] [role="listitem"]:has([data-loading-indicator]) { display: none !important; }`;
+    if (normalized === "local") {
+      return `${sentinelRule}
+[data-app-action-sidebar-scroll] [data-sidebar-archive-key]:has(> [data-sidebar-project-container-id][data-sidebar-project-kind="remote"]),
+[data-app-action-sidebar-scroll] [data-sidebar-project-container-id][data-sidebar-project-kind="remote"],
+[data-app-action-sidebar-scroll] [data-sidebar-archive-key]:not(:has([data-sidebar-project-container-id])):has([data-app-action-sidebar-thread-row][data-app-action-sidebar-thread-host-id]:not([data-app-action-sidebar-thread-host-id="local"])),
+[data-app-action-sidebar-scroll] [data-sidebar-archive-key]:not(:has([data-sidebar-project-container-id])):has([data-app-action-sidebar-thread-row][data-app-action-sidebar-thread-kind="remote"]) { display: none !important; }`;
+    }
+    if (normalized === "remote") {
+      return `${sentinelRule}
+[data-app-action-sidebar-scroll] [data-sidebar-archive-key]:has(> [data-sidebar-project-container-id][data-sidebar-project-kind="local"]),
+[data-app-action-sidebar-scroll] [data-sidebar-project-container-id][data-sidebar-project-kind="local"],
+[data-app-action-sidebar-scroll] [data-sidebar-archive-key]:not(:has([data-sidebar-project-container-id])):has([data-app-action-sidebar-thread-row][data-app-action-sidebar-thread-host-id="local"]:not([data-app-action-sidebar-thread-kind="remote"])) { display: none !important; }`;
+    }
+    const wanted = codexPlusSidebarEnvEscapeAttrValue(normalized.slice(5));
+    return `${sentinelRule}
+[data-app-action-sidebar-scroll] [data-sidebar-archive-key]:has(> [data-sidebar-project-container-id][data-sidebar-project-kind="local"]),
+[data-app-action-sidebar-scroll] [data-sidebar-project-container-id][data-sidebar-project-kind="local"],
+[data-app-action-sidebar-scroll] [data-sidebar-archive-key]:not(:has([data-sidebar-project-container-id])):has([data-app-action-sidebar-thread-row][data-app-action-sidebar-thread-host-id]:not([data-app-action-sidebar-thread-host-id="${wanted}"])) { display: none !important; }`;
   }
 
   function normalizeCodexPlusSidebarHostIdSet(value) {
@@ -529,9 +563,30 @@ function installSidebarEnvStyle() {
     };
     let lastRenderKey = "";
 
+    let lastDynamicCss = null;
+
+    const syncDynamicFilterStyle = (env) => {
+      const css = buildCodexSidebarEnvDynamicCss(env);
+      if (css === lastDynamicCss && (!css || document.getElementById(codexPlusSidebarEnvDynamicStyleId))) return;
+      lastDynamicCss = css;
+      let styleEl = document.getElementById(codexPlusSidebarEnvDynamicStyleId);
+      if (!css) {
+        styleEl?.remove();
+        return;
+      }
+      if (!styleEl) {
+        styleEl = document.createElement("style");
+        styleEl.id = codexPlusSidebarEnvDynamicStyleId;
+        styleEl.setAttribute("data-codex-plus-ext", "sidebar-env-filter");
+        document.documentElement.appendChild(styleEl);
+      }
+      styleEl.textContent = css;
+    };
+
     const saveEnv = (next) => {
       currentEnv = normalizeCodexPlusSidebarEnv(next);
       ctx.storage.set("filter", currentEnv);
+      syncDynamicFilterStyle(currentEnv);
     };
 
     const saveHiddenPrefs = () => {
@@ -570,6 +625,8 @@ function installSidebarEnvStyle() {
     const removeSwitcher = () => {
       removeMenuPortal();
       removeEmptyBar();
+      document.getElementById(codexPlusSidebarEnvDynamicStyleId)?.remove();
+      lastDynamicCss = null;
       document.getElementById(codexPlusSidebarEnvRootId)?.remove();
       clearDomMarkers();
       lastRenderKey = "";
@@ -987,6 +1044,7 @@ function installSidebarEnvStyle() {
       const enabled = ctx.enhancementsEnabled !== false;
       if (!enabled) { removeSwitcher(); return; }
       installSidebarEnvStyle();
+      syncDynamicFilterStyle(currentEnv);
 
       const navRoot = document.querySelector("[data-sidebar-navigation-root]");
       const scroll = navRoot?.querySelector("[data-app-action-sidebar-scroll]");

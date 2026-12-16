@@ -15,6 +15,7 @@ function pureFunctions() {
       hostGone: codexPlusSidebarEnvHostGone,
       describeStatus: describeCodexSidebarHostStatus,
       partitionHosts: partitionCodexSidebarHosts,
+      buildDynamicCss: buildCodexSidebarEnvDynamicCss,
     };`)();
 }
 
@@ -88,6 +89,18 @@ test("主机状态提示与可见/隐藏分区规则准确覆盖在线、异常�
   const part2 = partitionHosts(allIdle, {});
   assert.equal(part2.visibleHosts.length, 2);
   assert.equal(part2.hiddenHosts.length, 0);
+});
+
+test("动态首帧过滤样式在筛选态暂停最近加载哨兵并过滤非目标主机，切回全部时清空", () => {
+  const { buildDynamicCss } = pureFunctions();
+  assert.equal(buildDynamicCss("all"), "");
+  const sshCss = buildDynamicCss("host:remote-ssh-discovered:tencent-vps");
+  assert.match(sshCss, /\[data-loading-indicator\]/);
+  assert.match(sshCss, /remote-ssh-discovered:tencent-vps/);
+  assert.match(sshCss, /data-sidebar-project-kind="local"/);
+  const localCss = buildDynamicCss("local");
+  assert.match(localCss, /\[data-loading-indicator\]/);
+  assert.match(localCss, /data-sidebar-project-kind="remote"/);
 });
 
 function fakeTarget(attrs: Record<string, string>, extra: Record<string, any> = {}) {
@@ -246,7 +259,7 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}, options: { w
 
 test("方案3顶栏零占位胶囊、无框顶层搜索下拉、隐藏偏好与卸载清理均只依赖公开接口", () => {
   assert.equal(manifest.id, "sidebar-env-filter");
-  assert.equal(manifest.version, "1.2.0");
+  assert.equal(manifest.version, "1.2.1");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.permissions.routes, ["/connections/catalog"]);
 
@@ -295,9 +308,10 @@ test("方案3顶栏零占位胶囊、无框顶层搜索下拉、隐藏偏好与�
   portal.dispatch("click", { target: fakeTarget({ "data-codex-env-pick": "host:remote-ssh:vps-a" }), preventDefault() {}, stopPropagation() {} });
   assert.equal(h.storage.get("filter"), "host:remote-ssh:vps-a");
   assert.equal(h.nodesById.has("codex-plus-sidebar-env-menu-portal"), false);
+  assert.equal(h.styles.has("codex-plus-sidebar-env-filter-dynamic"), true);
   assert.match(root.innerHTML, /tencent-vps/);
 
-  // 隐藏当前正在看的服务器，应自动切回全部并记录 hiddenHosts。
+  // 隐藏当前正在看的服务器，应自动切回全部并记录 hiddenHosts，同时移除动态筛选样式。
   root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
   const portal2 = h.nodesById.get("codex-plus-sidebar-env-menu-portal");
   portal2.dispatch("click", {
@@ -305,6 +319,7 @@ test("方案3顶栏零占位胶囊、无框顶层搜索下拉、隐藏偏好与�
     preventDefault() {}, stopPropagation() {},
   });
   assert.equal(h.storage.get("filter"), "all");
+  assert.equal(h.styles.has("codex-plus-sidebar-env-filter-dynamic"), false);
   assert.deepEqual(h.storage.get("hiddenHosts"), ["remote-ssh:vps-a"]);
 
   // 点「+ 管理 SSH」调用公开设置入口。
