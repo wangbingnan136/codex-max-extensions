@@ -7,8 +7,15 @@ const manifest = JSON.parse(readFileSync(new URL("../extensions/sidebar-env-filt
 
 function pureFunctions() {
   return new Function(`${source.match(/  function codexPlusSidebarEnvShortHost[\s\S]*?(?=\n  function codexPlusSidebarEnvFilterExtension)/)?.[0]}
-    return { classifyProject: classifyCodexSidebarProject, classifyThread: classifyCodexSidebarThread,
-      matches: codexPlusSidebarEnvMatches, normalize: normalizeCodexPlusSidebarEnv, hostGone: codexPlusSidebarEnvHostGone };`)();
+    return {
+      classifyProject: classifyCodexSidebarProject,
+      classifyThread: classifyCodexSidebarThread,
+      matches: codexPlusSidebarEnvMatches,
+      normalize: normalizeCodexPlusSidebarEnv,
+      hostGone: codexPlusSidebarEnvHostGone,
+      describeStatus: describeCodexSidebarHostStatus,
+      partitionHosts: partitionCodexSidebarHosts,
+    };`)();
 }
 
 test("侧栏环境切换器准确识别本地与远程项目并按环境匹配过滤", () => {
@@ -46,26 +53,81 @@ test("侧栏环境切换器准确识别本地与远程项目并按环境匹配�
   assert.equal(matches(`host:${B}`, remoteThread), true);
 });
 
-function lifecycleHarness(filter = "all") {
+test("主机状态徽章与可见/隐藏分区规则准确覆盖在线、异常、暂停和手动隐藏", () => {
+  const { describeStatus, partitionHosts } = pureFunctions();
+  assert.deepEqual(describeStatus({ state: "connected", connected: true, autoConnect: true, failures: 0 }),
+    { dot: "online", text: "已连接", badge: null });
+  assert.deepEqual(describeStatus({ state: "connecting", connected: false, autoConnect: true, failures: 0 }),
+    { dot: "connecting", text: "连接中…", badge: null });
+  assert.deepEqual(describeStatus({ state: "error", connected: false, autoConnect: true, failures: 2 }),
+    { dot: "error", text: "连接异常", badge: { text: "失败 ×2", tone: "danger" } });
+  assert.deepEqual(describeStatus({ state: "disconnected", connected: false, autoConnect: false, failures: 3 }),
+    { dot: "offline", text: "未连接", badge: { text: "已暂停", tone: "warn" } });
+
+  const hosts = [
+    { hostId: "remote-ssh:vps", connected: true, state: "connected", projectCount: 1, threadCount: 0 },
+    { hostId: "remote-ssh:idle-a", connected: false, state: "disconnected", projectCount: 0, threadCount: 0 },
+    { hostId: "remote-ssh:idle-b", connected: false, state: "disconnected", projectCount: 0, threadCount: 0 },
+    { hostId: "remote-ssh:active-idle", connected: false, state: "disconnected", projectCount: 0, threadCount: 0 },
+  ];
+
+  // 空闲离线主机默认进 hiddenHosts，当前激活主机和手动取消隐藏的主机保留在 visibleHosts。
+  const part1 = partitionHosts(hosts, {
+    activeHostId: "remote-ssh:active-idle",
+    manualHidden: new Set(["remote-ssh:vps"]),
+    manualShown: new Set(["remote-ssh:idle-b"]),
+  });
+  assert.deepEqual(part1.visibleHosts.map((h: any) => h.hostId), ["remote-ssh:idle-b", "remote-ssh:active-idle"]);
+  assert.deepEqual(part1.hiddenHosts.map((h: any) => h.hostId), ["remote-ssh:vps", "remote-ssh:idle-a"]);
+
+  // 所有主机都离线无项目且未手动隐藏时，不隐藏成空白。
+  const allIdle = [
+    { hostId: "remote-ssh:off-1", connected: false, state: "disconnected", projectCount: 0, threadCount: 0 },
+    { hostId: "remote-ssh:off-2", connected: false, state: "disconnected", projectCount: 0, threadCount: 0 },
+  ];
+  const part2 = partitionHosts(allIdle, {});
+  assert.equal(part2.visibleHosts.length, 2);
+  assert.equal(part2.hiddenHosts.length, 0);
+});
+
+function lifecycleHarness(initialStorage: Record<string, any> = {}) {
   const attributes = new Map<any, Map<string, string>>();
   const listeners = new Map<string, Set<Function>>();
   const eventListeners = new Map<string, Set<Function>>();
   const scans = new Set<Function>();
   const connectionListeners = new Set<Function>();
   const disposers: Function[] = [];
-  const settingsReads: Array<[string, string]> = [];
-  const settingsWrites: Array<[string, string]> = [];
+  const settingsReads: Array<[string, any]> = [];
+  const settingsWrites: Array<[string, any]> = [];
   let settingsOpened = 0;
   let snapshot: any = { hosts: {} };
-  const node = (id?: string) => ({
-    id, attrs: new Map<string, string>(), parentElement: null, innerHTML: "", isConnected: true,
-    setAttribute(key: string, value: string) { this.attrs.set(key, value); attributes.set(this, this.attrs); },
-    getAttribute(key: string) { return this.attrs.get(key) ?? null; },
-    removeAttribute(key: string) { this.attrs.delete(key); },
-    hasAttribute(key: string) { return this.attrs.has(key); },
-    addEventListener() {}, remove() { this.isConnected = false; if (this.id) { roots.delete(this.id); styles.delete(this.id); } },
-    querySelector() { return null; },
-  });
+
+  const node = (id?: string) => {
+    const nodeListeners = new Map<string, Set<Function>>();
+    return {
+      id,
+      attrs: new Map<string, string>(),
+      parentElement: null as any,
+      innerHTML: "",
+      isConnected: true,
+      nodeListeners,
+      setAttribute(key: string, value: string) { this.attrs.set(key, value); attributes.set(this, this.attrs); },
+      getAttribute(key: string) { return this.attrs.get(key) ?? null; },
+      removeAttribute(key: string) { this.attrs.delete(key); },
+      hasAttribute(key: string) { return this.attrs.has(key); },
+      addEventListener(type: string, fn: Function) {
+        if (!nodeListeners.has(type)) nodeListeners.set(type, new Set());
+        nodeListeners.get(type)!.add(fn);
+      },
+      dispatch(type: string, event: any) {
+        for (const fn of [...(nodeListeners.get(type) || [])]) fn(event);
+      },
+      remove() { this.isConnected = false; if (this.id) { roots.delete(this.id); styles.delete(this.id); } },
+      querySelector() { return null; },
+      contains() { return false; },
+    };
+  };
+
   const roots = new Map<string, any>();
   const header = { appendChild(root: any) { root.parentElement = header; roots.set(root.id, root); } };
   const local = node();
@@ -76,47 +138,130 @@ function lifecycleHarness(filter = "all") {
   const navRoot = { querySelector: (selector: string) => selector === "nav" ? { firstElementChild: header } : scroll };
   const scroll = { querySelectorAll: () => [] };
   const document = {
+    activeElement: null,
     documentElement: { appendChild(style: any) { styles.set(style.id, style); } },
-    createElement: () => node(), getElementById: (id: string) => roots.get(id) || styles.get(id) || null,
+    createElement: () => node(),
+    getElementById: (id: string) => roots.get(id) || styles.get(id) || null,
     querySelector: (selector: string) => selector === "[data-sidebar-navigation-root]" ? navRoot : null,
     querySelectorAll: (selector: string) => marked.filter((item) => item.hasAttribute(selector.slice(1, -1))),
     addEventListener(type: string, fn: Function) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type)!.add(fn); },
     removeEventListener(type: string, fn: Function) { listeners.get(type)?.delete(fn); },
   };
   const styles = new Map<string, any>();
-  const storage = new Map([["filter", filter]]);
+  const storage = new Map<string, any>(Object.entries(initialStorage));
   const ctx = {
     enhancementsEnabled: true,
-    storage: { get(key: string, fallback: string) { settingsReads.push([key, fallback]); return storage.get(key) ?? fallback; },
-      set(key: string, value: string) { settingsWrites.push([key, value]); storage.set(key, value); } },
-    connections: { snapshot: () => snapshot, subscribe(fn: Function) { connectionListeners.add(fn); return () => connectionListeners.delete(fn); },
-      openSettings() { settingsOpened += 1; } },
+    storage: {
+      get(key: string, fallback: any) { settingsReads.push([key, fallback]); return storage.has(key) ? storage.get(key) : fallback; },
+      set(key: string, value: any) { settingsWrites.push([key, value]); storage.set(key, value); },
+    },
+    connections: {
+      snapshot: () => snapshot,
+      subscribe(fn: Function) { connectionListeners.add(fn); return () => connectionListeners.delete(fn); },
+      openSettings() { settingsOpened += 1; },
+    },
     onScan(fn: Function) { scans.add(fn); return () => scans.delete(fn); },
-    on(type: string, fn: Function) { if (!eventListeners.has(type)) eventListeners.set(type, new Set()); eventListeners.get(type)!.add(fn);
-      return () => eventListeners.get(type)?.delete(fn); },
+    on(type: string, fn: Function) {
+      if (!eventListeners.has(type)) eventListeners.set(type, new Set());
+      eventListeners.get(type)!.add(fn);
+      return () => eventListeners.get(type)?.delete(fn);
+    },
     effect(fn: Function) { const dispose = fn(); if (dispose) disposers.push(dispose); },
   };
   const load = () => new Function("codexPlus", "document", `${source}\nreturn { normalizeCodexPlusSidebarEnv };`)(
     { extension: (fn: Function) => fn(ctx) }, document);
   load();
-  return { ctx, roots, styles, scans, listeners, eventListeners, connectionListeners, disposers, settingsReads, settingsWrites,
-    marked, load, dispose() { disposers.splice(0).reverse().forEach((fn) => fn()); },
+  return {
+    ctx, roots, styles, scans, listeners, eventListeners, connectionListeners, disposers, settingsReads, settingsWrites,
+    storage, marked, load,
+    dispose() { disposers.splice(0).reverse().forEach((fn) => fn()); },
     publish(next: any) { snapshot = next; [...connectionListeners].forEach((fn) => fn(snapshot)); },
-    openSettings: () => settingsOpened };
+    openSettings: () => settingsOpened,
+  };
 }
 
-test("真实包启停、目录更新、清理与重装均只依赖公开接口", () => {
+function fakeTarget(attrs: Record<string, string>, extra: Record<string, any> = {}) {
+  const el: any = {
+    ...extra,
+    getAttribute(name: string) { return attrs[name] ?? null; },
+    matches(selector: string) {
+      const m = selector.match(/^\[([^=\]]+)\]$/);
+      return m ? Object.prototype.hasOwnProperty.call(attrs, m[1]) : false;
+    },
+    closest(selector: string) { return this.matches(selector) ? this : null; },
+  };
+  return el;
+}
+
+test("真实包启停、方案A卡片与下拉搜索交互、隐藏偏好及清理均只依赖公开接口", () => {
   assert.equal(manifest.id, "sidebar-env-filter");
-  assert.equal(manifest.version, "1.0.0");
+  assert.equal(manifest.version, "1.1.0");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.permissions.routes, ["/connections/catalog"]);
-  const h = lifecycleHarness("remote");
-  assert.deepEqual(h.settingsReads, [["filter", "all"]]);
-  assert.equal(h.roots.get("codex-plus-sidebar-env-switcher").getAttribute("data-codex-plus-ext"), "sidebar-env-filter");
+
+  const h = lifecycleHarness({ filter: "remote" });
+  assert.equal(h.settingsReads.some(([k]) => k === "filter"), true);
+  const root = h.roots.get("codex-plus-sidebar-env-switcher");
+  assert.equal(root.getAttribute("data-codex-plus-ext"), "sidebar-env-filter");
   assert.equal(h.styles.get("codex-plus-sidebar-env-filter-style").getAttribute("data-codex-plus-ext"), "sidebar-env-filter");
-  assert.match(h.roots.get("codex-plus-sidebar-env-switcher").innerHTML, /全部远程/);
+  assert.match(root.innerHTML, /本机/);
+  assert.match(root.innerHTML, /全部远程/);
+
+  // 注入多台远程服务器，验证统计与下拉展开、搜索、切换、隐藏、折叠和跳转管理。
+  h.publish({
+    hosts: {
+      "remote-ssh:vps-a": { displayName: "tencent-vps", state: "connected", autoConnect: true, failures: 0 },
+      "remote-ssh:gpu-b": { displayName: "gpu-box", state: "error", autoConnect: true, failures: 2 },
+      "remote-ssh:idle-c": { displayName: "colab-old", state: "disconnected", autoConnect: false, failures: 3 },
+      "remote-ssh:idle-d": { displayName: "idle-box", state: "disconnected", autoConnect: true, failures: 0 },
+    },
+  });
+  assert.match(root.innerHTML, /服务器/);
+
+  // 点远程卡片展开下拉，验证看到在线主机、搜索框、已隐藏提示与快捷项。
+  root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
+  assert.match(root.innerHTML, /data-codex-env-search="true"/);
+  assert.match(root.innerHTML, /tencent-vps/);
+  assert.match(root.innerHTML, /已隐藏 3 台/);
+
+  // 在下拉搜索框输入关键词，能跨已隐藏主机搜到 colab-old。
+  root.dispatch("input", {
+    isComposing: false,
+    target: fakeTarget({ "data-codex-env-search": "true" }, { value: "colab", selectionStart: 5 }),
+  });
+  assert.match(root.innerHTML, /colab-old/);
+  assert.match(root.innerHTML, /已暂停/);
+  assert.doesNotMatch(root.innerHTML, /tencent-vps/);
+
+  // 选中远程主机 tencent-vps，验证持久化和卡片更新。
+  root.dispatch("click", { target: fakeTarget({ "data-codex-env-pick": "host:remote-ssh:vps-a" }), preventDefault() {}, stopPropagation() {} });
+  assert.equal(h.storage.get("filter"), "host:remote-ssh:vps-a");
+  assert.match(root.innerHTML, /tencent-vps/);
+
+  // 手动隐藏当前正在看的服务器，应自动切回全部并记录 hiddenHosts。
+  root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
+  root.dispatch("click", {
+    target: fakeTarget({ "data-codex-env-hide": "remote-ssh:vps-a", "data-currently-hidden": "false" }),
+    preventDefault() {}, stopPropagation() {},
+  });
+  assert.equal(h.storage.get("filter"), "all");
+  assert.deepEqual(h.storage.get("hiddenHosts"), ["remote-ssh:vps-a"]);
+
+  // 点卡片 1「本机」，切换到 local。
+  root.dispatch("click", { target: fakeTarget({ "data-codex-env-pick": "local" }), preventDefault() {}, stopPropagation() {} });
+  assert.equal(h.storage.get("filter"), "local");
+
+  // 折叠与展开卡片区。
+  root.dispatch("click", { target: fakeTarget({ "data-codex-env-collapse": "true" }), preventDefault() {}, stopPropagation() {} });
+  assert.equal(h.storage.get("collapsed"), true);
+  assert.match(root.innerHTML, /codex-plus-env-collapsed-bar/);
+
+  // 点「+」打开 SSH 管理设置。
+  root.dispatch("click", { target: fakeTarget({ "data-codex-env-open-manager": "true" }), preventDefault() {}, stopPropagation() {} });
+  assert.equal(h.openSettings(), 1);
+
+  // 卸载清理无残留。
   h.marked[0].setAttribute("data-codex-plus-env-hidden", "true");
-  h.publish({ hosts: { "remote-ssh:alpha": { displayName: "alpha", state: "connected", autoConnect: true, failures: 0 } } });
   h.dispose();
   assert.equal(h.roots.size, 0);
   assert.equal(h.styles.size, 0);
