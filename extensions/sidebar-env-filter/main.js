@@ -32,7 +32,9 @@ function installSidebarEnvStyle() {
         white-space: nowrap;
       }
       .codex-plus-env-root,
-      .codex-plus-env-root * {
+      .codex-plus-env-root *,
+      .codex-plus-env-menu,
+      .codex-plus-env-menu * {
         box-sizing: border-box;
       }
       .codex-plus-env-root {
@@ -303,20 +305,26 @@ function installSidebarEnvStyle() {
       }
       .codex-plus-env-inline-link:hover { text-decoration: underline; }
       .codex-plus-env-menu {
-        position: absolute;
-        left: 0;
-        right: 0;
-        top: calc(100% + 4px);
-        z-index: 60;
+        position: fixed;
+        z-index: 2147483200;
         padding: 6px;
         border: 1px solid var(--codex-plus-border);
         border-radius: 12px;
         background: var(--codex-plus-bg-elevated);
         color: var(--codex-plus-text);
-        box-shadow: 0 14px 36px rgba(0, 0, 0, .24);
+        font-family: inherit;
+        box-shadow: var(--ui-menu-shadow, var(--shadow-300, 0 14px 36px rgba(0, 0, 0, .24)));
         display: flex;
         flex-direction: column;
         gap: 4px;
+        overflow: hidden;
+        -webkit-app-region: no-drag;
+      }
+      .codex-plus-env-menu[data-inline="true"] {
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: calc(100% + 4px);
       }
       .codex-plus-env-search {
         width: 100%;
@@ -373,6 +381,8 @@ function installSidebarEnvStyle() {
         justify-content: space-between;
       }
       .codex-plus-env-host-scroll {
+        flex: 1 1 auto;
+        min-height: 0;
         max-height: 264px;
         overflow-y: auto;
         display: flex;
@@ -495,6 +505,7 @@ function installSidebarEnvStyle() {
   // 仅通过自定义 data 属性隐藏节点与显示角标，不删除或改写 Codex 原生 React 节点。
 
   const codexPlusSidebarEnvRootId = "codex-plus-sidebar-env-switcher";
+  const codexPlusSidebarEnvPortalId = "codex-plus-sidebar-env-menu-portal";
 
   function codexPlusSidebarEnvShortHost(hostId, displayName) {
     const cleanName = typeof displayName === "string" ? displayName.trim() : "";
@@ -721,7 +732,12 @@ function installSidebarEnvStyle() {
       });
     };
 
+    const removeMenuPortal = () => {
+      document.getElementById(codexPlusSidebarEnvPortalId)?.remove();
+    };
+
     const removeSwitcher = () => {
+      removeMenuPortal();
       document.getElementById(codexPlusSidebarEnvRootId)?.remove();
       clearDomMarkers();
       lastRenderKey = "";
@@ -852,83 +868,14 @@ function installSidebarEnvStyle() {
           </div>`
         : "";
 
-      let menuHtml = "";
-      if (menuOpen) {
-        const q = hostQuery.trim().toLowerCase();
-        const hiddenSet = new Set(hiddenHosts.map((h) => h.hostId));
-        const showSearch = forceSearchInput || allHosts.length > 3 || Boolean(q);
-        const listHosts = q
-          ? allHosts.filter((h) => `${h.label} ${h.hostId}`.toLowerCase().includes(q))
-          : (showHiddenHosts ? [...visibleHosts, ...hiddenHosts] : visibleHosts);
+      const menuInnerHtml = menuOpen ? renderMenuInnerHtml({
+        allHosts, visibleHosts, hiddenHosts, onlineAllCount,
+      }) : "";
 
-        const renderHostRow = (host) => {
-          const val = `host:${host.hostId}`;
-          const isSelected = currentEnv === val;
-          const isHiddenRow = hiddenSet.has(host.hostId);
-          const status = describeCodexSidebarHostStatus(host);
-          const subText = renderHostSubtext(host, status);
-          return `
-            <div class="codex-plus-env-host-item" data-active="${String(isSelected)}" data-hidden-item="${String(isHiddenRow)}">
-              <button type="button" class="codex-plus-env-host-pick" data-codex-env-pick="${escapeHtml(val)}">
-                <span class="codex-plus-env-avatar">
-                  ${codexPlusSidebarEnvExtensionIcon("remote")}
-                  <span class="codex-plus-env-dot" data-status="${status.dot}"></span>
-                </span>
-                <span class="codex-plus-env-card-body">
-                  <span class="codex-plus-env-card-top">
-                    <span class="codex-plus-env-card-title">${escapeHtml(host.label)}</span>
-                    ${status.badge ? `<span class="codex-plus-env-pill" data-tone="${status.badge.tone}">${escapeHtml(status.badge.text)}</span>` : ""}
-                  </span>
-                  <span class="codex-plus-env-card-sub">${escapeHtml(subText)}</span>
-                </span>
-              </button>
-              <span class="codex-plus-env-host-right">
-                ${isSelected ? `<span class="codex-plus-env-check" aria-hidden="true">${codexPlusSidebarEnvExtensionIcon("check")}</span>` : ""}
-                <button type="button" class="codex-plus-env-hide-btn" data-codex-env-hide="${escapeHtml(host.hostId)}" data-currently-hidden="${String(isHiddenRow)}" title="${isHiddenRow ? "取消隐藏这台服务器" : "隐藏这台服务器"}" aria-label="${isHiddenRow ? "取消隐藏服务器" : "隐藏服务器"}">
-                  ${codexPlusSidebarEnvExtensionIcon(isHiddenRow ? "eye" : "eye-off")}
-                </button>
-              </span>
-            </div>`;
-        };
+      const usePortal = Boolean(document.body && typeof document.body.appendChild === "function");
 
-        menuHtml = `
-          <div class="codex-plus-env-menu" role="menu" aria-label="选择远程服务器">
-            ${showSearch ? `<input type="search" class="codex-plus-env-search" data-codex-env-search="true" value="${escapeHtml(hostQuery)}" placeholder="搜索服务器名称或主机 ID…" aria-label="搜索远程服务器" />` : ""}
-            <div class="codex-plus-env-quick-row">
-              <button type="button" class="codex-plus-env-quick-btn" data-active="${String(currentEnv === "all")}" data-codex-env-pick="all">
-                <span>全部</span>
-                <span>${lastStats.totalProjects}</span>
-              </button>
-              <button type="button" class="codex-plus-env-quick-btn" data-active="${String(currentEnv === "local")}" data-codex-env-pick="local">
-                <span>本机</span>
-                <span>${lastStats.localProjects}</span>
-              </button>
-              <button type="button" class="codex-plus-env-quick-btn" data-active="${String(currentEnv === "remote")}" data-codex-env-pick="remote">
-                <span>全部远程</span>
-                <span>${lastStats.remoteProjects}</span>
-              </button>
-            </div>
-            <div class="codex-plus-env-sep"></div>
-            <div class="codex-plus-env-menu-heading">
-              <span>远程 SSH 服务器（${allHosts.length}）</span>
-              <span>${onlineAllCount} 在线</span>
-            </div>
-            <div class="codex-plus-env-host-scroll">
-              ${listHosts.length ? listHosts.map(renderHostRow).join("") : `<div class="codex-plus-env-menu-empty">${!allHosts.length ? "尚未添加远程 SSH 服务器" : (q ? "没有匹配的服务器" : "全部服务器已收纳在下方")}</div>`}
-            </div>
-            ${!q && hiddenHosts.length > 0 ? `
-              <button type="button" class="codex-plus-env-more-btn" data-codex-env-toggle-hidden="true">
-                ${showHiddenHosts ? `收起已隐藏的 ${hiddenHosts.length} 台` : `已隐藏 ${hiddenHosts.length} 台`}
-              </button>` : ""}
-            <div class="codex-plus-env-sep"></div>
-            <button type="button" class="codex-plus-env-footer-btn" data-codex-env-open-manager="true">
-              ${codexPlusSidebarEnvExtensionIcon("plus")}
-              <span>管理 / 添加 SSH 服务器</span>
-            </button>
-          </div>`;
-      }
-
-      return `
+      return {
+        rootHtml: `
         <div class="codex-plus-env-header">
           <button type="button" class="codex-plus-env-heading-btn" data-codex-env-collapse="true" aria-expanded="${String(!collapsed)}" title="${escapeHtml(headerTooltip)}">
             <span class="codex-plus-env-heading-caret">${codexPlusSidebarEnvExtensionIcon("caret")}</span>
@@ -949,17 +896,254 @@ function installSidebarEnvStyle() {
         </div>
         ${cardsHtml}
         ${emptyHint}
-        ${menuHtml}`;
+        ${!usePortal && menuOpen ? `<div class="codex-plus-env-menu" data-inline="true" role="menu" aria-label="选择远程服务器">${menuInnerHtml}</div>` : ""}`,
+        menuInnerHtml,
+        usePortal,
+      };
+    };
+
+    const renderMenuInnerHtml = ({ allHosts, visibleHosts, hiddenHosts, onlineAllCount }) => {
+      const q = hostQuery.trim().toLowerCase();
+      const hiddenSet = new Set(hiddenHosts.map((h) => h.hostId));
+      const showSearch = forceSearchInput || allHosts.length > 3 || Boolean(q);
+      const listHosts = q
+        ? allHosts.filter((h) => `${h.label} ${h.hostId}`.toLowerCase().includes(q))
+        : (showHiddenHosts ? [...visibleHosts, ...hiddenHosts] : visibleHosts);
+
+      const renderHostRow = (host) => {
+        const val = `host:${host.hostId}`;
+        const isSelected = currentEnv === val;
+        const isHiddenRow = hiddenSet.has(host.hostId);
+        const status = describeCodexSidebarHostStatus(host);
+        const subText = renderHostSubtext(host, status);
+        return `
+          <div class="codex-plus-env-host-item" data-active="${String(isSelected)}" data-hidden-item="${String(isHiddenRow)}">
+            <button type="button" class="codex-plus-env-host-pick" data-codex-env-pick="${escapeHtml(val)}">
+              <span class="codex-plus-env-avatar">
+                ${codexPlusSidebarEnvExtensionIcon("remote")}
+                <span class="codex-plus-env-dot" data-status="${status.dot}"></span>
+              </span>
+              <span class="codex-plus-env-card-body">
+                <span class="codex-plus-env-card-top">
+                  <span class="codex-plus-env-card-title">${escapeHtml(host.label)}</span>
+                  ${status.badge ? `<span class="codex-plus-env-pill" data-tone="${status.badge.tone}">${escapeHtml(status.badge.text)}</span>` : ""}
+                </span>
+                <span class="codex-plus-env-card-sub">${escapeHtml(subText)}</span>
+              </span>
+            </button>
+            <span class="codex-plus-env-host-right">
+              ${isSelected ? `<span class="codex-plus-env-check" aria-hidden="true">${codexPlusSidebarEnvExtensionIcon("check")}</span>` : ""}
+              <button type="button" class="codex-plus-env-hide-btn" data-codex-env-hide="${escapeHtml(host.hostId)}" data-currently-hidden="${String(isHiddenRow)}" title="${isHiddenRow ? "取消隐藏这台服务器" : "隐藏这台服务器"}" aria-label="${isHiddenRow ? "取消隐藏服务器" : "隐藏服务器"}">
+                ${codexPlusSidebarEnvExtensionIcon(isHiddenRow ? "eye" : "eye-off")}
+              </button>
+            </span>
+          </div>`;
+      };
+
+      return `
+        ${showSearch ? `<input type="search" class="codex-plus-env-search" data-codex-env-search="true" value="${escapeHtml(hostQuery)}" placeholder="搜索服务器名称或主机 ID…" aria-label="搜索远程服务器" />` : ""}
+        <div class="codex-plus-env-quick-row">
+          <button type="button" class="codex-plus-env-quick-btn" data-active="${String(currentEnv === "all")}" data-codex-env-pick="all">
+            <span>全部</span>
+            <span>${lastStats.totalProjects}</span>
+          </button>
+          <button type="button" class="codex-plus-env-quick-btn" data-active="${String(currentEnv === "local")}" data-codex-env-pick="local">
+            <span>本机</span>
+            <span>${lastStats.localProjects}</span>
+          </button>
+          <button type="button" class="codex-plus-env-quick-btn" data-active="${String(currentEnv === "remote")}" data-codex-env-pick="remote">
+            <span>全部远程</span>
+            <span>${lastStats.remoteProjects}</span>
+          </button>
+        </div>
+        <div class="codex-plus-env-sep"></div>
+        <div class="codex-plus-env-menu-heading">
+          <span>远程 SSH 服务器（${allHosts.length}）</span>
+          <span>${onlineAllCount} 在线</span>
+        </div>
+        <div class="codex-plus-env-host-scroll">
+          ${listHosts.length ? listHosts.map(renderHostRow).join("") : `<div class="codex-plus-env-menu-empty">${!allHosts.length ? "尚未添加远程 SSH 服务器" : (q ? "没有匹配的服务器" : "全部服务器已收纳在下方")}</div>`}
+        </div>
+        ${!q && hiddenHosts.length > 0 ? `
+          <button type="button" class="codex-plus-env-more-btn" data-codex-env-toggle-hidden="true">
+            ${showHiddenHosts ? `收起已隐藏的 ${hiddenHosts.length} 台` : `已隐藏 ${hiddenHosts.length} 台`}
+          </button>` : ""}
+        <div class="codex-plus-env-sep"></div>
+        <button type="button" class="codex-plus-env-footer-btn" data-codex-env-open-manager="true">
+          ${codexPlusSidebarEnvExtensionIcon("plus")}
+          <span>管理 / 添加 SSH 服务器</span>
+        </button>`;
     };
 
     const focusSearchInput = (root, selectionPos = null) => {
-      const input = root?.querySelector?.("[data-codex-env-search]");
+      const portal = document.getElementById(codexPlusSidebarEnvPortalId);
+      const input = portal?.querySelector?.("[data-codex-env-search]") || root?.querySelector?.("[data-codex-env-search]");
       if (!input) return;
       input.focus?.({ preventScroll: true });
       const pos = typeof selectionPos === "number" ? selectionPos : input.value?.length;
       if (typeof pos === "number") {
         try { input.setSelectionRange?.(pos, pos); } catch {}
       }
+    };
+
+    const positionMenuPortal = (root, portal) => {
+      if (!root || !portal || !portal.style) return;
+      const anchor = root.querySelector?.('[data-codex-env-toggle="true"]') || root;
+      const rect = anchor.getBoundingClientRect?.();
+      if (!rect || (rect.width === 0 && rect.height === 0)) return;
+      const vw = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 1200;
+      const vh = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
+      const width = Math.max(220, Math.min(Math.round(rect.width), vw - 16));
+      const left = Math.max(8, Math.min(Math.round(rect.left), vw - width - 8));
+      const top = Math.max(8, Math.min(Math.round(rect.bottom + 4), Math.max(8, vh - 180)));
+      const maxHeight = Math.max(180, vh - top - 14);
+      portal.style.left = `${left}px`;
+      portal.style.top = `${top}px`;
+      portal.style.width = `${width}px`;
+      portal.style.maxHeight = `${maxHeight}px`;
+    };
+
+    const attachUiEvents = (el, getRoot) => {
+      const resolveEventElement = (target) => {
+        if (!target) return null;
+        if (typeof Element !== "undefined" && target instanceof Element) return target;
+        if (typeof target.closest === "function" || typeof target.matches === "function") return target;
+        return target.parentElement || null;
+      };
+      el.addEventListener("click", (event) => {
+        const target = resolveEventElement(event.target);
+        if (!target) return;
+        const root = getRoot();
+
+        const hideBtn = target.closest("[data-codex-env-hide]");
+        if (hideBtn) {
+          event.preventDefault();
+          event.stopPropagation();
+          const hostId = hideBtn.getAttribute("data-codex-env-hide");
+          const currentlyHidden = hideBtn.getAttribute("data-currently-hidden") === "true";
+          if (hostId) {
+            if (currentlyHidden) {
+              manualHiddenHosts.delete(hostId);
+              manualShownHosts.add(hostId);
+            } else {
+              manualShownHosts.delete(hostId);
+              manualHiddenHosts.add(hostId);
+              if (currentEnv === `host:${hostId}`) saveEnv("all");
+            }
+            saveHiddenPrefs();
+            applyAll(true);
+          }
+          return;
+        }
+
+        if (target.closest("[data-codex-env-collapse]")) {
+          event.preventDefault();
+          event.stopPropagation();
+          saveCollapsed(!collapsed);
+          if (collapsed) closeMenu();
+          renderSwitcher(root, true);
+          return;
+        }
+
+        if (target.closest("[data-codex-env-search-open]")) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (collapsed) saveCollapsed(false);
+          if (menuOpen && forceSearchInput && !hostQuery) {
+            closeMenu();
+            renderSwitcher(root, true);
+          } else {
+            menuOpen = true;
+            forceSearchInput = true;
+            renderSwitcher(root, true);
+            focusSearchInput(root);
+          }
+          return;
+        }
+
+        if (target.closest("[data-codex-env-toggle]")) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (menuOpen) {
+            closeMenu();
+            renderSwitcher(root, true);
+          } else {
+            menuOpen = true;
+            renderSwitcher(root, true);
+            focusSearchInput(root);
+          }
+          return;
+        }
+
+        const pick = target.closest("[data-codex-env-pick]");
+        if (pick) {
+          event.preventDefault();
+          event.stopPropagation();
+          saveEnv(pick.getAttribute("data-codex-env-pick"));
+          closeMenu();
+          applyAll(true);
+          return;
+        }
+
+        if (target.closest("[data-codex-env-toggle-hidden]")) {
+          event.preventDefault();
+          event.stopPropagation();
+          showHiddenHosts = !showHiddenHosts;
+          renderSwitcher(root, true);
+          return;
+        }
+
+        if (target.closest("[data-codex-env-open-manager]")) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeMenu();
+          renderSwitcher(root, true);
+          ctx.connections.openSettings();
+        }
+      });
+
+      const onSearchInput = (event) => {
+        const target = resolveEventElement(event.target);
+        if (target?.matches?.("[data-codex-env-search]")) {
+          hostQuery = target.value;
+          const pos = target.selectionStart;
+          const root = getRoot();
+          renderSwitcher(root, true);
+          focusSearchInput(root, pos);
+        }
+      };
+      // 拼音组字期间重绘会替换输入框、打断输入法；组字结束再按最终文字筛选。
+      el.addEventListener("compositionstart", (event) => {
+        const target = resolveEventElement(event.target);
+        if (target?.matches?.("[data-codex-env-search]")) isComposingSearch = true;
+      });
+      el.addEventListener("input", (event) => {
+        if (!event.isComposing && !isComposingSearch) onSearchInput(event);
+      });
+      el.addEventListener("compositionend", (event) => {
+        isComposingSearch = false;
+        onSearchInput(event);
+      });
+    };
+
+    const ensureMenuPortal = () => {
+      if (!document.body || typeof document.body.appendChild !== "function") return null;
+      let portal = document.getElementById(codexPlusSidebarEnvPortalId);
+      if (portal && portal.parentElement !== document.body) {
+        portal.remove();
+        portal = null;
+      }
+      if (!portal) {
+        portal = document.createElement("div");
+        portal.id = codexPlusSidebarEnvPortalId;
+        portal.className = "codex-plus-env-menu";
+        portal.setAttribute("role", "menu");
+        portal.setAttribute("aria-label", "选择远程服务器");
+        portal.setAttribute("data-codex-plus-ext", "sidebar-env-filter");
+        attachUiEvents(portal, () => document.getElementById(codexPlusSidebarEnvRootId));
+        document.body.appendChild(portal);
+      }
+      return portal;
     };
 
     const ensureSwitcherMounted = (navRoot) => {
@@ -976,124 +1160,7 @@ function installSidebarEnvStyle() {
         root.id = codexPlusSidebarEnvRootId;
         root.className = "codex-plus-env-root";
         root.setAttribute("data-codex-plus-ext", "sidebar-env-filter");
-        const resolveEventElement = (target) => {
-          if (!target) return null;
-          if (typeof Element !== "undefined" && target instanceof Element) return target;
-          if (typeof target.closest === "function" || typeof target.matches === "function") return target;
-          return target.parentElement || null;
-        };
-        root.addEventListener("click", (event) => {
-          const target = resolveEventElement(event.target);
-          if (!target) return;
-
-          const hideBtn = target.closest("[data-codex-env-hide]");
-          if (hideBtn) {
-            event.preventDefault();
-            event.stopPropagation();
-            const hostId = hideBtn.getAttribute("data-codex-env-hide");
-            const currentlyHidden = hideBtn.getAttribute("data-currently-hidden") === "true";
-            if (hostId) {
-              if (currentlyHidden) {
-                manualHiddenHosts.delete(hostId);
-                manualShownHosts.add(hostId);
-              } else {
-                manualShownHosts.delete(hostId);
-                manualHiddenHosts.add(hostId);
-                if (currentEnv === `host:${hostId}`) saveEnv("all");
-              }
-              saveHiddenPrefs();
-              applyAll(true);
-            }
-            return;
-          }
-
-          if (target.closest("[data-codex-env-collapse]")) {
-            event.preventDefault();
-            event.stopPropagation();
-            saveCollapsed(!collapsed);
-            if (collapsed) closeMenu();
-            renderSwitcher(root, true);
-            return;
-          }
-
-          if (target.closest("[data-codex-env-search-open]")) {
-            event.preventDefault();
-            event.stopPropagation();
-            if (collapsed) saveCollapsed(false);
-            if (menuOpen && forceSearchInput && !hostQuery) {
-              closeMenu();
-              renderSwitcher(root, true);
-            } else {
-              menuOpen = true;
-              forceSearchInput = true;
-              renderSwitcher(root, true);
-              focusSearchInput(root);
-            }
-            return;
-          }
-
-          if (target.closest("[data-codex-env-toggle]")) {
-            event.preventDefault();
-            event.stopPropagation();
-            if (menuOpen) {
-              closeMenu();
-              renderSwitcher(root, true);
-            } else {
-              menuOpen = true;
-              renderSwitcher(root, true);
-              focusSearchInput(root);
-            }
-            return;
-          }
-
-          const pick = target.closest("[data-codex-env-pick]");
-          if (pick) {
-            event.preventDefault();
-            event.stopPropagation();
-            saveEnv(pick.getAttribute("data-codex-env-pick"));
-            closeMenu();
-            applyAll(true);
-            return;
-          }
-
-          if (target.closest("[data-codex-env-toggle-hidden]")) {
-            event.preventDefault();
-            event.stopPropagation();
-            showHiddenHosts = !showHiddenHosts;
-            renderSwitcher(root, true);
-            return;
-          }
-
-          if (target.closest("[data-codex-env-open-manager]")) {
-            event.preventDefault();
-            event.stopPropagation();
-            closeMenu();
-            renderSwitcher(root, true);
-            ctx.connections.openSettings();
-          }
-        });
-
-        const onSearchInput = (event) => {
-          const target = resolveEventElement(event.target);
-          if (target?.matches?.("[data-codex-env-search]")) {
-            hostQuery = target.value;
-            const pos = target.selectionStart;
-            renderSwitcher(root, true);
-            focusSearchInput(root, pos);
-          }
-        };
-        // 拼音组字期间重绘会替换输入框、打断输入法；组字结束再按最终文字筛选。
-        root.addEventListener("compositionstart", (event) => {
-          const target = resolveEventElement(event.target);
-          if (target?.matches?.("[data-codex-env-search]")) isComposingSearch = true;
-        });
-        root.addEventListener("input", (event) => {
-          if (!event.isComposing && !isComposingSearch) onSearchInput(event);
-        });
-        root.addEventListener("compositionend", (event) => {
-          isComposingSearch = false;
-          onSearchInput(event);
-        });
+        attachUiEvents(root, () => root);
         header.appendChild(root);
         lastRenderKey = "";
       }
@@ -1120,14 +1187,34 @@ function installSidebarEnvStyle() {
         lastStats.visibleThreads,
         lastStats.hosts.map((h) => [h.hostId, h.projectCount, h.threadCount, h.connected, h.state, h.autoConnect, h.failures]),
       ]);
-      if (!force && key === lastRenderKey) return;
+      if (!force && key === lastRenderKey) {
+        if (menuOpen) {
+          const existingPortal = document.getElementById(codexPlusSidebarEnvPortalId);
+          if (existingPortal) positionMenuPortal(root, existingPortal);
+        }
+        return;
+      }
 
       const activeEl = typeof document !== "undefined" ? document.activeElement : null;
-      const wasSearchFocused = Boolean(activeEl && root.contains?.(activeEl) && activeEl.matches?.("[data-codex-env-search]"));
+      const prevPortal = document.getElementById(codexPlusSidebarEnvPortalId);
+      const wasSearchFocused = Boolean(
+        activeEl
+        && ((root.contains?.(activeEl) || prevPortal?.contains?.(activeEl)) && activeEl.matches?.("[data-codex-env-search]")),
+      );
       const caretPos = wasSearchFocused ? activeEl.selectionStart : null;
 
       lastRenderKey = key;
-      root.innerHTML = renderSwitcherHtml();
+      const rendered = renderSwitcherHtml();
+      root.innerHTML = rendered.rootHtml;
+      if (rendered.usePortal && menuOpen) {
+        const portal = ensureMenuPortal();
+        if (portal) {
+          portal.innerHTML = rendered.menuInnerHtml;
+          positionMenuPortal(root, portal);
+        }
+      } else {
+        removeMenuPortal();
+      }
       if (wasSearchFocused && menuOpen) focusSearchInput(root, caretPos);
     };
 
@@ -1276,9 +1363,19 @@ function installSidebarEnvStyle() {
     const onDocClick = (event) => {
       if (!menuOpen) return;
       const root = document.getElementById(codexPlusSidebarEnvRootId);
-      if (root && typeof Node !== "undefined" && event.target instanceof Node && root.contains?.(event.target)) return;
+      const portal = document.getElementById(codexPlusSidebarEnvPortalId);
+      if (typeof Node !== "undefined" && event.target instanceof Node) {
+        if ((root && root.contains?.(event.target)) || (portal && portal.contains?.(event.target))) return;
+      }
       closeMenu();
       renderSwitcher(root, true);
+    };
+
+    const onWindowResize = () => {
+      if (!menuOpen) return;
+      const root = document.getElementById(codexPlusSidebarEnvRootId);
+      const portal = document.getElementById(codexPlusSidebarEnvPortalId);
+      if (root && portal) positionMenuPortal(root, portal);
     };
 
     const onKeyDown = (event) => {
@@ -1298,6 +1395,7 @@ function installSidebarEnvStyle() {
 
     document.addEventListener("click", onDocClick, true);
     document.addEventListener("keydown", onKeyDown, true);
+    if (typeof window !== "undefined") window.addEventListener?.("resize", onWindowResize);
     const unsubscribeConnections = ctx.connections.subscribe(onConnectionsUpdate);
 
     const unsubscribeScan = ctx.onScan(() => applyAll(false));
@@ -1307,6 +1405,7 @@ function installSidebarEnvStyle() {
       disposed = true;
       document.removeEventListener("click", onDocClick, true);
       document.removeEventListener("keydown", onKeyDown, true);
+      if (typeof window !== "undefined") window.removeEventListener?.("resize", onWindowResize);
       unsubscribeConnections?.();
       unsubscribeScan?.();
       unsubscribeLoaded?.();

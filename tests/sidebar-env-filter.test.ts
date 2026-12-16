@@ -195,7 +195,7 @@ function fakeTarget(attrs: Record<string, string>, extra: Record<string, any> = 
 
 test("真实包启停、方案A卡片与下拉搜索交互、隐藏偏好及清理均只依赖公开接口", () => {
   assert.equal(manifest.id, "sidebar-env-filter");
-  assert.equal(manifest.version, "1.1.0");
+  assert.equal(manifest.version, "1.1.1");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.permissions.routes, ["/connections/catalog"]);
 
@@ -277,4 +277,91 @@ test("真实包启停、方案A卡片与下拉搜索交互、隐藏偏好及清�
   assert.equal(h.styles.size, 1);
   h.dispose();
   assert.equal(h.roots.size + h.styles.size + h.connectionListeners.size + h.scans.size, 0);
+});
+
+test("存在 document.body 时下拉菜单挂载到顶层 portal，避免被侧栏 overflow:hidden 裁切并在关闭或卸载时清理", () => {
+  const nodesById = new Map<string, any>();
+  const makeNode = (id?: string) => {
+    const nodeListeners = new Map<string, Set<Function>>();
+    return {
+      id,
+      attrs: new Map<string, string>(),
+      style: {} as Record<string, string>,
+      parentElement: null as any,
+      innerHTML: "",
+      isConnected: true,
+      setAttribute(k: string, v: string) { this.attrs.set(k, v); },
+      getAttribute(k: string) { return this.attrs.get(k) ?? null; },
+      removeAttribute(k: string) { this.attrs.delete(k); },
+      hasAttribute(k: string) { return this.attrs.has(k); },
+      addEventListener(type: string, fn: Function) {
+        if (!nodeListeners.has(type)) nodeListeners.set(type, new Set());
+        nodeListeners.get(type)!.add(fn);
+      },
+      dispatch(type: string, event: any) {
+        for (const fn of [...(nodeListeners.get(type) || [])]) fn(event);
+      },
+      getBoundingClientRect() { return { left: 60, top: 140, bottom: 264, width: 280, height: 124 }; },
+      querySelector() { return null; },
+      contains() { return false; },
+      remove() { this.isConnected = false; if (this.id) nodesById.delete(this.id); },
+    };
+  };
+  const header = { appendChild(el: any) { el.parentElement = header; if (el.id) nodesById.set(el.id, el); } };
+  const body = { appendChild(el: any) { el.parentElement = body; if (el.id) nodesById.set(el.id, el); } };
+  const navRoot = { querySelector: (sel: string) => sel === "nav" ? { firstElementChild: header } : { querySelectorAll: () => [] } };
+  const document = {
+    activeElement: null,
+    body,
+    documentElement: { appendChild(el: any) { if (el.id) nodesById.set(el.id, el); } },
+    createElement: () => makeNode(),
+    getElementById: (id: string) => nodesById.get(id) || null,
+    querySelector: (sel: string) => sel === "[data-sidebar-navigation-root]" ? navRoot : null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const disposers: Function[] = [];
+  const storage = new Map<string, any>();
+  const ctx = {
+    enhancementsEnabled: true,
+    storage: {
+      get: (k: string, fb: any) => storage.has(k) ? storage.get(k) : fb,
+      set: (k: string, v: any) => storage.set(k, v),
+    },
+    connections: {
+      snapshot: () => ({ hosts: { "remote-ssh:vps": { displayName: "tencent-vps", state: "connected", autoConnect: true, failures: 0 } } }),
+      subscribe: () => () => {},
+      openSettings() {},
+    },
+    onScan: () => () => {},
+    on: () => () => {},
+    effect(fn: Function) { const d = fn(); if (d) disposers.push(d); },
+  };
+  new Function("codexPlus", "document", source)({ extension: (fn: Function) => fn(ctx) }, document);
+
+  const root = nodesById.get("codex-plus-sidebar-env-switcher");
+  assert.ok(root);
+  assert.equal(nodesById.has("codex-plus-sidebar-env-menu-portal"), false);
+
+  // 点击展开下拉：菜单应挂到 body portal 上并定位，而非留在 root 内被裁切。
+  root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
+  const portal = nodesById.get("codex-plus-sidebar-env-menu-portal");
+  assert.ok(portal);
+  assert.equal(portal.parentElement, body);
+  assert.equal(portal.getAttribute("data-codex-plus-ext"), "sidebar-env-filter");
+  assert.equal(portal.style.left, "60px");
+  assert.equal(portal.style.top, "268px");
+  assert.match(portal.innerHTML, /tencent-vps/);
+
+  // 在 portal 内点击选择远程主机后，状态切换且 portal 被移除。
+  portal.dispatch("click", { target: fakeTarget({ "data-codex-env-pick": "host:remote-ssh:vps" }), preventDefault() {}, stopPropagation() {} });
+  assert.equal(storage.get("filter"), "host:remote-ssh:vps");
+  assert.equal(nodesById.has("codex-plus-sidebar-env-menu-portal"), false);
+
+  // 重新打开再卸载，确认 portal 与 root 一起干净清理。
+  root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
+  assert.equal(nodesById.has("codex-plus-sidebar-env-menu-portal"), true);
+  disposers.splice(0).reverse().forEach((fn) => fn());
+  assert.equal(nodesById.size, 0);
 });
