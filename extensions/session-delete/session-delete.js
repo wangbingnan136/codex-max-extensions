@@ -111,9 +111,9 @@
   }
 
   function openDeleteConfirmForRow(row, button, ref, event) {
-    event.preventDefault();
-    event.stopPropagation();
-    event.stopImmediatePropagation?.();
+    event?.preventDefault();
+    event?.stopPropagation();
+    event?.stopImmediatePropagation?.();
     releaseDeleteFocus(row, button);
     if (!ref.session_id) {
       if (isClientNewThreadId(row.getAttribute("data-app-action-sidebar-thread-id"))) {
@@ -159,9 +159,6 @@
           // 也按规范 uuid 记下，侧栏重建出的同一会话照样隐藏（#2671）。
           hiddenRowIds = hideDeletedSessionRows(rawThreadId, ref.session_id);
           globalThis.__codexPlusSideChatOnDeleted?.(ref.session_id);
-          const refreshed = await refreshRecentConversationsForHost();
-          // 新版 Codex 已没有重读列表的请求，缓存里仍留着这条会话，只能靠上面的隐藏兜底。
-          if (!refreshed) sendCodexPlusDiagnostic("delete_session_list_refresh_unavailable", {});
         }
         showToast(navigationNotice || result.message || "删除成功", {
           undoToken: result.undo_token,
@@ -170,6 +167,17 @@
             globalThis.__codexPlusSideChatOnUndone?.(ref.session_id);
           },
         });
+        if (ref.host_id === "local") {
+          let refreshed = false, failed = false;
+          try {
+            refreshed = await refreshRecentConversationsForHost();
+          } catch {
+            failed = true;
+            sendCodexPlusDiagnostic("delete_session_list_refresh_failed", {});
+          }
+          // 新版 Codex 已没有重读列表的请求，缓存里仍留着这条会话，只能靠上面的隐藏兜底。
+          if (!failed && !refreshed) sendCodexPlusDiagnostic("delete_session_list_refresh_unavailable", {});
+        }
       } else {
         showToast(result.message || "删除失败", null);
       }

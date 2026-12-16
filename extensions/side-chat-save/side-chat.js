@@ -30,6 +30,29 @@
   const sideChatFoldSelector = '[data-codex-plus-ext="side-chat-fold"]';
   const sideChatPocketSelector = '[data-codex-plus-ext="side-chat-pocket"]';
   const sideChatTreeStyleId = "codex-plus-side-chat-tree-hidden-rows";
+  const sideChatInertRows = new Set();
+  let sideChatOpenSequence = 0;
+  const sideChatNavigationWaits = new Set();
+
+  function cancelSideChatNavigation() {
+    sideChatOpenSequence++;
+    for (const cancel of sideChatNavigationWaits) cancel();
+  }
+
+  // setupSideChatSaveRuntime 的 ctx.effect 在停用/卸载时同时结束计时器和等待中的 Promise。
+  function navigationDeadline(ms) {
+    let timer, cancel;
+    const promise = new Promise(resolve => {
+      cancel = () => {
+        clearTimeout(timer);
+        sideChatNavigationWaits.delete(cancel);
+        resolve(false);
+      };
+      timer = setTimeout(cancel, ms);
+      sideChatNavigationWaits.add(cancel);
+    });
+    return { promise, cancel };
+  }
 
   const sideChatSaveCss = `[data-codex-plus-ext="side-chat-save"] > .codex-plus-side-chat-save-spinner {
 display: inline-block;
@@ -389,8 +412,11 @@ display: block;
     const onRowClick = event => {
       if (!sideChatSaveEnabled()) return;
       if (!event?.target?.closest?.("[data-app-action-sidebar-thread-id]")) return;
-      if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => refreshSideChatTreeUi());
-      if (typeof setTimeout === "function") setTimeout(() => refreshSideChatTreeUi(), 120);
+      cancelSideChatNavigation();
+      const sequence = sideChatOpenSequence;
+      void navigationDeadline(120).promise.then(() => {
+        if (sequence === sideChatOpenSequence && sideChatSaveEnabled()) refreshSideChatTreeUi();
+      });
     };
     document.addEventListener?.("click", onRowClick, true);
     if (sideChatSaveEnabled()) void hydrateSideChatTree().then(() => refreshSideChatTreeUi());
@@ -404,6 +430,8 @@ display: block;
       }
       for (const id of [...(sideChatSaveState.timers?.keys?.() || [])]) sideChatClearAutoTimer(id);
       for (const id of [...(sideChatSaveState.subscriptions?.keys?.() || [])]) sideChatUnsubscribe(id);
+      sideChatSaveState.desktop?.dispose?.();
+      sideChatSaveState.desktop = null;
       teardownSideChatTreeUi();
       if (window.__codexPlusSideChatSaveState === sideChatSaveState) delete window.__codexPlusSideChatSaveState;
       if (window.__CODEX_PLUS_TEST_SIDE_CHAT__ === true) delete window.__codexPlusSideChatTest;
@@ -416,6 +444,8 @@ display: block;
   }
 
   function teardownSideChatTreeUi() {
+    cancelSideChatNavigation();
+    syncSideChatInertRows([], new Set());
     document.getElementById?.(sideChatTreeStyleId)?.remove?.();
     document.querySelectorAll?.(sideChatFoldSelector)?.forEach(node => node.remove());
     document.querySelectorAll?.(sideChatPocketSelector)?.forEach(node => node.remove());
@@ -659,7 +689,7 @@ display: block;
             operation = services.appServerManagers.open("local");
             const connection = await operation;
             client = connection?.manager;
-            if (connection?.status === "ready" && client && await client.getHostId() === "local") {
+            if (connection?.status === "ready" && client && await client.getHostId() === "local" && sideChatSaveEnabled()) {
               const adapter = createDesktopSideChatManager(services, operation, client);
               sideChatSaveState.desktop = adapter;
               return adapter;
@@ -682,7 +712,12 @@ display: block;
       const dispose = await manager.subscribeTurnCompleted(sideId, () => {
         if (sideChatSaveEnabled()) scheduleAutoSaveSideChat(sideId, 450);
       });
-      if (typeof dispose === "function") sideChatSaveState.subscriptions.set(sideId, dispose);
+      if (typeof dispose !== "function") return;
+      if (!sideChatSaveEnabled() || !sideChatSaveState.entries.has(sideId) || sideChatSaveState.subscriptions.has(sideId)) {
+        dispose();
+      } else {
+        sideChatSaveState.subscriptions.set(sideId, dispose);
+      }
     } catch {}
   }
 
@@ -720,23 +755,79 @@ display: block;
     }
   }
 
-  async function openSavedSideChat(id) {
+  async function openSavedSideChat(id, valid = () => true) {
+    cancelSideChatNavigation();
+    const sequence = sideChatOpenSequence;
+    const origin = sideChatCurrentThreadId();
+    const isCurrent = () => {
+      if (sequence !== sideChatOpenSequence || !sideChatSaveEnabled() || !valid()) return false;
+      const current = sideChatCurrentThreadId();
+      return current === origin || current === id;
+    };
+    if (!isCurrent()) return false;
+    if (origin === id) return true;
     const message = { type: "navigate-to-route", path: `/local/${id}` };
-    try {
-      const module = await loadOptionalCodexAppModule("app-shared-");
-      const dispatcher = codexServiceTierDispatcherFromModule(module);
-      if (typeof dispatcher?.dispatchHostMessage === "function") {
+    let allowPrimary = true, dispatchPending = false;
+    const primary = (async () => {
+      try {
+        const module = await loadOptionalCodexAppModule("app-shared-");
+        if (!allowPrimary || !isCurrent()) return false;
+        const dispatcher = codexServiceTierDispatcherFromModule(module);
+        if (typeof dispatcher?.dispatchHostMessage !== "function") return false;
+        dispatchPending = true;
         await dispatcher.dispatchHostMessage(message);
         return true;
+      } catch {
+        return false;
+      } finally {
+        dispatchPending = false;
       }
-    } catch {}
+    })();
+    const deadline = navigationDeadline(320);
+    const sent = await Promise.race([primary, deadline.promise]);
+    allowPrimary = false;
+    deadline.cancel();
+    const confirm = async attempts => {
+      for (let attempt = 0; isCurrent(); attempt++) {
+        if (sideChatCurrentThreadId() === id) return true;
+        if (attempt >= attempts) break;
+        await navigationDeadline(40).promise;
+      }
+      return false;
+    };
+    // 已经发到宿主但仍在执行的请求不能再发第二次。只等实际路由，超时保留原标签。
+    if (dispatchPending) return confirm(35);
+    if (await confirm(sent ? 12 : 0)) return true;
+    if (!isCurrent() || typeof window.postMessage !== "function") return false;
     try {
-      if (typeof window.postMessage === "function") {
-        window.postMessage(message, "/");
-        return true;
-      }
+      window.postMessage(message, "/");
+      return await confirm(35);
+    } catch { return false; }
+  }
+
+  async function closeVerifiedSideChat(sideId, key, valid, owner = null) {
+    const entry = sideChatSaveState.entries.get(sideId);
+    const matches = () => valid() && entry && entry === sideChatSaveState.entries.get(sideId)
+      && entry.savedSessionId === key && (!entry.busy || owner === entry) && entry.lastSavedFingerprint;
+    if (!matches()) return false;
+    try {
+      const manager = await sideChatManager();
+      const live = sideChatSaveReady(await manager.getConversation(sideId));
+      if (matches() && JSON.stringify(live) === entry.lastSavedFingerprint) return closeSideChatTabById(sideId);
     } catch {}
     return false;
+  }
+
+  function releaseSideChatTarget(key) {
+    for (const [id, entry] of sideChatSaveState.entries) {
+      if (entry.savedSessionId !== key && entry.saveId !== key) continue;
+      // 换掉绑定对象，旧异步调用不能把已独立、归档或删除的 ID 写回。
+      sideChatSaveState.entries.set(id, {
+        isSideChat: true, parentId: entry.parentId, source: entry.source, error: entry.error,
+        retiredFingerprint: entry.lastSavedFingerprint,
+      });
+      sideChatClearAutoTimer(id);
+    }
   }
 
   async function assignSavedSideChat(manager, id, assignment) {
@@ -893,6 +984,10 @@ display: block;
     if (!entry) { entry = { isSideChat: true }; sideChatSaveState.entries.set(id, entry); }
     if (entry.busy) return false;
     entry.busy = true;
+    const initialRoute = sideChatCurrentThreadId();
+    const initialSequence = sideChatOpenSequence;
+    const bound = () => sideChatSaveEnabled() && sideChatSaveState.entries.get(id) === entry;
+    const canNavigate = () => bound() && sideChatOpenSequence === initialSequence && sideChatCurrentThreadId() === initialRoute;
     refreshSideChatSaveButtons();
     try {
       if (!sideChatSaveEnabled()) throw Error("旁支保存功能已关闭");
@@ -900,43 +995,54 @@ display: block;
       const conversation = await manager.getConversation(id);
       const turns = JSON.parse(JSON.stringify(sideChatSaveReady(conversation)));
       const fingerprint = JSON.stringify(turns);
+      entry.fingerprint = fingerprint;
       // 自动保存时若这批轮次已经落盘，直接跳过；手动点击且已保存最新内容时直接打开该子对话。
+      if (mode === "auto" && entry.retiredFingerprint === fingerprint) return true;
       if (entry.lastSavedFingerprint === fingerprint && entry.savedSessionId) {
-        if (mode === "manual") {
-          const opened = await openSavedSideChat(entry.savedSessionId);
-          if (opened) closeSideChatTabById(id);
-        }
-        return true;
+        if (mode === "auto") return true;
+        const opened = canNavigate() && await openSideChatChild(entry.savedSessionId, entry);
+        if (!opened) showToast("侧边对话已保存，未确认打开，已保留原标签");
+        return opened;
       }
       const source = await sideChatSavedSource(conversation, entry);
       const assignment = await manager.getThreadProjectAssignment(source.source_id);
-      const isIncrementalUpdate = Boolean(entry.saveId && entry.lastSavedFingerprint && entry.lastSavedFingerprint !== fingerprint);
-      const needsRewrite = !entry.written || entry.fingerprint !== fingerprint;
-      if (needsRewrite) {
-        entry.fingerprint = fingerprint;
-        if (!isIncrementalUpdate) {
-          entry.saveId = entry.saveId || crypto.randomUUID();
-          entry.savedAt = entry.savedAt || new Date().toISOString();
-        }
-        entry.written = null;
-        if (!entry.savedName) {
-          const parentConv = await manager.getConversation(source.source_id);
-          const recent = manager.getRecentConversations?.() || [];
-          entry.savedName = sideChatDerivedTitle(turns, parentConv, recent);
-        }
+      if (!entry.savedName) {
+        const parentConv = await manager.getConversation(source.source_id);
+        const recent = manager.getRecentConversations?.() || [];
+        entry.savedName = sideChatDerivedTitle(turns, parentConv, recent);
       }
-      if (!entry.written) {
-        const result = await backendCall("save", {
-          host_id: "local", side_id: id, source_id: source.source_id,
-          ...(source.source_ref ? { source_ref: source.source_ref } : { source_content: source.content }),
-          save_id: entry.saveId, saved_at: entry.savedAt, turns,
-          ...(isIncrementalUpdate ? { allow_update: true } : {}),
-        });
+      // 落盘和恢复校验是两个阶段。恢复失败也要记住已写入的摘要；相同内容只重试恢复。
+      if (!entry.written || entry.writtenFingerprint !== fingerprint) {
+        const write = async update => {
+          if (!bound()) throw Error("侧边对话关联已改变，已保留原标签");
+          if (!entry.saveId) {
+            entry.saveId = crypto.randomUUID();
+            entry.savedAt = new Date().toISOString();
+          }
+          return backendCall("save", {
+            host_id: "local", side_id: id, source_id: source.source_id,
+            ...(source.source_ref ? { source_ref: source.source_ref } : { source_content: source.content }),
+            save_id: entry.saveId, saved_at: entry.savedAt, turns,
+            ...(update ? { allow_update: true, expected_sha256: entry.written.sha256, require_link: !!entry.savedSessionId } : {}),
+          });
+        };
+        let update = !!entry.written;
+        let result = await write(update);
+        if (update && result?.status === "conflict") {
+          // 已保存版本被独立续写，不碰旧文件。新副本重新登记项目和标题。
+          entry.saveId = entry.savedSessionId = entry.written = entry.lastSavedFingerprint = null;
+          entry.assigned = entry.named = false;
+          update = false;
+          result = await write(false);
+        }
         if (result?.status !== "ok") throw Error(result?.message || "保存失败，原旁支已保留");
         entry.written = result;
+        entry.writtenFingerprint = fingerprint;
+        entry.needsReload = update;
       }
       const target = entry.written;
-      if (isIncrementalUpdate) {
+      if (!bound()) return false;
+      if (entry.needsReload) {
         // 先解除旧缓存订阅，确保 thread/resume 重新从磁盘加载追加后的新轮次。
         await manager.sendRequest("thread/unsubscribe", { threadId: target.session_id }).catch(() => {});
       }
@@ -957,12 +1063,14 @@ display: block;
       }
       const nowMs = Date.now();
       const createdMs = Date.parse(entry.savedAt) || nowMs;
-      const treePayload = isIncrementalUpdate
+      if (!bound()) return false;
+      const treePayload = entry.savedSessionId === target.session_id
         ? { action: "update_meta", child_id: target.session_id, title: savedName || "", updated_at: nowMs }
         : { action: "link", child_id: target.session_id, parent_id: source.source_id, side_id: id, title: savedName || "", created_at: createdMs, updated_at: nowMs };
-      try {
-        await postSideChatTree(treePayload);
-      } catch {}
+      const linked = await postSideChatTree(treePayload);
+      if (linked?.status !== "ok") throw Error(linked?.message || "登记侧边对话失败，原标签已保留");
+      if (!bound()) return false;
+      entry.needsReload = false;
       // 本地立即生效，哪怕桥接在测试桩中未返回 links。
       const childKey = String(target.session_id).toLowerCase();
       const parentKey = String(source.source_id).toLowerCase();
@@ -983,11 +1091,7 @@ display: block;
       await refreshSavedSideChatSidebar(manager, target.session_id);
       try { refreshSideChatTreeUi(); } catch {}
       if (mode === "manual") {
-        const opened = await openSavedSideChat(target.session_id);
-        // 保存期间若用户又发了一条消息，只保留当前副本，不关闭有新增内容的原旁支。
-        let unchanged = false;
-        try { unchanged = JSON.stringify(sideChatSaveReady(await manager.getConversation(id))) === fingerprint; } catch {}
-        if (opened && unchanged) closeSideChatTabById(id);
+        const opened = canNavigate() && await openSideChatChild(target.session_id, entry);
         showToast(`已保存侧边对话${savedName ? `「${savedName}」` : ""}${opened ? "" : "，可在主对话下方查看"}`);
       }
       return true;
@@ -1055,7 +1159,7 @@ display: block;
         }
         const upToDate = ready && entry.lastSavedFingerprint === fingerprint && !!entry.savedSessionId;
         const failedForCurrent = ready && entry.autoSaveFailedFingerprint === fingerprint && !!entry.lastError;
-        if (ready && !busy && !upToDate && !failedForCurrent && !sideChatSaveState.timers.has(id)) {
+        if (ready && !busy && !upToDate && entry.retiredFingerprint !== fingerprint && !failedForCurrent && !sideChatSaveState.timers.has(id)) {
           scheduleAutoSaveSideChat(id, 450);
         }
         button.disabled = busy || (!ready && !upToDate);
@@ -1152,6 +1256,23 @@ display: block;
     if (style.textContent !== css) style.textContent = css;
   }
 
+  function syncSideChatInertRows(rows, hiddenChildIds) {
+    const hiddenRows = new Set(rows.filter(row =>
+      hiddenChildIds.has(sideChatUuid(row.getAttribute("data-app-action-sidebar-thread-id")))
+      && row.getAttribute("data-app-action-sidebar-thread-pinned") !== "true",
+    ));
+    for (const row of sideChatInertRows) {
+      if (hiddenRows.has(row)) continue;
+      row.removeAttribute("inert");
+      sideChatInertRows.delete(row);
+    }
+    for (const row of hiddenRows) {
+      if (row.getAttribute("inert") !== null) continue;
+      row.setAttribute("inert", "");
+      sideChatInertRows.add(row);
+    }
+  }
+
   async function toggleSideChatParentFolded(parentId, explicitFolded) {
     const key = sideChatUuid(parentId);
     if (!key) return false;
@@ -1167,18 +1288,45 @@ display: block;
     return nextFolded;
   }
 
-  async function openSideChatChild(childId) {
+  async function openSideChatChild(childId, owner = null) {
     const key = sideChatUuid(childId);
     if (!key) return false;
-    const link = sideChatSaveState.tree.links.get(key);
-    if (link?.sideId) closeSideChatTabById(link.sideId);
-    for (const [sideId, entry] of sideChatSaveState.entries.entries()) {
-      if (sideChatUuid(entry?.savedSessionId) === key) closeSideChatTabById(sideId);
+    const tree = sideChatSaveState.tree;
+    const link = tree.links.get(key);
+    const parentId = link?.parentId, sideId = link?.sideId;
+    const valid = () => {
+      const current = tree.links.get(key);
+      return !current?.archived && !current?.detached && !tree.removedBackup.has(key)
+        && !sideChatDeletedUuids().has(key) && (!link || (current?.parentId === parentId && current?.sideId === sideId));
+    };
+    if (!valid()) {
+      showToast("侧边对话已归档或删除，无法打开");
+      return false;
     }
-    const opened = await openSavedSideChat(key);
+    const navigation = openSavedSideChat(key, valid);
+    const sequence = sideChatOpenSequence;
+    const active = () => sequence === sideChatOpenSequence && sideChatSaveEnabled() && valid();
+    const opened = await navigation;
+    if (!active()) return false;
+    if (!opened) {
+      if (!owner) showToast("未能打开侧边对话，请重试");
+      return false;
+    }
+    const atTarget = () => active() && sideChatCurrentThreadId() === key;
+    const tabs = new Set(sideId ? [sideId] : []);
+    for (const [id, entry] of sideChatSaveState.entries) {
+      if (entry.savedSessionId === key) tabs.add(id);
+    }
+    for (const id of tabs) {
+      if (!atTarget()) return false;
+      if (!sideChatTabs().some(tab => tab.getAttribute("data-tab-id") === `sidechat:${id}`)) continue;
+      if (!await closeVerifiedSideChat(id, key, atTarget, owner) && atTarget()) {
+        showToast("无法确认临时侧聊已完整保存，已保留原标签");
+      }
+    }
+    if (!atTarget()) return false;
     refreshSideChatTreeUi();
-    if (typeof setTimeout === "function") setTimeout(() => refreshSideChatTreeUi(), 120);
-    return opened;
+    return true;
   }
 
   async function detachSideChat(childId) {
@@ -1189,7 +1337,9 @@ display: block;
     link.detached = true;
     refreshSideChatTreeUi();
     try {
-      await postSideChatTree({ action: "detach", child_id: key });
+      const result = await postSideChatTree({ action: "detach", child_id: key });
+      if (result?.status !== "ok") throw Error(result?.message || "独立为主对话失败");
+      releaseSideChatTarget(key);
       showToast("已独立为主对话");
       refreshSideChatTreeUi();
       return true;
@@ -1212,7 +1362,8 @@ display: block;
       await manager.sendRequest("thread/archive", { threadId: key });
       link.archived = true;
       link.archivedPendingRemoval = true;
-      if (link.sideId) closeSideChatTabById(link.sideId);
+      if (link.sideId) await closeVerifiedSideChat(link.sideId, key, sideChatSaveEnabled);
+      releaseSideChatTarget(key);
       await postSideChatTree({ action: "set_archived", child_id: key, archived: true }).catch(() => {});
       await refreshSavedSideChatSidebar(manager, key);
       if (sideChatCurrentThreadId() === key && parentId) {
@@ -1244,28 +1395,29 @@ display: block;
       showToast(result?.message || "删除侧边对话失败");
       return false;
     }
-    if (previousLink?.sideId) closeSideChatTabById(previousLink.sideId);
+    releaseSideChatTarget(key);
     sideChatSaveState.tree.links.delete(key);
     if (previousLink) sideChatSaveState.tree.removedBackup.set(key, previousLink);
-    await postSideChatTree({ action: "remove", child_id: key }).catch(() => {});
+    const removing = postSideChatTree({ action: "remove", child_id: key }).catch(() => {});
     const hiddenRowIds = typeof hideDeletedSessionRows === "function" ? hideDeletedSessionRows("", key) : [];
-    if (wasCurrent && previousLink?.parentId) {
-      await openSavedSideChat(previousLink.parentId);
-    }
-    refreshSideChatTreeUi();
     showToast(result.message || "删除成功", {
       undoToken: result.undo_token,
       onUndone: () => {
         if (typeof unhideDeletedSessionRows === "function") unhideDeletedSessionRows(hiddenRowIds);
-        void handleSideChatExternalUndo(key);
+        void removing.then(() => handleSideChatExternalUndo(key));
       },
     });
+    refreshSideChatTreeUi();
+    if (wasCurrent && previousLink?.parentId && sideChatCurrentThreadId() === key) {
+      await openSavedSideChat(previousLink.parentId);
+    }
     return true;
   }
 
   function handleSideChatExternalDelete(sessionId) {
     const key = sideChatUuid(sessionId);
     if (!key) return;
+    releaseSideChatTarget(key);
     const link = sideChatSaveState.tree.links.get(key);
     if (link) {
       sideChatSaveState.tree.removedBackup.set(key, { ...link });
@@ -1457,6 +1609,7 @@ display: block;
       childrenByParent.set(link.parentId, list);
     }
 
+    syncSideChatInertRows(rows, hiddenNativeChildIds);
     updateSideChatHiddenRowsStyle(hiddenNativeChildIds);
 
     const activeHosts = new Set();

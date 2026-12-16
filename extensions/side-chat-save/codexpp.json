@@ -1,7 +1,7 @@
 {
   "id": "side-chat-save",
   "name": "侧边对话保存",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "本地 Side Chat 回复结束后自动保存，并折叠收纳在主对话卡片下方；支持展开、独立为主对话、归档与删除。卸载后已保存的侧聊仍保留。",
   "engines": { "codexpp": 1 },
   "renderer": ["side-chat.js", "main.js"],

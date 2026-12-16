@@ -148,7 +148,7 @@
     container.appendChild(root);
     let disposed = false, seq = 0, timer, data = null, requests = [], requestError = "";
     let provider = "", model = "", chartMode = "stack", selectedDate = "", reqFilter = "all", selectedReqKey = "";
-    let drawerOpen = false, quotaOpen = false, quotaState = { kind: "loading", label: t("读取额度…", "Allowance…"), detail: t("正在读取官方额度…", "Reading official allowance…"), windows: [] };
+    let drawerOpen = false, drawerRenderKey = "", quotaOpen = false, quotaState = { kind: "loading", label: t("读取额度…", "Allowance…"), detail: t("正在读取官方额度…", "Reading official allowance…"), windows: [] };
     let prices = ctx.storage.get("prices", {}) || {};
     const cash = (v) => `$${v.toFixed(2)}`;
     const fmtDateTime = (ms) => {
@@ -329,10 +329,76 @@
       </div>`;
     }
 
-    function renderDrawer(summary) {
+    const drawerInputRate = (input) => input?.getAttribute?.("data-rate") ?? input?.dataset?.rate ?? "";
+
+    function captureDrawerState() {
+      if (!drawerHost || !drawerRenderKey) return null;
+      const drafts = new Map();
+      for (const row of Array.from(drawerHost.querySelectorAll?.("[data-price-key]") || [])) {
+        const key = row?.getAttribute?.("data-price-key") ?? row?.dataset?.priceKey;
+        if (!key) continue;
+        const rates = {};
+        for (const input of Array.from(row.querySelectorAll?.("input[data-rate]") || [])) {
+          const rate = drawerInputRate(input);
+          if (rate) rates[rate] = String(input?.value ?? "");
+        }
+        if (Object.keys(rates).length) drafts.set(key, rates);
+      }
+      let focus = null;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      if (active && drawerHost.contains?.(active)) {
+        const rate = drawerInputRate(active);
+        const row = active.closest?.("[data-price-key]");
+        const key = row?.getAttribute?.("data-price-key") ?? row?.dataset?.priceKey;
+        if (rate && key) {
+          focus = { key, rate };
+          if (typeof active.selectionStart === "number") focus.selectionStart = active.selectionStart;
+          if (typeof active.selectionEnd === "number") focus.selectionEnd = active.selectionEnd;
+        }
+      }
+      return { drafts, focus };
+    }
+
+    function restoreDrawerState(captured) {
+      if (!captured || !drawerHost) return;
+      const rowNodes = new Map();
+      for (const row of Array.from(drawerHost.querySelectorAll?.("[data-price-key]") || [])) {
+        const key = row?.getAttribute?.("data-price-key") ?? row?.dataset?.priceKey;
+        if (key) rowNodes.set(key, row);
+      }
+      if (captured.drafts?.size) {
+        for (const [key, rates] of captured.drafts) {
+          const row = rowNodes.get(key);
+          if (!row) continue;
+          for (const input of Array.from(row.querySelectorAll?.("input[data-rate]") || [])) {
+            const rate = drawerInputRate(input);
+            if (rate && Object.prototype.hasOwnProperty.call(rates, rate)) input.value = rates[rate];
+          }
+        }
+      }
+      if (!captured.focus) return;
+      const row = rowNodes.get(captured.focus.key);
+      const target = row
+        ? Array.from(row.querySelectorAll?.("input[data-rate]") || []).find((input) => drawerInputRate(input) === captured.focus.rate)
+        : null;
+      if (!target) return;
+      try { target.focus?.({ preventScroll: true }); } catch { try { target.focus?.(); } catch {} }
+      if (typeof captured.focus.selectionStart === "number" && typeof target.setSelectionRange === "function" && target.type !== "number") {
+        try { target.setSelectionRange(captured.focus.selectionStart, captured.focus.selectionEnd ?? captured.focus.selectionStart); } catch {}
+      }
+    }
+
+    function renderDrawer(summary, { force = false, preserveDraft = true } = {}) {
       if (!drawerHost) return;
-      if (!drawerOpen || !data) { drawerHost.innerHTML = ""; return; }
+      if (!drawerOpen || !data) {
+        drawerHost.innerHTML = "";
+        drawerRenderKey = "";
+        return;
+      }
       const list = summary.models.length ? summary.models : codexMaxUsageSummary(data.days, "", "", prices).models;
+      const nextKey = JSON.stringify(list.map((m) => [m.key, m.model || "", m.provider || "", providerLabel(m.provider)]));
+      if (!force && drawerRenderKey === nextKey) return;
+      const captured = preserveDraft && drawerRenderKey ? captureDrawerState() : null;
       drawerHost.innerHTML = `<div class="cmu-drawer-mask" data-close-drawer>
         <div class="cmu-drawer" data-drawer-card>
           <div class="cmu-panel-h"><h3>${t("自定义单价 · USD / 百万 Token", "Custom rates · USD / 1M tokens")}</h3></div>
@@ -352,9 +418,10 @@
           </form>
         </div>
       </div>`;
+      drawerRenderKey = nextKey;
       drawerHost.querySelectorAll("[data-close-drawer]").forEach((el) => el.addEventListener("click", (ev) => { if (ev.target === el) { drawerOpen = false; renderDrawer(summary); } }));
       drawerHost.querySelector("[data-clear-rates]")?.addEventListener("click", () => {
-        try { ctx.storage.set("prices", {}); prices = {}; draw(); } catch (err) { status.className = "cm-note"; status.textContent = String(err?.message || err); }
+        try { ctx.storage.set("prices", {}); prices = {}; draw({ forceDrawer: true, preserveDrawerDraft: false }); } catch (err) { status.className = "cm-note"; status.textContent = String(err?.message || err); }
       });
       drawerHost.querySelector("[data-rates]")?.addEventListener("submit", (ev) => {
         ev.preventDefault();
@@ -370,9 +437,10 @@
         try { ctx.storage.set("prices", next); prices = next; drawerOpen = false; draw(); }
         catch (err) { status.className = "cm-note"; status.textContent = String(err?.message || err); }
       });
+      restoreDrawerState(captured);
     }
 
-    function draw() {
+    function draw({ forceDrawer = false, preserveDrawerDraft = true } = {}) {
       if (!data) return;
       hideTip();
       const summary = codexMaxUsageSummary(data.days, provider, model, prices);
@@ -430,7 +498,11 @@
         </div>`;
 
       // Bind body interactions
-      body.querySelectorAll("[data-open-rates]").forEach((el) => el.addEventListener("click", () => { drawerOpen = true; renderDrawer(summary); }));
+      body.querySelectorAll("[data-open-rates]").forEach((el) => el.addEventListener("click", () => {
+        const wasOpen = drawerOpen;
+        drawerOpen = true;
+        renderDrawer(summary, { force: !wasOpen, preserveDraft: wasOpen });
+      }));
       body.querySelectorAll("[data-chart-mode]").forEach((el) => el.addEventListener("click", () => { chartMode = el.dataset.chartMode; draw(); }));
       body.querySelectorAll("[data-clear-day]").forEach((el) => el.addEventListener("click", () => { selectedDate = ""; draw(); }));
       body.querySelectorAll("[data-pick-day]").forEach((el) => el.addEventListener("click", () => { const d = el.dataset.pickDay; selectedDate = selectedDate === d ? "" : d; draw(); }));
@@ -464,7 +536,7 @@
         el.addEventListener("mousemove", moveTip);
         el.addEventListener("mouseleave", hideTip);
       });
-      renderDrawer(summary);
+      renderDrawer(summary, { force: forceDrawer, preserveDraft: preserveDrawerDraft });
     }
 
     async function refresh() {
@@ -541,7 +613,12 @@
       void refresh();
     }));
     root.querySelector("[data-refresh]").addEventListener("click", () => { void refresh(); void refreshQuota(); });
-    root.querySelector("[data-open-rates]").addEventListener("click", () => { if (!data) return; drawerOpen = true; renderDrawer(codexMaxUsageSummary(data.days, provider, model, prices)); });
+    root.querySelector("[data-open-rates]").addEventListener("click", () => {
+      if (!data) return;
+      const wasOpen = drawerOpen;
+      drawerOpen = true;
+      renderDrawer(codexMaxUsageSummary(data.days, provider, model, prices), { force: !wasOpen, preserveDraft: wasOpen });
+    });
     quotaBtn?.addEventListener("click", () => { quotaOpen = !quotaOpen; renderQuota(); });
     providerSel.addEventListener("change", (ev) => { provider = ev.target.value; draw(); });
     modelSel.addEventListener("change", (ev) => { model = ev.target.value; draw(); });

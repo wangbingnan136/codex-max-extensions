@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { appendFileSync, closeSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -201,6 +202,8 @@ test("allow_update atomically replaces the saved rollout and accepts thread/read
   const firstPath = first.path;
 
   input.allow_update = true;
+  input.expected_sha256 = first.sha256;
+  assert.match(first.sha256, /^[0-9a-f]{64}$/);
   input.turns.push({
     id: "side-turn-2", status: "completed", items: [
       { id: "u2", type: "userMessage", content: [{ type: "text", text: "Second question" }] },
@@ -262,8 +265,64 @@ test("tree store persists link, fold, detach, archive, remove and restore", (t) 
   assert.equal(restored.links[SAVED].parentId, PARENT);
   assert.equal(restored.links[SAVED].title, "新标题");
 
-  // 损坏 JSON 优雅兜底为空账本。
-  writeFileSync(path.join(stateDir, "side-chat-tree.json"), "{broken json");
-  const recovered = backend.tree({ action: "get" });
-  assert.deepEqual(recovered.links, {});
+  const ledger = path.join(stateDir, "side-chat-tree.json");
+  writeFileSync(ledger, "{broken json");
+  assert.throws(() => backend.tree({ action: "get" }), /格式/);
+  assert.throws(() => backend.tree({ action: "remove", child_id: SAVED }), /格式/);
+  assert.equal(readFileSync(ledger, "utf8"), "{broken json");
+});
+
+test("independent changes, detached and missing destinations never get overwritten", t => {
+  const { backend, input } = prepare(t);
+  const first = backend.save(input);
+  const link = { child_id: SAVED, parent_id: PARENT, side_id: SIDE };
+  backend.tree({ ...link, action: "link" });
+  const update = { ...input, expected_sha256: first.sha256, allow_update: true, require_link: true };
+  update.turns.push({ id: "followup", items: [], status: "completed" });
+  const before = readFileSync(first.path);
+  assert.equal(backend.save({ ...update, expected_sha256: undefined }).status, "conflict");
+  backend.tree({ ...link, action: "detach" });
+  assert.equal(backend.save(update).status, "conflict");
+  assert.deepEqual(readFileSync(first.path), before);
+  backend.tree({ ...link, action: "link" });
+  appendFileSync(first.path, "independently continued\n");
+  assert.equal(backend.save(update).status, "conflict");
+  assert.match(readFileSync(first.path, "utf8"), /independently continued/);
+  rmSync(first.path);
+  assert.equal(backend.save(update).status, "conflict");
+  assert.equal(existsSync(first.path), false);
+});
+
+test("tree read failures and failed atomic replacements leave original bytes intact", t => {
+  const { home, backend, input } = prepare(t);
+  const saved = backend.save(input);
+  backend.tree({ action: "link", child_id: SAVED, parent_id: PARENT, side_id: SIDE });
+  const ledger = path.join(home, "extension-data", "side-chat-tree.json");
+  const before = readFileSync(ledger), history = readFileSync(saved.path);
+  const fold = () => backend.tree({ action: "set_folded", parent_id: PARENT, folded: true });
+  const read = t.mock.method(fs, "readFileSync", () => { throw Error("temporary read failure"); });
+  assert.throws(fold, /读取/);
+  read.mock.restore();
+  t.mock.method(fs, "renameSync", () => { throw Error("rename failed"); });
+  assert.throws(fold, /保存/);
+  input.turns.push({ id: "next", items: [], status: "completed" });
+  assert.throws(() => backend.save({ ...input, allow_update: true, expected_sha256: saved.sha256 }), /更新会话/);
+  assert.deepEqual(readFileSync(ledger), before);
+  assert.deepEqual(readFileSync(saved.path), history);
+  assert.deepEqual(readdirSync(path.dirname(saved.path)), [path.basename(saved.path)]);
+});
+
+test("a concurrent append during destination hashing cancels the replacement", t => {
+  const { backend, input } = prepare(t);
+  const saved = backend.save(input);
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (file, ...options) => {
+    const data = read(file, ...options);
+    if (file === saved.path) appendFileSync(file, "external append\n");
+    return data;
+  });
+  input.turns.push({ id: "next", items: [], status: "completed" });
+  const result = backend.save({ ...input, allow_update: true, expected_sha256: saved.sha256 });
+  assert.equal(result.status, "conflict");
+  assert.match(read(saved.path, "utf8"), /external append\n$/);
 });

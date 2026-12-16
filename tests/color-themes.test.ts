@@ -254,3 +254,125 @@ test("设置页开着时同步触发 renderSection 不踩 loadPromise 死区，�
   assert.match(renderedHtml, /data-ctg-reveal[^>]*disabled/, "未上传图片时显影度滑块应禁用");
   assert.match(renderedHtml, /data-ctg-blur[^>]*disabled/, "未上传图片时柔焦度滑块应禁用");
 });
+
+test("壁纸删除失败时保留记录与选中状态，事务完成后才提示成功", async () => {
+  const record = { dataUrl: "data:image/png;base64,old", thumb: "old", sample: { base: "#000000", accent: "#FFFFFF" } };
+  const stored = new Map([["image", record]]);
+  const toasts: Array<{ message: string; options: any }> = [];
+  const failures: unknown[] = [];
+  const applied: Array<string | null> = [];
+  let clickHandler: ((event: any) => void) | null = null;
+  let renderedHtml = "";
+  let failDelete = true;
+  let onDeleteComplete: (() => void) | null = null;
+  const container = {
+    isConnected: true,
+    __ctgBound: false,
+    addEventListener(type: string, handler: (event: any) => void) { if (type === "click") clickHandler = handler; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const containerPrototype = {
+    get innerHTML() { return renderedHtml; },
+    set innerHTML(value: string) { renderedHtml = value; },
+  };
+  Object.setPrototypeOf(container, containerPrototype);
+  const fakeDoc = {
+    documentElement: { getAttribute: () => "light", appendChild() {} },
+    head: { appendChild() {} },
+    body: { appendChild() {} },
+    getElementById: () => null,
+    createElement: () => ({
+      id: "", textContent: "", setAttribute() {}, remove() {},
+      querySelector: () => ({ style: {} }), querySelectorAll: () => [], style: {},
+    }),
+    querySelector: () => null,
+    querySelectorAll: (selector: string) => selector === "[data-ctg-wallpaper]" ? [{
+      querySelector: () => null, remove() {},
+    }] : [],
+  };
+  const fakeIdb = {
+    open: () => {
+      const request: any = {};
+      queueMicrotask(() => { request.result = fakeDb; request.onsuccess?.(); });
+      return request;
+    },
+  };
+  const fakeDb = {
+    close() {},
+    transaction: (_store: string, mode: string) => {
+      const transaction: any = {};
+      transaction.objectStore = () => ({
+        get: () => {
+          const request: any = {};
+          queueMicrotask(() => { request.result = record; request.onsuccess?.(); });
+          return request;
+        },
+        delete: () => {
+          if (failDelete) queueMicrotask(() => {
+            transaction.error = new Error("delete failed");
+            transaction.onerror?.();
+          });
+          else onDeleteComplete = () => {
+            stored.delete("image");
+            transaction.oncomplete?.();
+          };
+        },
+      });
+      if (mode === "readwrite" && failDelete) queueMicrotask(() => transaction.onabort?.());
+      return transaction;
+    },
+  };
+  class FakeMutationObserver {
+    observe() {}
+    disconnect() {}
+  }
+  const ctx = {
+    registerTheme() {},
+    registerSettingsSection(definition: { render: (arg: { container: typeof container }) => unknown }) {
+      definition.render({ container });
+    },
+    themes: { current: "color-theme-wallpaper", apply: (id: string | null) => applied.push(id) },
+    storage: { get: () => ({}), set() {} },
+    effect() {},
+    listen() {},
+    on() {},
+    onScan() {},
+    fail: (error: unknown) => failures.push(error),
+    toast: (message: string, options: any) => toasts.push({ message, options }),
+  };
+  class FakeButton { closest(selector: string) { return selector === "[data-ctg-clear]" ? this : null; } }
+  new Function("codexPlus", "document", "window", "indexedDB", "MutationObserver", "Element", `${tools}\n${palettes}\n${main}`)(
+    { extension: (apply: (value: typeof ctx) => void) => apply(ctx) },
+    fakeDoc,
+    { innerWidth: 1440, innerHeight: 900, addEventListener() {}, removeEventListener() {} },
+    fakeIdb,
+    FakeMutationObserver, FakeButton,
+  );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  const clearButton = new FakeButton();
+  clickHandler!({ target: clearButton });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(stored.get("image"), record);
+  assert.deepEqual(applied, [], "失败时不能切回原生主题");
+  assert.match(renderedHtml, /已按图片自动配色/);
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0].message, /重试/);
+  assert.equal(toasts[0].options.type, "error");
+  assert.equal(failures.length, 1);
+
+  failDelete = false;
+  clickHandler!({ target: clearButton });
+  assert.match(renderedHtml, /已按图片自动配色/, "事务完成前不能清空记录或提示成功");
+  assert.deepEqual(applied, []);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  onDeleteComplete!();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(stored.has("image"), false);
+  assert.deepEqual(applied, [null]);
+  assert.match(renderedHtml, /还没有图片/);
+  assert.equal(toasts.length, 2);
+  assert.match(toasts[1].message, /已清除壁纸/);
+  assert.equal(toasts[1].options.type, "success");
+});

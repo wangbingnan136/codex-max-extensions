@@ -61,6 +61,9 @@
     pointerDown: false,
     renderPending: false,
     lastWrite: null,
+    writeQueue: Promise.resolve(),
+    writes: new Set(),
+    drafts: new Map(),
     revealId: null,
     pollTimer: null,
     onFocus: null,
@@ -163,6 +166,7 @@
   const codexPlusTaskRunStates = {
     running: { label: "运行中", tone: "running" },
     finished: { label: "已跑完", tone: "done" },
+    failed: { label: "已失败", tone: "warn" },
     aborted: { label: "已中断", tone: "warn" },
     idle: { label: "未开始", tone: "idle" },
   };
@@ -181,30 +185,99 @@
     await owner.navigate(`/local/${threadId}`);
   }
 
-  async function codexPlusTaskRequest(action, args = {}) {
-    const result = await ctx.backend.call(action, args);
+  async function codexPlusTaskRequest(action, args = {}, owner = ctx) {
+    const result = await owner.backend.call(action, args);
     if (result?.status !== "ok") throw new Error(result?.message || "任务面板操作失败");
     return result;
   }
 
-  /** 执行一个动作并刷新；失败时显示原因并重读一次，免得本地乐观改动和文件对不上。 */
-  async function codexPlusTaskRun(action, args = {}) {
+  function codexPlusTaskApplyDrafts(data) {
+    const drafts = codexPlusTaskBoardState.drafts;
+    if (!data || !Array.isArray(data.tasks) || !drafts?.size) return data;
+    return {
+      ...data,
+      tasks: data.tasks.map((task) => {
+        const draft = drafts.get(task.id);
+        return draft ? { ...task, ...draft } : task;
+      }),
+    };
+  }
+
+  function codexPlusTaskHasDrafts(id) {
+    const drafts = codexPlusTaskBoardState.drafts;
+    if (!drafts?.size) return false;
+    if (id != null) {
+      const draft = drafts.get(id);
+      return Boolean(draft && Object.keys(draft).length);
+    }
+    for (const draft of drafts.values()) {
+      if (draft && Object.keys(draft).length) return true;
+    }
+    return false;
+  }
+
+  function codexPlusTaskRecordDraft(id, patch) {
+    if (!patch) return;
+    const fields = ["title", "body"].filter((field) => Object.prototype.hasOwnProperty.call(patch, field));
+    if (!fields.length) return;
+    const draft = codexPlusTaskBoardState.drafts.get(id) || {};
+    for (const field of fields) draft[field] = patch[field];
+    codexPlusTaskBoardState.drafts.set(id, draft);
+  }
+
+  function codexPlusTaskClearSavedDrafts(id, patch) {
+    if (!patch) return;
+    const draft = codexPlusTaskBoardState.drafts.get(id);
+    if (!draft) return;
+    for (const field of ["title", "body"]) {
+      if (
+        Object.prototype.hasOwnProperty.call(patch, field) &&
+        Object.prototype.hasOwnProperty.call(draft, field) &&
+        draft[field] === patch[field]
+      ) {
+        delete draft[field];
+      }
+    }
+    if (Object.keys(draft).length === 0) codexPlusTaskBoardState.drafts.delete(id);
+  }
+
+  /**
+   * 执行一个动作并刷新；失败时显示原因并重读一次，免得本地乐观改动和文件对不上。
+   * 所有 update 按队列串行落盘，避免旧快照晚返回盖掉刚输入的新内容。
+   */
+  function codexPlusTaskRun(action, args = {}) {
     const state = codexPlusTaskBoardState;
     const own = generation;
-    try {
-      const data = await codexPlusTaskRequest(action, args);
-      if (!pageActive || own !== generation) return null;
-      state.data = data;
-      state.error = "";
-      return data;
-    } catch (error) {
-      if (!pageActive || own !== generation) return null;
-      state.error = error?.message || String(error);
-      try { const next = await codexPlusTaskRequest("list"); if (own === generation && pageActive) state.data = next; } catch {}
-      return null;
-    } finally {
-      if (pageActive && own === generation) renderCodexPlusTaskBoard();
-    }
+    const owner = ctx;
+    const run = async () => {
+      try {
+        const data = await codexPlusTaskRequest(action, args, owner);
+        if (!pageActive || own !== generation) return null;
+        if (action === "update") codexPlusTaskClearSavedDrafts(args.id, args.patch);
+        else if (action === "delete") state.drafts.delete(args.id);
+        state.data = codexPlusTaskApplyDrafts(data);
+        if (!codexPlusTaskHasDrafts()) state.error = "";
+        return data;
+      } catch (error) {
+        if (!pageActive || own !== generation) return null;
+        state.error = error?.message || String(error);
+        try {
+          const next = await codexPlusTaskRequest("list", {}, owner);
+          if (own === generation && pageActive) state.data = codexPlusTaskApplyDrafts(next);
+        } catch {}
+        return null;
+      } finally {
+        if (pageActive && own === generation) renderCodexPlusTaskBoard();
+      }
+    };
+    if (action !== "update") return run();
+    const previous = state.writeQueue || Promise.resolve();
+    const write = previous.catch(() => {}).then(run);
+    state.writeQueue = write;
+    state.writes.add(write);
+    state.lastWrite = write;
+    write.then(() => state.writes.delete(write), () => state.writes.delete(write));
+    return write;
   }
 
   // ---------- 渲染 ----------
@@ -473,12 +546,13 @@
   /** 先在本地改掉再写文件：拖任务改状态时不用等写完才挪过去。 */
   function codexPlusTaskUpdate(id, patch) {
     const task = codexPlusTasks().find((item) => item.id === id);
-    if (!task) return;
+    if (!task) return Promise.resolve(null);
+    codexPlusTaskRecordDraft(id, patch);
     Object.assign(task, patch);
     if (patch.status) task.statusAt = Date.now();
     renderCodexPlusTaskBoard();
     // 记下最近一次写入：「在 Codex 中开始」要等它写完，新对话里才是刚改的标题和正文。
-    codexPlusTaskBoardState.lastWrite = codexPlusTaskRun("update", { id, patch });
+    return codexPlusTaskRun("update", { id, patch });
   }
 
   async function codexPlusTaskCreate(input, openAfter) {
@@ -503,6 +577,33 @@
       codexPlusTaskBoardState.revealId = data.created;
       renderCodexPlusTaskBoard();
     }
+  }
+
+  /** 开始新对话前先等完保存队列，并把失败后留下的草稿补写一次；任何一步失败都不打开新聊天。 */
+  async function codexPlusTaskSaveBeforeStart(id) {
+    const state = codexPlusTaskBoardState;
+    const own = generation;
+    while (state.writes.size) {
+      const pending = [...state.writes];
+      const results = await Promise.all(pending);
+      if (!pageActive || own !== generation) return false;
+      for (const write of pending) state.writes.delete(write);
+      if (results.some((result) => result == null)) return false;
+    }
+    const draft = state.drafts.get(id);
+    if (!draft || Object.keys(draft).length === 0) return true;
+    const patch = {};
+    for (const field of ["title", "body"]) {
+      if (Object.prototype.hasOwnProperty.call(draft, field)) patch[field] = draft[field];
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, "title") && String(patch.title).trim() === "") {
+      state.error = "任务标题不能为空";
+      renderCodexPlusTaskBoard();
+      return false;
+    }
+    const result = await codexPlusTaskUpdate(id, patch);
+    if (!pageActive || own !== generation || result == null) return false;
+    return !codexPlusTaskHasDrafts(id);
   }
 
   function codexPlusTaskCommitField(input) {
@@ -637,9 +738,13 @@
         const editing = document.activeElement;
         if (editing instanceof Element && editing.matches("[data-codex-task-field]")) codexPlusTaskCommitField(editing);
         button.disabled = true;
-        await state.lastWrite;
+        if (!(await codexPlusTaskSaveBeforeStart(task.id))) {
+          if (pageActive) button.disabled = false;
+          return;
+        }
         // Codex 收到链接后会跳到新对话；这里关掉本页，免得盖在输入框上面。
         if (await codexPlusTaskRun("start", { id: task.id })) closePage();
+        else if (pageActive) button.disabled = false;
         return;
       }
       case "delete": {
@@ -786,11 +891,12 @@
     const state = codexPlusTaskBoardState;
     if (!pageActive || document.hidden) return;
     const own = generation;
-    void codexPlusTaskRequest("list").then((data) => {
+    void codexPlusTaskRequest("list").then((payload) => {
       if (!pageActive || own !== generation) return;
+      const data = codexPlusTaskApplyDrafts(payload);
       if (JSON.stringify([data.tasks, data.runs]) === JSON.stringify([state.data?.tasks, state.data?.runs])) return;
       state.data = data;
-      state.error = "";
+      if (!codexPlusTaskHasDrafts()) state.error = "";
       renderCodexPlusTaskBoard();
     }).catch(() => {});
   }
@@ -800,6 +906,10 @@
     generation++;
     pageActive = true;
     const state = codexPlusTaskBoardState;
+    state.drafts = new Map();
+    state.writes = new Set();
+    state.writeQueue = Promise.resolve();
+    state.lastWrite = null;
     state.data = null;
     const saved = ctx.storage.get("filter", "open");
     state.filter = saved && (saved === "open" || codexPlusTaskStatuses.some((entry) => entry.id === saved)) ? saved : "open";

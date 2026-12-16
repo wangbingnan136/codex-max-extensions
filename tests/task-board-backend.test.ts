@@ -99,6 +99,48 @@ test("update_changes_only_given_fields_and_tracks_status_time", async (t: any) =
   assert.throws(() => updateTask(root, 99, {}));
 });
 
+test("task_files_larger_than_1_mib_are_rejected_before_writing_and_the_limit_is_utf8_bytes", (t: any) => {
+  const root = workspace(t);
+  const tasksDir = path.join(root, "tasks");
+  const backend = createTaskBoardBackend({
+    dataDir: root,
+    tasksDir,
+    codexHome: path.join(root, "codex-home"),
+    openLink: () => {},
+    pickFolder: () => null,
+  });
+
+  assert.throws(
+    () => backend.create({ task: { title: "超限", body: "字".repeat(350000), status: null, project: null } }),
+    /完整任务文件.*1 MiB/,
+  );
+  assert.deepEqual(listTasks(tasksDir), []);
+  assert.equal(fs.existsSync(path.join(tasksDir, "1.md")), false);
+  assert.equal(fs.existsSync(path.join(tasksDir, ".tasks.json")), false);
+
+  const created = backend.create({ task: { title: "边界", body: "旧正文", status: "todo", project: null } });
+  const file = path.join(tasksDir, `${created.created}.md`);
+  const original = fs.readFileSync(file);
+  assert.throws(
+    () => backend.update({ id: created.created, patch: { body: "字".repeat(350000) } }),
+    /完整任务文件.*1 MiB/,
+  );
+  assert.deepEqual(fs.readFileSync(file), original, "超限更新不能改动原文件");
+  assert.deepEqual(listTasks(tasksDir).map((item) => item.id), [created.created]);
+  assert.equal(readTask(tasksDir, created.created).body, "旧正文");
+
+  const current = readTask(tasksDir, created.created);
+  const headerBytes = Buffer.byteLength(renderTask({ ...current, body: "" }), "utf8") + 2;
+  const exactBody = "a".repeat(1024 * 1024 - headerBytes);
+  updateTask(tasksDir, created.created, { body: exactBody });
+  assert.equal(fs.statSync(file).size, 1024 * 1024, "恰好 1 MiB 的文件仍可保存并列出");
+  assert.deepEqual(listTasks(tasksDir).map((item) => item.id), [created.created]);
+
+  assert.throws(() => updateTask(tasksDir, created.created, { body: `${exactBody}a` }), /完整任务文件.*1 MiB/);
+  assert.equal(fs.statSync(file).size, 1024 * 1024);
+  assert.equal(readTask(tasksDir, created.created).body, exactBody);
+});
+
 test("parse_tolerates_hand_edited_files_and_keeps_unknown_keys", () => {
   const text =
     '---\r\ntitle: 裸字符串标题\r\nstatus: "whatever"\r\nowner: {"agent":"codex"}\r\n---\r\n\r\n正文\r\n';
@@ -259,6 +301,52 @@ test("rollout_state_comes_from_the_last_turn_event", (t: any) => {
   });
   fs.writeFileSync(file, `${padding}\n${started}\n`);
   assert.equal(rolloutRunState(file).state, "running");
+});
+
+test("failed_task_complete_stays_failed_and_only_normal_completion_advances_the_task", async (t: any) => {
+  const root = workspace(t);
+  const tasksDir = path.join(root, "tasks");
+  const home = path.join(root, "codex-home");
+  const task = createTask(tasksDir, { title: "失败回合", body: "", status: "in_progress", project: null });
+  const rollout = path.join(root, "rollout.jsonl");
+  const started = event("2099-01-01T00:00:00.000Z", { type: "task_started", turn_id: "failed-turn" });
+  const failed = event("2099-01-01T00:05:00.000Z", {
+    type: "task_complete",
+    turn_id: "failed-turn",
+    last_agent_message: null,
+    error: { message: "failed" },
+  });
+  fs.writeFileSync(rollout, `${started}\n${failed}\n`);
+  writeThreads(home, [["thread-failed", "[T-1] 失败回合", 4_407_000_000, rollout, false]]);
+
+  const state = rolloutRunState(rollout);
+  assert.equal(state.state, "failed");
+  assert.equal(state.finishedAt, parseRolloutTimestamp("2099-01-01T00:05:00.000Z"));
+  assert.equal(state.lastMessage, null);
+  assert.equal(autoStatus({ ...task, status: "in_progress", statusAt: 1 }, [{ ...state, taskId: task.id }]), null);
+
+  const backend = createTaskBoardBackend({
+    dataDir: root,
+    tasksDir,
+    codexHome: home,
+    openLink: () => {},
+    pickFolder: () => null,
+  });
+  let board = await backend.list({});
+  assert.equal(board.tasks[0].status, "in_progress", "失败回合不能自动推到待验收");
+  assert.equal(board.runs[0].state, "failed");
+
+  const normalStarted = event("2099-01-01T01:00:00.000Z", { type: "task_started", turn_id: "ok-turn" });
+  const normalComplete = event("2099-01-01T01:05:00.000Z", {
+    type: "task_complete",
+    turn_id: "ok-turn",
+    last_agent_message: "完成",
+    error: null,
+  });
+  fs.writeFileSync(rollout, `${normalStarted}\n${normalComplete}\n`);
+  board = await backend.list({});
+  assert.equal(board.tasks[0].status, "in_review", "error 为 null 的正常完成仍应推进到待验收");
+  assert.equal(board.runs[0].state, "finished");
 });
 
 function writeThreads(home: string, rows: Array<[string, string, number, string, boolean]>) {

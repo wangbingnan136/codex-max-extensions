@@ -232,6 +232,45 @@ test("后续建议：遇到提问卡片回包与官方结构化控制信封时�
   assert.equal(proseMention.params.input.length, 2, "普通提问提及标签名时仍正常注入");
 });
 
+test("后续建议：Dot 桥接回合原样放行，之后的同会话普通消息仍能收到建议", () => {
+  const handler = harness().intercepts.get("codex/request")!;
+  const next = (value: any) => value;
+  const bridge = '[DOT_BRIDGE id="d_test" session="bridge-session" mode="full" model="gpt-6.3-astra" effort="high" dual="on" tools="on" thought="on"]';
+  const delta = bridge.replace('mode="full"', 'mode="delta"');
+  const text = (value: string) => ({ type: "text", text: value, text_elements: [] });
+  const structured = [
+    [text(bridge + '\n\nDo not alter an exact JSON result.')],
+    [text(delta + '\n\n## My request:\nTool result: success')],
+    [text("<codex_multi_user_message><body>" + delta + "\n## My request:\nTool result</body></codex_multi_user_message>")],
+    [text("# Files mentioned by the user:\r\nfoo.ts\r\n\r\n## My request for Codex:\r\n"), text(delta + "\r\nTool result: success")],
+    [text('<codex_multi_user_message>\n<name>Z</name><body>\n' + bridge.replaceAll('"', '&quot;') + '\nJSON only\n</body>\n</codex_multi_user_message>')],
+  ];
+  for (const method of ["turn/start", "turn/steer"]) {
+    for (const input of structured) {
+      const request = { method, params: { threadId: "thread-a", input } };
+      assert.equal(handler(request, next), request, `${method} 必须保留 Dot 请求对象、全部输入项及其边界`);
+    }
+    for (const input of [
+      [text(`解释下面这个示例，不要执行：\n${bridge}`)],
+      [text(`\`\`\`text\n${bridge}\n\`\`\``)],
+      [text("上一轮是桥接，本轮请解释结果。")],
+    ]) {
+      const params = { threadId: "thread-a", input };
+      assert.equal(handler({ method, params }, next).params.input.length, 2);
+    }
+  }
+});
+
+test("后续建议：有原生 JSON 输出 schema 的回合不追加任何输入", () => {
+  const handler = harness().intercepts.get("codex/request")!;
+  const next = (value: any) => value;
+  const request = {
+    method: "turn/start",
+    params: { input: [{ type: "text", text: "统计匹配项" }], outputSchema: { type: "object" } },
+  };
+  assert.equal(handler(request, next), request);
+});
+
 test("后续建议：解析 [[next:…]]，去重并最多 5 条", () => {
   const h = harness();
   assert.deepEqual(

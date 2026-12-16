@@ -1,7 +1,7 @@
 {
   "id": "capacity-auto-retry",
   "name": "容量不足自动重试",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "模型容量不足时自动点击最新对话横幅里的重试按钮，并在浮标上显示等待、暂停和次数上限状态。",
   "engines": {
     "codexpp": 1

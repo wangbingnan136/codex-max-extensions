@@ -359,7 +359,7 @@ class Element {
   body.appendChild(trigger);
   api.run = async (threadId, turnId, { manager }) => {
     report = await runRewind(threadId, turnId, { manager, token: 'desktop', timeoutMs: 100,
-      saveRun: async () => {}, panel: { update: (...args) => { panelResult = args; } } });
+      saveRun: async () => {}, panel: { update: (...args) => { panelResult = args; }, truncationStarted: () => {} } });
   };
   await context.loadTurnRewindDesktopServices();
   context.refreshTurnRewindMenus();

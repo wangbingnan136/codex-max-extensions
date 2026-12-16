@@ -50,8 +50,9 @@ function row(id = uuid, host: string | null = null, props: any = null) {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 const flush = () => new Promise<void>((done) => setImmediate(done));
 
@@ -295,6 +296,37 @@ test("local deletion records the raw id and canonical id for hiding until undo",
   toast.options.onUndone();
   assert.deepEqual(f.unhiddenCalls.at(-1), [`local:${uuid}`, uuid]);
   assert.deepEqual(f.sideChat().undone, [uuid]);
+});
+
+test("local deletion shows undo before refresh and survives refresh rejection", async () => {
+  for (const refresh of ["rejected", "pending"]) {
+    const f = deleteFixture();
+    vm.runInContext(`refreshRecentConversationsForHost = ${refresh === "rejected"
+      ? 'async()=>{throw new Error("refresh rejected")}'
+      : '()=>new Promise(()=>{})'}`, f.context);
+    const pending = f.api.openDeleteConfirmForRow(f.rows[0], f.button, sessionRefFromRow(f.rows[0]), undefined);
+    await flush();
+    await f.finish({ status: "local_deleted", session_id: uuid, message: "deleted", undo_token: "undo-token" });
+    assert.equal(f.toasts.length, 1, `${refresh}: 撤销提示不能依赖列表刷新`);
+    assert.equal(f.toasts[0].options.undoToken, "undo-token");
+    f.toasts[0].options.onUndone();
+    assert.deepEqual(f.sideChat().undone, [uuid]);
+    assert.equal(f.rows[0].removed, true);
+    if (refresh === "rejected") { await pending; await flush(); }
+    else assert.equal(f.diagnostics.some((entry: any) => entry.event === "delete_session_list_refresh_unavailable"), false);
+    assert.equal(f.diagnostics.filter((entry: any) => entry.event === "delete_session_list_refresh_failed").length, refresh === "rejected" ? 1 : 0);
+    assert.equal(f.diagnostics.some((entry: any) => entry.event === "delete_session_list_refresh_unavailable"), false);
+  }
+});
+
+test("host may omit the optional click event", async () => {
+  const f = deleteFixture();
+  const pending = f.api.openDeleteConfirmForRow(f.rows[0], f.button, sessionRefFromRow(f.rows[0]), undefined);
+  await flush();
+  assert.equal(f.requests.length, 1);
+  await f.finish();
+  await pending;
+  assert.equal(f.rows[0].removed, true);
 });
 
 test("async deletion cannot navigate away from a conversation selected in the meantime", async () => {

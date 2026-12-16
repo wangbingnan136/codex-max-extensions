@@ -1,7 +1,7 @@
 {
   "id": "color-themes",
   "name": "配色主题",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "在 codex-max 设置页里用卡片画廊给 Codex 换配色：极光琉璃、黑金暮影、神奈川浪、苍松雾林，每套都有深浅两版并跟随 Codex 的外观设置；「我的壁纸」可上传一张本地图片，自动吸取画面主色并作为一层背景垫在界面后面。",
   "engines": { "codexpp": 1 },
   "renderer": ["palette.js", "themes.js", "main.js"],

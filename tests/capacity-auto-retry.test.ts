@@ -16,6 +16,8 @@ type FakeElement = {
   parent: FakeElement | null;
   style: Record<string, unknown>;
   disabled: boolean;
+  hidden: boolean;
+  isConnected: boolean;
   clickCount: number;
   listeners: Record<string, Array<(event: unknown) => void>>;
   id: string;
@@ -28,6 +30,7 @@ type FakeElement = {
   appendChild(node: FakeElement): FakeElement;
   click(): void;
   closest(selector: string): FakeElement | null;
+  getBoundingClientRect(): { width: number; height: number };
   querySelector(selector: string): FakeElement | null;
   querySelectorAll(selector: string): FakeElement[];
   remove(): void;
@@ -74,6 +77,10 @@ function createElement(tag: string): FakeElement {
     style: {},
     id: "",
     disabled: false,
+    hidden: false,
+    get isConnected() {
+      return !this.parent || this.parent.tagName === "BODY" || this.parent.isConnected;
+    },
     clickCount: 0,
     listeners: {},
     _text: "",
@@ -116,6 +123,9 @@ function createElement(tag: string): FakeElement {
         node = node.parent;
       }
       return null;
+    },
+    getBoundingClientRect() {
+      return this.attributes.rect === "hidden" ? { width: 0, height: 0 } : { width: 100, height: 30 };
     },
     querySelector(selector: string): FakeElement | null {
       return this.querySelectorAll(selector)[0] ?? null;
@@ -212,6 +222,7 @@ function applyPackage(
   const listeners = new Map<string, () => void>();
   const ctx = {
     enhancementsEnabled: true,
+    currentSessionId: () => "session-current",
     on(event: string, handler: () => void) { listeners.set(event, handler); },
     config: { ...config },
     toast(message: string, options?: unknown) {
@@ -261,11 +272,13 @@ function createHarness(config: Config = {}) {
 
 function addCapacityBanner(
   harness: ReturnType<typeof createHarness> | ReturnType<typeof createEnvironment>,
-  { label = "重试", disabled = false, extraText = "" } = {},
+  { label = "重试", disabled = false, extraText = "", message = "Selected model is at capacity. Please try a different model.", sessionId = "session-current", rect = "visible" } = {},
 ) {
   const aside = createElement("aside");
+  if (sessionId) aside.setAttribute("data-thread-id", sessionId);
+  if (rect === "hidden") aside.setAttribute("rect", "hidden");
   const text = createElement("span");
-  text.textContent = `Selected model is at capacity. Please try a different model.${extraText}`;
+  text.textContent = message + extraText;
   const button = createElement("button");
   button.textContent = label;
   button.disabled = disabled;
@@ -285,7 +298,7 @@ function baseConfig(overrides: Config = {}): Config {
 
 test("清单与默认配置符合独立包契约", () => {
   assert.equal(manifest.id, "capacity-auto-retry");
-  assert.equal(manifest.version, "1.0.0");
+  assert.equal(manifest.version, "1.0.1");
   assert.deepEqual(manifest.renderer, ["main.js"]);
   assert.equal(manifest.config.intervalSeconds.default, 0);
   assert.equal(manifest.config.intervalSeconds.min, 0);
@@ -389,6 +402,39 @@ test("对话框和其它按钮不会被误点", () => {
   harness.api.tick();
   assert.equal(dialogButton.clickCount, 0);
   assert.equal(unrelated.clickCount, 0);
+});
+
+test("普通错误、其他会话和隐藏横幅都不会自动重试", () => {
+  const harness = createHarness(baseConfig());
+  const fixtures = [
+    addCapacityBanner(harness, { message: "文件同步失败" }),
+    addCapacityBanner(harness, { message: "权限不足" }),
+    addCapacityBanner(harness, { message: "网络错误" }),
+    addCapacityBanner(harness, { sessionId: "session-background" }),
+    addCapacityBanner(harness, { rect: "hidden" }),
+    addCapacityBanner(harness, { sessionId: "" }),
+  ];
+  harness.advance(4000);
+  for (const { button } of fixtures) assert.equal(button.clickCount, 0);
+});
+
+test("新横幅与当前会话一致才重试，切换会话后旧横幅立即停用", () => {
+  const harness = createHarness(baseConfig());
+  const current = addCapacityBanner(harness, { message: "模型容量不足，请稍后重试" });
+  harness.api.tick();
+  assert.equal(current.button.clickCount, 1);
+  current.aside.setAttribute("data-thread-id", "session-background");
+  harness.advance(4000);
+  assert.equal(current.button.clickCount, 1);
+});
+
+test("同会话较新的普通错误会阻止点击较旧的容量横幅", () => {
+  const harness = createHarness(baseConfig());
+  const capacity = addCapacityBanner(harness);
+  const latest = addCapacityBanner(harness, { message: "文件同步失败" });
+  harness.advance(4000);
+  assert.equal(capacity.button.clickCount, 0);
+  assert.equal(latest.button.clickCount, 0);
 });
 
 test("卸载清除 timer、chip、监听和调试入口，之后不再运行", () => {

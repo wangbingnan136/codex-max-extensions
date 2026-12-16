@@ -3,12 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { syncRelayFastCatalog } from "../lib/catalog-sync.mjs";
 
-export default function createRelayFastBackend({ config = {}, dataDir, emit }) {
-  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+export default function createRelayFastBackend({ config = {}, dataDir, emit, codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex") }) {
+  let homeWatcher = null;
   let lastState = syncRelayFastCatalog({ codexHome, config, dataDir });
   let watchTimer = null;
   let catalogDirWatcher = null;
   let watchedCatalogDir = "";
+  let watchedCatalogBase = "";
 
   function runSync(notify = false) {
     lastState = syncRelayFastCatalog({ codexHome, config, dataDir });
@@ -37,12 +38,17 @@ export default function createRelayFastBackend({ config = {}, dataDir, emit }) {
 
   function ensureCatalogDirWatch(catalogPath) {
     const dir = catalogPath ? path.dirname(catalogPath) : "";
-    if (!dir || dir === codexHome || dir === watchedCatalogDir || !fs.existsSync(dir)) return;
+    const base = catalogPath ? path.basename(catalogPath) : "";
+
+    // 同一目录里切换模型文件时也要重建监听，否则仍会盯着旧文件名。
+    if (catalogDirWatcher && dir === watchedCatalogDir && base === watchedCatalogBase) return;
     try {
       catalogDirWatcher?.close?.();
     } catch {}
+    catalogDirWatcher = null;
+    if (!dir || !base || dir === codexHome || !fs.existsSync(dir)) return;
     watchedCatalogDir = dir;
-    const base = path.basename(catalogPath);
+    watchedCatalogBase = base;
     try {
       catalogDirWatcher = fs.watch(dir, (_event, filename) => {
         if (!filename || filename === base) scheduleSync();
@@ -52,7 +58,7 @@ export default function createRelayFastBackend({ config = {}, dataDir, emit }) {
 
   if (fs.existsSync(codexHome)) {
     try {
-      fs.watch(codexHome, (_event, filename) => {
+      homeWatcher = fs.watch(codexHome, (_event, filename) => {
         if (!filename) {
           scheduleSync();
           return;
@@ -69,6 +75,11 @@ export default function createRelayFastBackend({ config = {}, dataDir, emit }) {
   ensureCatalogDirWatch(lastState.catalogPath);
 
   return {
+    dispose() {
+      clearTimeout(watchTimer);
+      homeWatcher?.close();
+      catalogDirWatcher?.close();
+    },
     sync() {
       return runSync(false);
     },

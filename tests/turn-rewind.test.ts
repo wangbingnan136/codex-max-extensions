@@ -210,6 +210,7 @@ test("清单声明 native 权限，按清单顺序加载，扫描步骤为轻量
   assert.equal(manifest.id, "turn-rewind");
   assert.deepEqual(manifest.renderer, ["controller.js", "main.js"]);
   assert.deepEqual(manifest.permissions, { native: true });
+  assert.deepEqual(manifest.privateData, { indexedDB: ["codex-plus-turn-rewind"] });
   assert.equal(manifest.permissions.routes, undefined, "没有后端路由");
   assert.deepEqual(env.scans.map((scan) => scan.phase), ["light"], "轮次回退跟着轻量扫描");
   assert.equal(menuItems(env).length, 1, "装上即补菜单项");

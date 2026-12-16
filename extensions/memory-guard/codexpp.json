@@ -1,7 +1,7 @@
 {
   "id": "memory-guard",
   "name": "内存守护",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "在输入框下方显示 Codex 自身的内存与 CPU，点开可看各进程排名，回收页面 JS 堆、深度回收（重新加载页面），并单独列出 codex-max 自身、SSH 隧道守护和疑似残留进程。",
   "engines": { "codexpp": 1 },
   "renderer": ["guard.js", "main.js"],

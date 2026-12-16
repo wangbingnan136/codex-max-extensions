@@ -72,7 +72,7 @@ compat = """
 
 - 会话删除、侧边对话保存、轮次回退及切换会话保留位置使用原生权限。原生接口随宿主版本变化，旧宿主可能拒绝安装。轮次回退为实验性功能。
 - 用量统计需要允许读取本机用量历史。SSH 连接保护与环境筛选使用宿主共享的连接状态接口，可以分别安装。
-- 任务面板与侧边对话保存从 1.1.0 起由各自后台管理数据。兼容宿主首次启动时迁移旧任务和侧聊账本。普通卸载保留这些数据，主动清除数据会删除。
+- 任务面板与侧边对话保存从 1.1.0 起由各自后台管理数据。兼容宿主首次启动时迁移旧任务和侧聊账本。普通卸载会保留这些数据。部分宿主在清除拓展数据时仍会保留任务文件和侧聊账本，具体以宿主版本为准。
 - 只安装可信来源的 ZIP。拓展的页面脚本及后台可在本机运行，权限和数据用途以对应清单与宿主提示为准。
 
 沿用 [AGPL-3.0](LICENSE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。
@@ -129,7 +129,7 @@ page = f"""<!doctype html>
 </section>
 <section class="install" id="install"><div class="shell install-layout"><div><p class="kicker">快速安装</p><h2>只装你想用的功能</h2><a class="button secondary" href="{RELEASE}">打开发布页</a></div>
 <div><ol><li>打开 codex-max 的<strong>功能增强 → 官方目录与导入</strong>。</li><li>在目录中选择一个拓展，或下载对应 ZIP 后导入。</li><li>查看权限和宿主兼容性，再安装启用。</li></ol>
-<p>完整目录需要支持第五阶段接口的宿主。旧版已内置同名功能时，避免重复安装。任务面板及侧聊数据普通卸载时保留，可在宿主内主动清除。</p></div></div></section>
+<p>完整目录需要支持第五阶段接口的宿主。旧版已内置同名功能时，避免重复安装。普通卸载会保留任务文件和侧聊账本。清除数据时的保留范围取决于宿主版本。</p></div></div></section>
 </main>
 <footer class="shell footer"><span>codex-max 独立拓展</span><nav aria-label="项目资源"><a href="{REPO}/blob/main/docs/API.md">开发文档</a><a href="{REPO}/blob/main/LICENSE">AGPL-3.0</a><a href="{REPO}/issues">反馈问题</a></nav></footer>
 </body></html>

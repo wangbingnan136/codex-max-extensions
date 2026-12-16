@@ -244,6 +244,7 @@ function createHarness({
 
   return {
     ctx,
+    listeners,
     store,
     slots,
     toasts,
@@ -267,6 +268,12 @@ function createHarness({
       const act = slots.get("activity.after");
       assert.ok(act, "activity.after slot registered");
       act.render({ container: act.container, kind: "error", itemIds: [id], text });
+    },
+    emitCodexError(text: string, threadId = "") {
+      for (const cb of listeners.get("codex/error") || []) cb({ threadId, error: { message: text } });
+    },
+    emitSessionEvent(event: Record<string, unknown>, sessionId: string) {
+      for (const cb of listeners.get("session/event") || []) cb(event, { sessionId });
     },
     settle,
   };
@@ -476,6 +483,94 @@ test("别的对话里出现的套餐报错不会把这一轮的输入重发进�
   await h.settle();
   assert.equal(h.startedTurns.length, 1);
   assert.equal(h.startedTurns[0].id, "01a25bb7-1111-7222-8333-444455556666");
+});
+
+test("无关的 HTTP 400（如 invalid output schema）不会触发降级重发", async () => {
+  const h = createHarness();
+  await h.settle();
+  const slot = h.slots.get("composer.model")!;
+  slot.container.children[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
+  h.runRequest("turn/start", {
+    threadId: "01a25bb7-1111-7222-8333-444455556666",
+    model: "codex-aeon/gpt-6.2-sol",
+    input: [{ type: "text", text: "有 outputSchema 的请求" }],
+  });
+  for (const text of [
+    "HTTP 400: invalid output schema",
+    "HTTP 422: tool calling is not supported on this plan",
+    "invalid_request_error: invalid output schema",
+  ]) {
+    h.emitActivityError(text);
+    await h.settle();
+  }
+  assert.equal(h.startedTurns.length, 0);
+  assert.equal(slot.container.children[0].dataset.downgraded, undefined, "无关 400 不能把渠道标成已降级");
+});
+
+test("套餐明确拒绝 Ultra 时重发保留 outputSchema、effort 与 collaborationMode", async () => {
+  const h = createHarness();
+  await h.settle();
+  h.slots.get("composer.model")!.container.children[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
+  const outputSchema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] };
+  const collaborationMode = { settings: { model: "codex-aeon/gpt-6.2-sol" } };
+  h.runRequest("turn/start", {
+    threadId: "01a25bb7-1111-7222-8333-444455556666",
+    model: "codex-aeon/gpt-6.2-sol",
+    effort: "high",
+    outputSchema,
+    collaborationMode,
+    input: [{ type: "text", text: "统计匹配项" }],
+  });
+  h.emitActivityError("service_tier ultrafast is not supported on your ChatGPT Pro plan");
+  await h.settle();
+  assert.equal(h.startedTurns.length, 1);
+  const options = h.startedTurns[0].options;
+  assert.equal(options.serviceTier, "priority");
+  assert.equal(options.model, "codex-aeon/gpt-6.2-sol");
+  assert.equal(options.effort, "high");
+  assert.deepEqual(options.outputSchema, outputSchema);
+  assert.deepEqual(options.collaborationMode, collaborationMode);
+});
+
+test("并行会话各自重发一次，别的会话发消息、完成或结束事件互不干扰", async () => {
+  const h = createHarness({ config: { defaultTier: "ultrafast" } });
+  await h.settle();
+  const turnA = "01a25bb7-1111-7222-8333-444455556666";
+  const turnB = "0b000000-2222-7333-8444-555566667777";
+  h.runRequest("turn/start", { threadId: turnA, model: "codex-aeon/gpt-6.2-sol", input: [{ type: "text", text: "A 问题" }] });
+  h.setSessionId(`local:${turnB}`);
+  h.runRequest("turn/start", { threadId: turnB, model: "codex-aeon/gpt-6.2-sol", input: [{ type: "text", text: "B 问题" }] });
+
+  // 第三个会话的完成事件和非 GPT 请求都不能清掉 A、B 的探测。
+  const turnC = "bbbbbbbb-1111-7222-8333-444455556666";
+  h.emitSessionEvent({ type: "turn/complete" }, `local:${turnC}`);
+  h.runRequest("turn/start", { threadId: turnC, model: "group/deepseek-v4.1-flash", input: [{ type: "text", text: "B 的非 GPT 消息" }] });
+  h.emitCodexError("service_tier ultrafast is not supported on your ChatGPT Pro plan", turnB);
+  await h.settle();
+  assert.deepEqual(h.startedTurns.map((item) => item.id), [turnB]);
+
+  h.emitCodexError("service_tier ultrafast is not supported on your ChatGPT Pro plan", turnA);
+  await h.settle();
+  assert.deepEqual(h.startedTurns.map((item) => item.id), [turnB, turnA]);
+  // 同一会话的重复报错不能再次重发。
+  h.emitCodexError("service_tier ultrafast is not supported on your ChatGPT Pro plan", turnA);
+  await h.settle();
+  assert.equal(h.startedTurns.length, 2);
+});
+
+test("session/event 必须带匹配的会话元数据，缺少元数据时不清除探测", async () => {
+  const h = createHarness({ config: { defaultTier: "ultrafast" } });
+  await h.settle();
+  h.runRequest("turn/start", {
+    threadId: "01a25bb7-1111-7222-8333-444455556666",
+    model: "codex-aeon/gpt-6.2-sol",
+    input: [{ type: "text", text: "等待中" }],
+  });
+  h.emitSessionEvent({ type: "turn/complete" }, "bbbbbbbb-1111-7222-8333-444455556666");
+  h.emitSessionEvent({ type: "turn/complete" }, "");
+  h.emitActivityError("service_tier ultrafast is not supported on your ChatGPT Pro plan");
+  await h.settle();
+  assert.equal(h.startedTurns.length, 1, "缺少会话元数据的事件不能把待处理探测清掉");
 });
 
 test("Codex 自带速度控件出现时，GPT 请求的档位以原生菜单的选择为准", async () => {
@@ -900,4 +995,116 @@ test("非法补丁记录不访问目录内容、不删除任何数据，并明�
   } finally {
     fs.rmSync(ws.tmp, { recursive: true, force: true });
   }
+});
+
+test("档位字段为 null 的目录同步时整条跳过，清理后原字段类型保持不变", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    const original = {
+      models: [{
+        slug: "auto/gpt-6.2-sol",
+        base_instructions: "x",
+        service_tiers: null,
+        additional_speed_tiers: null,
+      }],
+    };
+    fs.writeFileSync(ws.catalogPath, JSON.stringify(original));
+
+    const synced = syncRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir }) as any;
+    assert.equal(synced.ok, true);
+    assert.deepEqual(synced.patchedModels, [], "无法识别的字段不应被改写");
+    assert.deepEqual(JSON.parse(fs.readFileSync(ws.catalogPath, "utf8")), original);
+
+    const cleaned = cleanupRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir }) as any;
+    assert.equal(cleaned.ok, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(ws.catalogPath, "utf8")), original);
+    assert.equal(fs.existsSync(ws.patchRecordPath), false);
+  } finally {
+    fs.rmSync(ws.tmp, { recursive: true, force: true });
+  }
+});
+
+test("service_tiers 为 null 但 additional_speed_tiers 可识别时也整条跳过", () => {
+  const ws = createRelayWorkspace();
+  try {
+    writeRelayConfig(ws);
+    const original = {
+      models: [{ slug: "auto/gpt-6.2-sol", base_instructions: "x", service_tiers: null }],
+    };
+    fs.writeFileSync(ws.catalogPath, JSON.stringify(original));
+
+    const synced = syncRelayFastCatalog({ codexHome: ws.codexHome, dataDir: ws.dataDir }) as any;
+    assert.equal(synced.ok, true);
+    assert.deepEqual(synced.patchedModels, []);
+    assert.deepEqual(JSON.parse(fs.readFileSync(ws.catalogPath, "utf8")), original);
+  } finally {
+    fs.rmSync(ws.tmp, { recursive: true, force: true });
+  }
+});
+
+test("同一外部目录从 A.json 切到 B.json 后，后续写入 B 仍会自动同步", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-fast-watch-"));
+  const backendModule = await import(new URL("../extensions/relay-fast/backend/main.mjs", import.meta.url).href);
+  const codexHome = path.join(root, "codex-home");
+  const external = path.join(root, "external");
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.mkdirSync(external, { recursive: true });
+  const catalogPath = (name: string) => path.join(external, `${name}.json`);
+  const writeCatalog = (name: string, models: unknown[]) =>
+    fs.writeFileSync(catalogPath(name), JSON.stringify({ models }));
+  const writeConfig = (name: string) =>
+    fs.writeFileSync(
+      path.join(codexHome, "config.toml"),
+      `model_provider = "relay"\nmodel_catalog_json = ${JSON.stringify(catalogPath(name))}\n`,
+    );
+  const tierCount = (name: string) =>
+    (JSON.parse(fs.readFileSync(catalogPath(name), "utf8")).models[0].service_tiers || []).length;
+  const wait = () => new Promise((resolve) => setTimeout(resolve, 970));
+
+  let backend;
+  try {
+    writeCatalog("A", [{ slug: "gpt-6.2-sol" }]);
+    writeCatalog("B", [{ slug: "gpt-6.2-sol" }]);
+    writeConfig("A");
+    backend = (backendModule as any).default({
+      codexHome,
+      dataDir: path.join(root, "data"),
+      emit: () => {},
+    });
+    assert.equal(tierCount("A"), 2);
+    await wait();
+    writeCatalog("A", [{ slug: "gpt-6.2-sol" }]);
+    await wait();
+    assert.equal(tierCount("A"), 2, "A 被重写后应自动补回档位");
+
+    writeConfig("B");
+    await wait();
+    assert.equal(tierCount("B"), 2, "切换到 B 后应自动补齐");
+    writeCatalog("B", [{ slug: "gpt-6.2-sol" }]);
+    await wait();
+    assert.equal(tierCount("B"), 2, "切换后再次写入 B 也应自动生效");
+  } finally {
+    backend?.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("旧轮次的完成或拒绝事件不会影响正在执行的新轮次", async () => {
+  const h = createHarness({ config: { defaultTier: "ultrafast" } });
+  await h.settle();
+  const threadId = "01a25bb7-1111-7222-8333-444455556666";
+  const message = "service_tier ultrafast is only available on ChatGPT Pro coding plans";
+  const notify = (name: string, params: any) => {
+    for (const cb of h.listeners.get(name) || []) cb({ threadId, ...params });
+  };
+  h.runRequest("turn/start", { threadId, model: "codex-aeon/gpt-6.2-sol", input: [{ type: "text", text: "当前请求" }] });
+  notify("codex/turn/started", { turn: { id: "new" } });
+  notify("codex/turn/completed", { turn: { id: "old", status: "completed" } });
+  notify("codex/error", { turnId: "old", message });
+  assert.equal(h.startedTurns.length, 0);
+  notify("codex/error", { turnId: "new", message });
+  await h.settle();
+  assert.equal(h.startedTurns.length, 1);
+  assert.equal(h.startedTurns[0].input[0].text, "当前请求");
 });

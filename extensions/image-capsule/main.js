@@ -8,6 +8,10 @@
 
 const codexPlusImageCapsuleNodeKeyPrefix = "codex-plus-img:";
 const codexPlusImageCapsuleMapMarker = "[[codex-max-image-map]]";
+const codexPlusImageCapsuleMapOpening = `${codexPlusImageCapsuleMapMarker} Inline image references (\`[Image #N]\` / 图片N / 图N) in this user message map strictly to the attached images below (NOTE: Codex resets its raw \`<image name=[Image #1]>\` tag per turn, so always follow this explicit mapping instead of raw per-turn tag numbers):`;
+const codexPlusImageCapsuleMapClosing = "Always resolve every `[Image #N]`, `图片N`, or `图N` mentioned by the user to its exact mapped image above.";
+const codexPlusImageCapsuleLegacyMapOpening = `${codexPlusImageCapsuleMapMarker} Inline image references ([Image #N] / 图片N / 图N)`;
+const codexPlusImageCapsuleLegacyMapClosing = "Always resolve every [Image #N], 图片N, or 图N mentioned by the user to its exact mapped image above.";
 const codexPlusImageCapsuleStyleId = "codex-plus-image-capsule-style";
 const codexPlusImageCapsuleHiddenAttr = "data-codex-plus-image-map-hidden";
 const codexPlusImageCapsuleTileHiddenAttr = "data-codex-plus-inline-tile-hidden";
@@ -176,7 +180,7 @@ function codexPlusImageCapsuleBuildMapBlock({ currentImages = [], historyImages 
   if (!cur.length && !hist.length) return "";
 
   const lines = [
-    `${codexPlusImageCapsuleMapMarker} Inline image references (\`[Image #N]\` / 图片N / 图N) in this user message map strictly to the attached images below (NOTE: Codex resets its raw \`<image name=[Image #1]>\` tag per turn, so always follow this explicit mapping instead of raw per-turn tag numbers):`,
+    codexPlusImageCapsuleMapOpening,
   ];
   if (cur.length) {
     lines.push("Current turn attached images (exact attachment order):");
@@ -193,43 +197,175 @@ function codexPlusImageCapsuleBuildMapBlock({ currentImages = [], historyImages 
       lines.push(`- [Image #${entry.number}] = ${name}`);
     }
   }
-  lines.push("Always resolve every `[Image #N]`, `图片N`, or `图N` mentioned by the user to its exact mapped image above.");
+  lines.push(codexPlusImageCapsuleMapClosing);
   return lines.join("\n");
 }
 
-function codexPlusImageCapsuleStripMapLines(text) {
+// 只删除插件生成的完整行块。代码围栏、示例和未闭合的标记保留原文。
+function codexPlusImageCapsuleMapBlockRanges(text) {
   const src = String(text ?? "");
-  if (!src.includes(codexPlusImageCapsuleMapMarker)) return src;
-  const idx = src.indexOf(codexPlusImageCapsuleMapMarker);
-  const before = src.slice(0, idx).replace(/(?:\r?\n){1,2}$/, "");
-  const rest = src.slice(idx);
-  const endMarker = "Always resolve every `[Image #N]`, `图片N`, or `图N` mentioned by the user to its exact mapped image above.";
-  const endIdx = rest.indexOf(endMarker);
-  if (endIdx < 0) return before;
-  const after = rest.slice(endIdx + endMarker.length).replace(/^\r?\n/, "");
-  if (!before) return after;
-  if (!after) return before;
-  return `${before}\n${after}`;
+  if (!src.includes(codexPlusImageCapsuleMapMarker)) return [];
+  const ranges = [];
+  const lines = [...src.matchAll(/[^\r\n]*(?:\r\n?|\n|$)/g)];
+  const line = i => lines[i]?.[0].replace(/(?:\r\n?|\n)$/, "");
+  let fence = "";
+  for (let i = 0; i < lines.length; i++) {
+    const opening = line(i);
+    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(opening);
+    if (delimiter) {
+      if (!fence) fence = delimiter[1];
+      else if (delimiter[1].startsWith(fence) && !delimiter[2].trim()) fence = "";
+      continue;
+    }
+    if (fence || (opening !== codexPlusImageCapsuleMapOpening
+      && opening.replaceAll("`", "") !== codexPlusImageCapsuleLegacyMapOpening)) continue;
+    let j = i + 1;
+    if (line(j) === "Current turn attached images (exact attachment order):") {
+      j++;
+      let n = 0;
+      while (j < lines.length) {
+        const row = /^- Attached image (\d+) \(raw tag \[Image #\1\]\) = user's \[Image #\d+\](?: \(.*\))?$/.exec(line(j));
+        if (!row || Number(row[1]) !== n + 1) break;
+        n++;
+        j++;
+      }
+      if (!n) continue;
+    }
+    if (line(j) === "Earlier turns in this conversation:") {
+      const start = ++j;
+      while (j < lines.length && /^- \[Image #\d+\] = .+$/.test(line(j))) j++;
+      if (j === start) continue;
+    }
+    if (j === i + 1 || (line(j) !== codexPlusImageCapsuleMapClosing && line(j) !== codexPlusImageCapsuleLegacyMapClosing)) continue;
+    // 跟随一起注入的前置换行。若映射位于文首，保留后面的正文而不多出空行。
+    const start = i ? lines[i - 1].index + line(i - 1).length : 0;
+    const end = lines[j].index + (i && lines[j + 1]?.[0] ? line(j).length : lines[j][0].length);
+    ranges.push({ start, end });
+    i = j;
+  }
+  return ranges;
+}
+
+function codexPlusImageCapsuleStripMapLines(text, ranges = codexPlusImageCapsuleMapBlockRanges(text)) {
+  const src = String(text ?? "");
+  if (!ranges.length) return src;
+  let out = "";
+  let cursor = 0;
+  for (const range of ranges) {
+    out += src.slice(cursor, range.start);
+    cursor = range.end;
+  }
+  return out + src.slice(cursor);
+}
+
+function codexPlusImageCapsuleStripMapLinesAndElements(text, textElements) {
+  const src = String(text ?? "");
+  const ranges = codexPlusImageCapsuleMapBlockRanges(src);
+  if (!ranges.length) return { text: src, text_elements: textElements };
+  const byteRanges = ranges.map((range) => ({
+    start: codexPlusImageCapsuleUtf8Bytes(src.slice(0, range.start)),
+    end: codexPlusImageCapsuleUtf8Bytes(src.slice(0, range.end)),
+  }));
+  const mapOffset = (offset) => {
+    let removed = 0;
+    for (const range of byteRanges) {
+      if (offset <= range.start) break;
+      if (offset >= range.end) removed += range.end - range.start;
+      else return range.start - removed;
+    }
+    return offset - removed;
+  };
+  const nextElements = Array.isArray(textElements) ? textElements.map((element) => {
+    if (!element || typeof element !== "object" || !element.byteRange) return element;
+    const start = Number(element.byteRange.start);
+    const end = Number(element.byteRange.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return element;
+    return { ...element, byteRange: { ...element.byteRange, start: mapOffset(start), end: mapOffset(end) } };
+  }) : textElements;
+  return { text: codexPlusImageCapsuleStripMapLines(src, ranges), text_elements: nextElements };
+}
+
+function codexPlusImageCapsuleStripMapFromEditor(view) {
+  const state = view?.state;
+  const doc = state?.doc;
+  const tr = state?.tr;
+  if (!doc || typeof doc.childCount !== "number" || typeof tr?.delete !== "function") return false;
+  const blocks = [];
+  let position = 0;
+  for (let index = 0; index < doc.childCount; index += 1) {
+    const block = doc.child(index);
+    blocks.push({ block, position });
+    position += block.nodeSize;
+  }
+  let changed = false;
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const { block, position: blockPosition } = blocks[index];
+    if (!block.isTextblock || block.type?.spec?.code || typeof block.forEach !== "function") continue;
+    let text = "";
+    const positions = [];
+    let hasInlineNode = false;
+    block.forEach((child, offset) => {
+      if (!child.isText) {
+        hasInlineNode = true;
+        positions.push(blockPosition + 1 + offset);
+        text += child.type?.name === "hard_break" || child.type?.name === "hardBreak" ? "\n" : "\uFFFC";
+        return;
+      }
+      const value = String(child.textContent || "");
+      for (let charIndex = 0; charIndex < value.length; charIndex += 1) {
+        positions.push(blockPosition + 1 + offset + charIndex);
+      }
+      text += value;
+    });
+    const ranges = codexPlusImageCapsuleMapBlockRanges(text);
+    if (!ranges.length) continue;
+    const cleaned = codexPlusImageCapsuleStripMapLines(text, ranges);
+    if (!hasInlineNode && !cleaned.trim()) {
+      tr.delete(blockPosition, blockPosition + block.nodeSize);
+      changed = true;
+      continue;
+    }
+    for (let rangeIndex = ranges.length - 1; rangeIndex >= 0; rangeIndex -= 1) {
+      const range = ranges[rangeIndex];
+      const from = positions[range.start] ?? blockPosition + 1;
+      const to = range.end < positions.length ? positions[range.end] : blockPosition + block.nodeSize - 1;
+      if (to > from) {
+        tr.delete(from, to);
+        changed = true;
+      }
+    }
+  }
+  if (changed) view.dispatch(tr.setMeta("addToHistory", false));
+  return changed;
 }
 
 // Markdown may split the generated mapping into a paragraph, lists, and a closing paragraph.
 // Keep the original nodes so the host can still re-render them and disabling the extension restores display.
 function codexPlusImageCapsuleFindRenderedMap(bubble) {
   const none = { blocks: [], text: "" };
-  const closing = "Always resolve every [Image #N], 图片N, or 图N mentioned by the user to its exact mapped image above.";
   const normalize = (value) => String(value || "").replaceAll(String.fromCharCode(96), "").replace(/\s+/g, " ").trim();
-  for (const start of bubble.querySelectorAll("p, li, div")) {
+  const opening = normalize(codexPlusImageCapsuleMapOpening);
+  const currentHeading = " Current turn attached images (exact attachment order):";
+  const historyHeading = " Earlier turns in this conversation:";
+  for (const start of bubble.querySelectorAll("p, li, div, span")) {
     if (start.closest("pre, code, blockquote") || start.querySelector("p, li, div, ul, ol")) continue;
-    if (!normalize(start.textContent).startsWith(
-      codexPlusImageCapsuleMapMarker + " Inline image references",
-    )) continue;
-    const blocks = [];
-    for (let block = start; block && blocks.length < 40; block = block.nextElementSibling) {
+    const first = normalize(start.textContent);
+    const knownHeader = [opening, codexPlusImageCapsuleLegacyMapOpening].some(header =>
+      first === header || first === header + currentHeading || first === header + historyHeading);
+    if (!knownHeader) continue;
+    const blocks = [start];
+    let hasRow = false;
+    for (let block = start.nextElementSibling; block && blocks.length < 40; block = block.nextElementSibling) {
       if (block.matches("pre, blockquote")) break;
+      const body = normalize(block.textContent);
       blocks.push(block);
-      if (normalize(block.textContent).endsWith(closing)) {
-        return { blocks, text: blocks.map((node) => node.textContent || "").join("\n") };
+      if (body === codexPlusImageCapsuleLegacyMapClosing) {
+        if (hasRow) return { blocks, text: blocks.map(node => node.textContent || "").join("\n") };
+        break;
       }
+      if (body === currentHeading.trim() || body === historyHeading.trim()) continue;
+      if (!/^(?:- )?(?:Attached image \d+ \(raw tag \[Image #\d+\]\) = user's \[Image #\d+\]|\[Image #\d+\] = )/.test(body)) break;
+      hasRow = true;
     }
   }
   return none;
@@ -311,19 +447,18 @@ function codexPlusImageCapsuleSyncTurnParams(params, { poolEntries = [], history
     return { params, matchedImages: [] };
   }
 
-  let alreadyHasMap = false;
   let textNormalized = false;
   const normalizedInput = params.input.map((item) => {
     if (item?.type !== "text" || typeof item.text !== "string") return item;
-    if (item.text.includes(codexPlusImageCapsuleMapMarker)) alreadyHasMap = true;
-    if (!item.text.includes("@Image #")) return item;
-    const norm = codexPlusImageCapsuleNormalizeTextAndElements(item.text, item.text_elements);
+    const stripped = codexPlusImageCapsuleStripMapLinesAndElements(item.text, item.text_elements);
+    if (stripped.text === item.text && !item.text.includes("@Image #")) return item;
+    const normalized = codexPlusImageCapsuleNormalizeTextAndElements(stripped.text, stripped.text_elements);
     textNormalized = true;
-    return { ...item, text: norm.text, ...(item.text_elements ? { text_elements: norm.text_elements } : {}) };
+    return { ...item, text: normalized.text, ...(normalized.text_elements ? { text_elements: normalized.text_elements } : {}) };
   });
 
   const combinedText = normalizedInput
-    .filter((it) => it?.type === "text" && typeof it.text === "string" && !it.text.includes(codexPlusImageCapsuleMapMarker))
+    .filter((it) => it?.type === "text" && typeof it.text === "string")
     .map((it) => it.text)
     .join("\n");
   const refs = codexPlusImageCapsuleExtractImageNumbers(combinedText);
@@ -426,6 +561,7 @@ function codexPlusImageCapsuleSyncTurnParams(params, { poolEntries = [], history
       imagesInserted = true;
     }
     if (!codexPlusImageCapsuleIsImageInputItem(normalizedInput[i])) {
+      if (normalizedInput[i]?.type === "text" && !normalizedInput[i].text?.trim() && params.input[i]?.text?.includes(codexPlusImageCapsuleMapMarker)) continue;
       nextInput.push(normalizedInput[i]);
     }
   }
@@ -436,7 +572,7 @@ function codexPlusImageCapsuleSyncTurnParams(params, { poolEntries = [], history
   // 决定是否需要注入映射说明：
   // 只要正文中引用了 [Image #N]（包含引用本轮或较早轮次），且本轮尚未注入过映射，就注入明确的一对一映射表。
   const referencedHistory = historyList.filter((h) => refs.ordered.includes(h.number) && !matchedImages.some((m) => m.number === h.number));
-  const shouldInjectMap = !alreadyHasMap && (matchedImages.length > 0 || referencedHistory.length > 0);
+  const shouldInjectMap = matchedImages.length > 0 || referencedHistory.length > 0;
   if (shouldInjectMap) {
     const mapBody = codexPlusImageCapsuleBuildMapBlock({
       currentImages: matchedImages,
@@ -651,6 +787,8 @@ if (typeof globalThis !== "undefined") {
     codexPlusImageCapsuleExtractImageNumbers,
     codexPlusImageCapsuleBuildMapBlock,
     codexPlusImageCapsuleStripMapLines,
+    codexPlusImageCapsuleMapBlockRanges,
+    codexPlusImageCapsuleStripMapFromEditor,
     codexPlusImageCapsuleFindRenderedMap,
     codexPlusImageCapsuleMappedNumbers,
     codexPlusImageCapsuleSentTiles,
@@ -1147,21 +1285,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         const ctrl = codexPlusImageCapsuleFindComposerController(editEl);
         const view = ctrl?.view;
         if (!view) continue;
-        const { doc } = view.state;
-        let pos = doc.content.size;
-        for (let i = doc.childCount - 1; i >= 0; i--) {
-          const block = doc.child(i);
-          pos -= block.nodeSize;
-          if (!block.isTextblock) continue;
-          const txt = block.textContent || "";
-          if (txt.includes(codexPlusImageCapsuleMapMarker)) {
-            const cleaned = codexPlusImageCapsuleStripMapLines(txt);
-            if (!cleaned.trim()) {
-              view.dispatch(view.state.tr.delete(pos, pos + block.nodeSize).setMeta("addToHistory", false));
-            }
-            break;
-          }
-        }
+        codexPlusImageCapsuleStripMapFromEditor(view);
       }
 
       // 2. 隐藏已发用户气泡中的 [[codex-max-image-map]] 段落，并把 [Image #N] 渲染成胶囊
@@ -1422,9 +1546,13 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
           } else if (type === "text/html") {
             const tpl = document.createElement("template");
             tpl.innerHTML = text;
-            for (const p of tpl.content.querySelectorAll("p, div, span")) {
-              if (p.closest("pre, code, blockquote")) continue;
-              if ((p.textContent || "").trim().startsWith(codexPlusImageCapsuleMapMarker)) p.remove();
+            const map = codexPlusImageCapsuleFindRenderedMap(tpl.content);
+            for (const block of map.blocks) block.remove();
+            for (const node of tpl.content.querySelectorAll("p, div, span")) {
+              if (node.childElementCount || node.closest("pre, code, blockquote")) continue;
+              const original = node.textContent || "";
+              const cleaned = codexPlusImageCapsuleStripMapLines(original);
+              if (cleaned !== original) node.textContent = cleaned;
             }
             text = tpl.innerHTML;
           }

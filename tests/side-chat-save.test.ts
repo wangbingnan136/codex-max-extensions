@@ -389,6 +389,7 @@ test("failed naming retains the side and retries the same saved conversation", a
 
 test("successful save opens the ordinary thread and only closes an unchanged side", async () => {
   for (const changedDuringSave of [false, true]) {
+    const savedId = "22222222-2222-4222-8222-222222222222";
     let closes = 0;
     const nativeCalls: string[] = [];
     const treeCalls: any[] = [];
@@ -403,7 +404,7 @@ test("successful save opens the ordinary thread and only closes an unchanged sid
       assert.deepEqual(body.source_ref, reference);
       assert.equal(Object.hasOwn(body, "source_content"), false);
       assert.ok(JSON.stringify(body).length < 4096);
-      return { status: "ok", session_id: "saved", path: "/saved.jsonl" };
+      return { status: "ok", session_id: savedId, path: "/saved.jsonl" };
     } });
     context.document.querySelectorAll = () => [{
       getAttribute: () => "sidechat:side",
@@ -413,23 +414,24 @@ test("successful save opens the ordinary thread and only closes an unchanged sid
     // 本测试关注保存完成后的行为，按钮刷新由扫描负责。
     api.state.scanning = true;
     context.codexServiceTierDispatcherFromModule = () => ({ dispatchHostMessage: async (message: any) => {
-      assert.equal(message.path, "/local/saved");
+      assert.equal(message.path, "/local/" + savedId);
+      context.locationThreadId = () => savedId;
       if (changedDuringSave) c.turns.push({ turnId: "new-turn", status: "inProgress", items: [] });
     } });
     const manager = { requestClient: {}, getConversation: (id: string) => id === "parent" ? { id, title: "需求讨论" } : c,
       getRecentConversations: () => [], getThreadProjectAssignment: async () => null,
       setThreadTitle: async (id: string, title: string) => {
-        assert.equal(id, "saved"); assert.equal(title, "hello"); nativeCalls.push("setThreadTitle");
+        assert.equal(id, savedId); assert.equal(title, "hello"); nativeCalls.push("setThreadTitle");
       }, sendRequest: async (method: string) => {
       nativeCalls.push(method);
-      if (method === "thread/read") return { thread: { id: "saved", ephemeral: false, path: "/saved.jsonl", turns: [{ id: "t1", status: "completed", items: [{ id: "u1" }] }] } };
+      if (method === "thread/read") return { thread: { id: savedId, ephemeral: false, path: "/saved.jsonl", turns: [{ id: "t1", status: "completed", items: [{ id: "u1" }] }] } };
       return {};
     } };
     api.state.manager = new WeakRef(manager);
     api.state.entries.set("side", { source: { source_id: "parent", source_ref: reference } });
     await api.save("side");
     assert.deepEqual(nativeCalls, ["thread/resume", "thread/read", "setThreadTitle"]);
-    assert.equal(treeCalls.some(body => body.action === "link" && body.child_id === "saved" && body.parent_id === "parent"), true);
+    assert.equal(treeCalls.some(body => body.action === "link" && body.child_id === savedId && body.parent_id === "parent"), true);
     assert.equal(closes, changedDuringSave ? 0 : 1);
     assert.equal(calls.at(-1).toast[0], "已保存侧边对话「hello」");
   }
@@ -515,7 +517,7 @@ test("auto-save persists silently without closing tab and updates the same save_
   const { api, calls, context } = harness({ post: async (path, body) => {
     if (path === "/side-chat/save") {
       savePayloads.push(body);
-      return { status: "ok", session_id: body.save_id, path: "/saved.jsonl" };
+      return { status: "ok", session_id: body.save_id, path: "/saved.jsonl", sha256: "a".repeat(64) };
     }
     if (path === "/side-chat/tree") {
       treePayloads.push(body);
@@ -571,6 +573,8 @@ test("auto-save persists silently without closing tab and updates the same save_
   assert.equal(savePayloads[1].save_id, savePayloads[0].save_id);
   assert.equal(savePayloads[1].saved_at, savePayloads[0].saved_at);
   assert.equal(savePayloads[1].allow_update, true);
+  assert.equal(savePayloads[1].expected_sha256, "a".repeat(64));
+  assert.equal(savePayloads[1].require_link, true);
   assert.ok(nativeCalls.includes("thread/unsubscribe"));
   assert.equal(treePayloads.at(-1).action, "update_meta");
 });
@@ -597,6 +601,7 @@ test("opening a saved side chat reaches the desktop when the legacy dispatcher i
   const receive = (event: Pick<MessageEvent, "source" | "origin" | "data">) => {
     if (event.source === desktopWindow && event.origin === origin && event.data?.type === "navigate-to-route") {
       openedPaths.push(event.data.path);
+      context.locationThreadId = () => childId;
     }
   };
   context.MessageEvent = MessageEvent;
@@ -609,6 +614,187 @@ test("opening a saved side chat reaches the desktop when the legacy dispatcher i
 
   assert.equal(await api.openChild(childId), true);
   assert.deepEqual(openedPaths, [`/local/${childId}`]);
+});
+
+test("opening a saved side chat does not post a fallback when the legacy dispatcher succeeds", async () => {
+  const { api, context } = harness();
+  const childId = "22222222-2222-4222-8222-222222222222";
+  const dispatched: unknown[][] = [];
+  const fallback: unknown[][] = [];
+  context.codexServiceTierDispatcherFromModule = () => ({
+    dispatchHostMessage: async ({ type, path }: { type: string; path: string }) => {
+      dispatched.push([type, path]);
+      context.locationThreadId = () => childId;
+    },
+  });
+  context.window.postMessage = (...args: unknown[]) => fallback.push(args);
+
+  assert.equal(await api.openChild(childId), true);
+  assert.deepEqual(dispatched, [["navigate-to-route", `/local/${childId}`]]);
+  assert.deepEqual(fallback, []);
+});
+
+for (const failure of ["module load rejects", "legacy dispatcher throws", "legacy dispatcher rejects"]) {
+  test(`opening a saved side chat posts exactly once when the ${failure}`, async () => {
+    const { api, context } = harness();
+    const childId = "22222222-2222-4222-8222-222222222222";
+    const attempts: unknown[][] = [];
+    const error = new Error(failure);
+    context.loadOptionalCodexAppModule = async () => {
+      attempts.push(["load"]);
+      if (failure === "module load rejects") throw error;
+      return {};
+    };
+    context.codexServiceTierDispatcherFromModule = () => ({
+      dispatchHostMessage: ({ type, path }: { type: string; path: string }) => {
+        attempts.push(["dispatch", type, path]);
+        if (failure === "legacy dispatcher throws") throw error;
+        return Promise.reject(error);
+      },
+    });
+    context.window.postMessage = ({ type, path }: { type: string; path: string }, targetOrigin: string) => {
+      attempts.push(["post", type, path, targetOrigin]);
+      context.locationThreadId = () => childId;
+    };
+
+    assert.equal(await api.openChild(childId), true);
+    const route = `/local/${childId}`;
+    const expected = [["load"]];
+    if (failure !== "module load rejects") expected.push(["dispatch", "navigate-to-route", route]);
+    expected.push(["post", "navigate-to-route", route, "/"]);
+    assert.deepEqual(attempts, expected);
+  });
+}
+
+test("opening a saved side chat returns false when neither navigation channel is available", async () => {
+  const { api } = harness();
+  assert.equal(await api.openChild("22222222-2222-4222-8222-222222222222"), false);
+});
+
+test("opening a saved side chat returns false without retrying when both channels throw", async () => {
+  const { api, context } = harness();
+  const childId = "22222222-2222-4222-8222-222222222222";
+  const attempts: unknown[][] = [];
+  context.codexServiceTierDispatcherFromModule = () => ({
+    dispatchHostMessage: ({ type, path }: { type: string; path: string }) => {
+      attempts.push(["dispatch", type, path]);
+      throw new Error("legacy dispatch failed");
+    },
+  });
+  context.window.postMessage = ({ type, path }: { type: string; path: string }, targetOrigin: string) => {
+    attempts.push(["post", type, path, targetOrigin]);
+    throw new Error("postMessage failed");
+  };
+
+  assert.equal(await api.openChild(childId), false);
+  const route = `/local/${childId}`;
+  assert.deepEqual(attempts, [
+    ["dispatch", "navigate-to-route", route],
+    ["post", "navigate-to-route", route, "/"],
+  ]);
+});
+
+test("an acknowledged legacy send without a route change falls back and confirms the destination", async () => {
+  const { api, context, calls } = harness();
+  const childId = "22222222-2222-4222-8222-222222222222";
+  const attempts: string[] = [];
+  context.setTimeout = (callback: () => void) => setTimeout(callback, 0);
+  context.codexServiceTierDispatcherFromModule = () => ({
+    dispatchHostMessage: async () => { attempts.push("legacy"); },
+  });
+  context.window.postMessage = () => {
+    attempts.push("fallback");
+    context.locationThreadId = () => childId;
+  };
+
+  assert.equal(await api.openChild(childId), true);
+  assert.deepEqual(attempts, ["legacy", "fallback"]);
+  assert.deepEqual(calls, []);
+});
+
+test("opening confirms the native selection when the desktop uses an in-memory route", async () => {
+  const { api, context, calls } = harness();
+  const childId = "22222222-2222-4222-8222-222222222222";
+  const otherId = "33333333-3333-4333-8333-333333333333";
+  let selectedId = otherId;
+  let dispatches = 0;
+  let fallbacks = 0;
+  context.document.querySelector = (selector: string) =>
+    selector.includes('data-app-action-sidebar-thread-selected="true"')
+      ? { getAttribute: () => selectedId }
+      : null;
+  context.codexServiceTierDispatcherFromModule = () => ({
+    dispatchHostMessage: async ({ path }: { path: string }) => {
+      dispatches++;
+      assert.equal(path, `/local/${childId}`);
+      selectedId = childId;
+    },
+  });
+  context.window.postMessage = () => { fallbacks++; };
+
+  assert.equal(await api.openChild(childId), true);
+  assert.equal(dispatches, 1);
+  assert.equal(fallbacks, 0);
+  assert.deepEqual(calls, []);
+});
+
+test("a pending host dispatch never sends a duplicate and reports an unconfirmed open once", async () => {
+  const { api, context, calls } = harness();
+  const childId = "22222222-2222-4222-8222-222222222222";
+  let fallbackCount = 0;
+  context.setTimeout = (callback: () => void) => setTimeout(callback, 0);
+  context.codexServiceTierDispatcherFromModule = () => ({
+    dispatchHostMessage: () => new Promise(() => {}),
+  });
+  context.window.postMessage = () => { fallbackCount++; };
+
+  assert.equal(await api.openChild(childId), false);
+  assert.equal(fallbackCount, 0);
+  assert.deepEqual(calls, [{ toast: ["未能打开侧边对话，请重试"] }]);
+});
+
+test("a late failure from the previous side chat cannot send a fallback after a newer click", async () => {
+  const { api, context, calls } = harness();
+  const firstId = "22222222-2222-4222-8222-222222222222";
+  const secondId = "33333333-3333-4333-8333-333333333333";
+  let announceFirst!: () => void;
+  let rejectFirst!: (error: Error) => void;
+  const started = new Promise<void>(resolve => { announceFirst = resolve; });
+  const attemptedFallbacks: unknown[] = [];
+  context.codexServiceTierDispatcherFromModule = () => ({
+    dispatchHostMessage: ({ path }: { path: string }) => {
+      if (path.endsWith(firstId)) {
+        return new Promise<void>((_, reject) => {
+          rejectFirst = reject;
+          announceFirst();
+        });
+      }
+      context.locationThreadId = () => secondId;
+      return Promise.resolve();
+    },
+  });
+  context.window.postMessage = (message: unknown) => { attemptedFallbacks.push(message); };
+
+  const first = api.openChild(firstId);
+  await started;
+  assert.equal(await api.openChild(secondId), true);
+  rejectFirst(new Error("late failure"));
+  assert.equal(await first, false);
+  assert.deepEqual(attemptedFallbacks, []);
+  assert.deepEqual(calls, []);
+});
+
+test("a known-deleted side chat reports that it is unavailable without navigating", async () => {
+  const { api, context, calls } = harness();
+  const childId = "22222222-2222-4222-8222-222222222222";
+  let attempts = 0;
+  context.window.__codexPlusDeletedSessionRowIds = new Set([childId]);
+  context.loadOptionalCodexAppModule = async () => { attempts++; };
+  context.window.postMessage = () => { attempts++; };
+
+  assert.equal(await api.openChild(childId), false);
+  assert.equal(attempts, 0);
+  assert.deepEqual(calls, [{ toast: ["侧边对话已归档或删除，无法打开"] }]);
 });
 
 test("sidebar pocket renders nested children, falls back when parent absent, and supports fold/detach/archive/delete+undo", async () => {
@@ -719,7 +905,10 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
     },
   };
   context.codexServiceTierDispatcherFromModule = () => ({
-    dispatchHostMessage: async (msg: any) => { navigated.push(msg.path); },
+    dispatchHostMessage: async (msg: any) => {
+      navigated.push(msg.path);
+      context.locationThreadId = () => msg.path.split("/").at(-1);
+    },
   });
   context.showToast = (_msg: string, opts?: any) => { if (opts?.onUndone) undoCb = opts.onUndone; };
   context.sessionDeleteSkipsConfirm = () => true;
@@ -729,6 +918,10 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
   });
 
   // 注入树状态并渲染侧栏口袋卡片。
+  const side = conversation();
+  side.id = sideId;
+  api.state.manager.deref().getConversation = () => side;
+  api.state.entries.set(sideId, { savedSessionId: childId, lastSavedFingerprint: JSON.stringify(side.turns) });
   api.state.tree.loaded = true;
   api.state.tree.links.set(childId, {
     parentId, sideId, title: "部分数据，索引进度 49/2321",
@@ -741,6 +934,8 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
   assert.equal(parentHost.getAttribute("data-codex-side-chat-active"), "true");
   const hiddenStyle = head.children.find(c => c.id === "codex-plus-side-chat-tree-hidden-rows");
   assert.ok(hiddenStyle?.textContent.includes(childId), "父对话可见时隐藏子对话原生平级行");
+  assert.equal(childNativeRow.getAttribute("inert"), "");
+  assert.equal(parentRow.getAttribute("inert"), null);
   const pocket = parentHost.querySelector('[data-codex-plus-ext="side-chat-pocket"]');
   assert.equal(pocket?.children.length, 1);
   assert.equal(pocket?.children[0].getAttribute("data-side-chat-child-id"), childId);
@@ -748,7 +943,7 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
   assert.equal(pocket?.children[0].children[1].textContent, "部分数据，索引进度 49/2321");
   assert.equal(pocket?.children[0].children[2].textContent, "now");
 
-  // 点击子对话行：先关闭原临时 sidechat 标签，再导航到已保存会话。
+  // 点击子对话行：确认导航成功后再关闭原临时 sidechat 标签。
   pocket?.children[0].trigger("click");
   await new Promise(r => setImmediate(r));
   assert.equal(closedTabs, 1);
@@ -766,6 +961,7 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
   sidebarRows = [childNativeRow];
   api.refreshTree();
   assert.equal(head.children.find(c => c.id === "codex-plus-side-chat-tree-hidden-rows"), undefined);
+  assert.equal(childNativeRow.getAttribute("inert"), null);
   sidebarRows = [parentRow, childNativeRow];
   api.refreshTree();
   assert.ok(head.children.find(c => c.id === "codex-plus-side-chat-tree-hidden-rows"));
@@ -809,7 +1005,7 @@ test("清单声明 native 权限与删除路由、自带后台，并登记侧聊
     routes: ["/delete"],
   });
   assert.deepEqual(manifest.backend, { script: "backend/main.mjs" });
-  assert.equal(manifest.version, "1.1.1");
+  assert.equal(manifest.version, "1.1.2");
   const h = harness();
   assert.deepEqual(h.registrations, [
     '[data-codex-plus-ext="side-chat-save"]',
@@ -909,4 +1105,136 @@ test("侧聊保存挂在公开的 codex/exchange 中间件上，总开关关掉�
   assert.equal(clickListeners.length, 0, "文档监听撤掉");
   assert.equal(h.api.state.timers.size, 0, "自动保存计时器清空");
   assert.equal(unsubscribed, 1, "轮次订阅释放");
+});
+
+const savedChild = "22222222-2222-4222-8222-222222222222";
+const otherChild = "33333333-3333-4333-8333-333333333333";
+function linkedSide() {
+  const h = harness();
+  const { api, context } = h;
+  const c = conversation();
+  const entry = { savedSessionId: savedChild, lastSavedFingerprint: JSON.stringify(c.turns), busy: false };
+  const link = { parentId: otherChild, sideId: c.id, archived: false, detached: false };
+  api.state.tree.links.set(savedChild, link);
+  api.state.entries.set(c.id, entry);
+  api.state.scanning = true;
+  const manager = { requestClient: {}, getConversation: () => c };
+  api.state.manager = new WeakRef(manager);
+  let closed = 0;
+  context.document.querySelectorAll = (s: string) => s.startsWith("[data-tab-id") ? [{
+    getAttribute: () => "sidechat:side", querySelector: () => ({}),
+    querySelectorAll: () => [{ getAttribute: () => "Close tab", click: () => { closed++; } }],
+  }] : [];
+  context.codexServiceTierDispatcherFromModule = () => ({
+    dispatchHostMessage: async () => { context.locationThreadId = () => savedChild; },
+  });
+  return { ...h, c, link, entry, manager, closed: () => closed };
+}
+
+test("sidebar confirms a clean idle original before closing it", async () => {
+  for (const mode of ["dirty", "running", "busy", "unknown", "clean"]) {
+    const h = linkedSide();
+    if (mode === "busy") h.entry.busy = true;
+    if (mode === "unknown") h.api.state.entries.clear();
+    if (mode === "dirty" || mode === "running") {
+      h.c.turns.push({ turnId: "new", items: [], status: mode === "dirty" ? "completed" : "inProgress" });
+    }
+    assert.equal(await h.api.openChild(savedChild), true);
+    assert.equal(h.closed(), mode === "clean" ? 1 : 0, mode);
+    h.dispose();
+  }
+});
+
+test("manual open with no confirmed route and pending navigations interrupted by a different chat or disposal keep the tab", async () => {
+  for (const mode of ["manual", "switch", "archived", "detached", "rebound", "disabled", "disposed"]) {
+    const h = linkedSide();
+    let fallback = 0;
+    let start!: () => void;
+    const dispatch = new Promise<void>(resolve => { start = resolve; });
+    h.context.codexServiceTierDispatcherFromModule = () => ({
+      dispatchHostMessage: () => { start(); return mode === "manual" ? undefined : new Promise(() => {}); },
+    });
+    if (mode === "manual") h.context.setTimeout = (fn: any) => setTimeout(fn, 0);
+    else h.context.window.postMessage = () => { fallback++; };
+    const open = mode === "manual" ? h.api.save("side") : h.api.openChild(savedChild);
+    await dispatch;
+    if (mode === "disabled") setEnabled(h, false);
+    if (mode === "disposed") h.dispose();
+    if (mode === "switch") h.context.locationThreadId = () => otherChild;
+    if (["archived", "detached", "rebound"].includes(mode)) {
+      if (mode === "rebound") h.link.sideId = "other";
+      else h.link[mode] = true;
+      h.context.locationThreadId = () => savedChild;
+    }
+    assert.equal(await open, false, mode);
+    assert.equal(fallback, 0, mode);
+    assert.equal(h.closed(), 0, mode);
+    h.dispose();
+  }
+});
+
+test("a real 520ms dispatch does not send a second navigation; a missing module can fall back", async () => {
+  for (const pending of ["module", "dispatch"]) {
+    const h = linkedSide();
+    let fallback = 0;
+    h.context.window.postMessage = () => { fallback++; h.context.locationThreadId = () => savedChild; };
+    if (pending === "module") h.context.loadOptionalCodexAppModule = () => new Promise(() => {});
+    else h.context.codexServiceTierDispatcherFromModule = () => ({
+      async dispatchHostMessage() {
+        await new Promise(resolve => setTimeout(resolve, 520));
+        h.context.locationThreadId = () => savedChild;
+      },
+    });
+    assert.equal(await h.api.openChild(savedChild), true);
+    assert.equal(fallback, pending === "module" ? 1 : 0);
+    assert.equal(h.closed(), 1);
+    h.dispose();
+  }
+});
+
+test("resume timeout, external divergence and detachment all permit saving a later turn safely", async () => {
+  const c = conversation();
+  const writes: any[] = [], links: any[] = [];
+  const h = harness({ post: async (route, body) => {
+    if (route === "/side-chat/tree") { links.push(body); return { status: "ok" }; }
+    writes.push(body);
+    if (writes.length === 3) return { status: "conflict" };
+    return { status: "ok", session_id: body.save_id, path: "/saved", sha256: "f".repeat(64) };
+  } });
+  const ids = [savedChild, otherChild, "44444444-4444-4444-8444-444444444444"];
+  h.context.crypto.randomUUID = () => ids.shift();
+  let resumes = 0;
+  const manager = {
+    requestClient: {}, getConversation: () => c, getThreadProjectAssignment: async () => null,
+    setThreadTitle: async () => {}, sendRequest: async (method: string, args: any) => {
+      if (method === "thread/resume" && ++resumes === 1) throw Error("resume timeout");
+      if (method === "thread/read") return { thread: {
+        id: args.threadId, path: "/saved", ephemeral: false, turns: c.turns.map(t => ({ ...t, id: t.turnId })),
+      } };
+      return {};
+    },
+  };
+  h.api.state.manager = new WeakRef(manager);
+  h.api.state.entries.set("side", { source: { source_id: "parent", content: "fixed" } });
+  const save = () => h.api.save("side", { mode: "auto" });
+  const append = () => c.turns.push({ turnId: "t" + (1 + c.turns.length), status: "completed", items: [] });
+  assert.equal(await save(), false);
+  append();
+  assert.equal(await save(), true);
+  assert.equal(writes[1].expected_sha256, "f".repeat(64));
+  assert.equal(writes[1].save_id, savedChild);
+  assert.equal(links.at(-1).action, "link");
+  append();
+  assert.equal(await save(), true);
+  assert.equal(writes[2].save_id, savedChild);
+  assert.equal(writes[3].save_id, otherChild);
+  assert.equal(writes[3].allow_update, undefined);
+  assert.equal(await h.api.detach(otherChild), true);
+  await save();
+  assert.equal(writes.length, 4);
+  append();
+  assert.equal(await save(), true);
+  assert.notEqual(writes[4].save_id, otherChild);
+  assert.equal(writes[4].allow_update, undefined);
+  h.dispose();
 });

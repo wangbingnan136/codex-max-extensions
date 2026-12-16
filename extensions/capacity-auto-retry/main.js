@@ -9,6 +9,12 @@ const capacityAutoRetryDefaultMaxAttempts = 15;
 const capacityAutoRetryMaxAttemptsCeiling = 200;
 const capacityAutoRetryCountdownPattern = /(?:\d+\s*(?:秒|s|S)\s*后\s*(?:重试|再试)|Retry\s+in\s+\d+\s*s)/;
 const capacityAutoRetryLabelPattern = /^(?:重试|再试一次|重新尝试|Retry|Try again)$/;
+const capacityAutoRetryErrorPattern = /(?:selected\s+model\s+is\s+at\s+capacity|模型容量不足|模型已满|当前模型.{0,12}(?:容量不足|负载过高|繁忙)|model.{0,40}at capacity)/i;
+const capacityAutoRetrySessionAttributes = [
+  "data-above-composer-conversation-id",
+  "data-conversation-id",
+  "data-thread-id",
+];
 
 codexPlus.extension((ctx) => {
   const state = {
@@ -56,23 +62,48 @@ codexPlus.extension((ctx) => {
     return Math.max(capacityAutoRetryMinIntervalMs, intervalSeconds() * 1000);
   }
 
+  function visibleElement(node) {
+    if (!node?.isConnected || node.hidden || node.getAttribute("aria-hidden") === "true") return false;
+    const box = node.getBoundingClientRect?.();
+    if (!box) return true;
+    return box.width > 0 && box.height > 0;
+  }
+
+  function bannerSessionId(aside) {
+    const marker = aside.closest(capacityAutoRetrySessionAttributes.map((name) => `[${name}]`).join(","));
+    if (!marker) return "";
+    for (const name of capacityAutoRetrySessionAttributes) {
+      const value = marker.getAttribute(name);
+      if (value) return value.trim().replace(/^local:/i, "");
+    }
+    return "";
+  }
+
   function findBanner() {
     const roots = [];
     const main = document.querySelector("main");
     if (main) roots.push(main);
     roots.push(document.body);
+    const sessionId = String(ctx.currentSessionId?.() || "").trim().replace(/^local:/i, "");
+    if (!sessionId) return null;
+    let latest = null;
     for (const root of roots) {
       if (!root) continue;
       const asides = root.querySelectorAll("aside");
       for (let index = asides.length - 1; index >= 0; index -= 1) {
         const aside = asides[index];
         if (aside.closest?.('[role="dialog"], [role="menu"], [aria-modal="true"]')) continue;
-        const button = Array.from(aside.querySelectorAll("button"))
-          .find((node) => capacityAutoRetryLabelPattern.test((node.textContent || "").trim()));
-        if (button) return { aside, button };
+        if (!visibleElement(aside)) continue;
+        if (bannerSessionId(aside) !== sessionId) continue;
+        latest = aside;
+        break;
       }
+      if (latest) break;
     }
-    return null;
+    if (!latest || !capacityAutoRetryErrorPattern.test(latest.textContent || "")) return null;
+    const button = Array.from(latest.querySelectorAll("button"))
+      .find((node) => visibleElement(node) && capacityAutoRetryLabelPattern.test((node.textContent || "").trim()));
+    return button ? { aside: latest, button } : null;
   }
 
   function nativeCountdownRunning(aside) {

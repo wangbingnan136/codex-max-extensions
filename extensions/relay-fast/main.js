@@ -5,7 +5,6 @@ const RELAY_FAST_STYLE_ID = "codex-plus-ext-relay-fast-style";
 const RELAY_FAST_STORAGE_TIER = "desiredTier";
 const RELAY_FAST_STORAGE_MANUAL = "manualOverride";
 const RELAY_FAST_STORAGE_DOWNGRADED = "downgradedScopes";
-const RELAY_FAST_STORAGE_VERIFIED = "verifiedScopes";
 const RELAY_FAST_STORAGE_RELAY_STATE = "lastRelayState";
 
 const RELAY_FAST_BOLT_SVG =
@@ -26,7 +25,8 @@ codexPlus.extension({
       : { isRelay: true, modelProvider: "", model: "" };
     const threadModels = new Map();
     const injectedThreads = new Set();
-    let pendingProbe = null;
+    // 每个会话各自保存待处理的 Ultra 探测，别的会话发消息或结束都不会清掉它。
+    const pendingProbes = new Map();
     // Codex 自己画了速度控件时，档位以用户在原生菜单里的选择为准，拓展不再改写。
     let nativeSpeedVisible = false;
 
@@ -37,12 +37,6 @@ codexPlus.extension({
       "fast",
     );
     let downgradedScopes = cleanDowngrades(ctx.storage.get(RELAY_FAST_STORAGE_DOWNGRADED, {}));
-    const verifiedScopes = new Set(
-      Array.isArray(ctx.storage.get(RELAY_FAST_STORAGE_VERIFIED, []))
-        ? ctx.storage.get(RELAY_FAST_STORAGE_VERIFIED, [])
-        : [],
-    );
-
     function cleanDowngrades(raw) {
       const next = {};
       if (!raw || typeof raw !== "object") return next;
@@ -55,12 +49,6 @@ codexPlus.extension({
     function saveDowngradedScopes() {
       downgradedScopes = cleanDowngrades(downgradedScopes);
       ctx.storage.set(RELAY_FAST_STORAGE_DOWNGRADED, downgradedScopes);
-    }
-
-    function markScopeVerified(scopeKey) {
-      if (!scopeKey || verifiedScopes.has(scopeKey)) return;
-      verifiedScopes.add(scopeKey);
-      ctx.storage.set(RELAY_FAST_STORAGE_VERIFIED, [...verifiedScopes].slice(-64));
     }
 
     function bareSessionId(rawId) {
@@ -140,6 +128,18 @@ codexPlus.extension({
         if (oldest === undefined) break;
         threadModels.delete(oldest);
       }
+    }
+
+    function clearPendingProbe(threadId) {
+      const id = bareSessionId(threadId);
+      if (id) pendingProbes.delete(id);
+    }
+
+    /** 重发只能改档位，模型、推理强度、输出约束等原样带回。 */
+    function relayFastRetryOptions(params) {
+      const { threadId, conversationId, input, serviceTier, serviceTierForTurn, ...options } = params;
+      if (serviceTierForTurn != null) options.serviceTierForTurn = "priority";
+      return structuredClone(options);
     }
 
     ctx.effect(() => {
@@ -360,7 +360,7 @@ codexPlus.extension({
       const wasInjected = threadId ? injectedThreads.has(threadId) : false;
 
       if (!isGpt) {
-        pendingProbe = null;
+        clearPendingProbe(threadId);
         if (!wasInjected) return next(value);
         if (threadId) injectedThreads.delete(threadId);
         const cleared = relayFastApplyToTurnParams(params, "off", true, false);
@@ -368,7 +368,7 @@ codexPlus.extension({
       }
 
       if (nativeSpeedVisible) {
-        pendingProbe = null;
+        clearPendingProbe(threadId);
         if (threadId) injectedThreads.delete(threadId);
         return next(value);
       }
@@ -388,63 +388,60 @@ codexPlus.extension({
         else injectedThreads.delete(threadId);
       }
 
-      if (method === "turn/start" && effectiveTier === "ultrafast" && Array.isArray(params.input) && params.input.length > 0) {
+      if (method === "turn/start") clearPendingProbe(threadId);
+      if (threadId && method === "turn/start" && effectiveTier === "ultrafast" && Array.isArray(params.input) && params.input.length > 0) {
         const cleanInput = relayFastCleanInputForRetry(params.input);
         if (cleanInput.length > 0) {
-          pendingProbe = {
+          pendingProbes.set(threadId, {
             threadId,
-            model,
+            turnId: params.turnId || "",
             scopeKey,
             input: cleanInput,
-            effort: params.effort ?? undefined,
-            collaborationMode: params.collaborationMode ? structuredClone(params.collaborationMode) : undefined,
+            // 重发只降档，其余参数（含 outputSchema）原样带回。
+            options: relayFastRetryOptions({ ...params, model }),
             sentAt: Date.now(),
-            retried: false,
-          };
+          });
+          if (pendingProbes.size > 64) {
+            const oldest = pendingProbes.keys().next().value;
+            if (oldest !== undefined) pendingProbes.delete(oldest);
+          }
         }
-      } else if (method === "turn/start") {
-        pendingProbe = null;
       }
 
       return applied.params === params ? next(value) : next({ ...value, params: applied.params });
     });
 
-    async function handlePotentialUltrafastRejection(errorText, hintThreadId = "") {
+    function matchingProbe(threadId, turnId) {
+      const id = bareSessionId(threadId);
+      const probe = pendingProbes.get(id);
+      if (!probe || (turnId && probe.turnId && turnId !== probe.turnId)) return null;
+      if (Date.now() - probe.sentAt <= 120_000) return probe;
+      pendingProbes.delete(id);
+      return null;
+    }
+
+    ctx.on("codex/turn/started", (params) => {
+      const probe = matchingProbe(params?.threadId, params?.turn?.id);
+      if (probe && !probe.turnId) probe.turnId = params?.turn?.id || "";
+    });
+
+    async function handlePotentialUltrafastRejection(errorText, threadId, turnId) {
       if (runtimeConfig.autoDowngradeToFast === false) return;
-      if (!pendingProbe || pendingProbe.retried) return;
-      if (Date.now() - pendingProbe.sentAt > 120_000) {
-        pendingProbe = null;
-        return;
-      }
-      // 别的对话里的报错不能消费这一轮的探测，否则会把这轮的输入重发进当前打开的对话。
-      const hint = bareSessionId(hintThreadId);
-      if (hint && pendingProbe.threadId && hint !== pendingProbe.threadId) return;
-      const isVerified = verifiedScopes.has(pendingProbe.scopeKey);
-      if (!relayFastIsUnsupportedError(errorText, isVerified)) return;
-
-      const probe = pendingProbe;
-      probe.retried = true;
-      pendingProbe = null;
-
+      const probe = matchingProbe(threadId, turnId);
+      if (!probe || !relayFastIsUnsupportedError(errorText)) return;
+      pendingProbes.delete(probe.threadId);
       downgradedScopes[probe.scopeKey] = Date.now();
       saveDowngradedScopes();
       slotHandle.refresh();
 
-      const targetThreadId = bareSessionId(probe.threadId || hintThreadId || ctx.currentSessionId());
-      if (!targetThreadId || !ctx.sessions?.startTurn) {
+      if (!probe.threadId || !ctx.sessions?.startTurn) {
         ctx.toast("当前套餐不支持 Ultrafast，已自动降级为 Fast 加速（请重发上一条消息）", { type: "warn" });
         return;
       }
 
-      ctx.toast("当前套餐不支持 Ultrafast，已自动降级为 Fast 加速并重发", { type: "info" });
       try {
-        const options = {
-          serviceTier: "priority",
-          ...(probe.model ? { model: probe.model } : {}),
-          ...(probe.effort != null ? { effort: probe.effort } : {}),
-          ...(probe.collaborationMode ? { collaborationMode: probe.collaborationMode } : {}),
-        };
-        await ctx.sessions.startTurn(targetThreadId, probe.input, options);
+        await ctx.sessions.startTurn(probe.threadId, probe.input, { serviceTier: "priority", ...probe.options });
+        ctx.toast("当前套餐不支持 Ultrafast，已自动降级为 Fast 加速并重发", { type: "info" });
       } catch (retryError) {
         ctx.toast(`自动以 Fast 模式重发失败：${String(retryError?.message || retryError)}`, { type: "warn" });
       }
@@ -455,7 +452,7 @@ codexPlus.extension({
       slot: "activity.after",
       render({ kind, itemIds, text }) {
         if (kind !== "error" || !text) return;
-        const key = Array.isArray(itemIds) && itemIds.length ? itemIds.join(",") : text;
+        const key = ctx.currentSessionId() + ":" + (Array.isArray(itemIds) && itemIds.length ? itemIds.join(",") : text);
         if (seenErrorItems.has(key)) return;
         seenErrorItems.add(key);
         while (seenErrorItems.size > 64) {
@@ -469,28 +466,22 @@ codexPlus.extension({
 
     ctx.on("codex/error", (params) => {
       const msg = params?.error?.message || params?.message || "";
-      if (msg) void handlePotentialUltrafastRejection(msg, params?.threadId || "");
+      if (msg) void handlePotentialUltrafastRejection(msg, params?.threadId, params?.turnId);
     });
 
     ctx.on("codex/turn/completed", (params) => {
-      const status = String(params?.turn?.status || "");
-      if (status === "failed") {
-        const msg = params?.turn?.error?.message || "";
-        if (msg) void handlePotentialUltrafastRejection(msg, params?.threadId || "");
-        return;
+      const probe = matchingProbe(params?.threadId, params?.turn?.id);
+      if (!probe) return;
+      if (params?.turn?.status === "failed") {
+        void handlePotentialUltrafastRejection(params.turn.error?.message, probe.threadId, params.turn.id);
       }
-      if (pendingProbe && !pendingProbe.retried) {
-        markScopeVerified(pendingProbe.scopeKey);
-        pendingProbe = null;
-      }
+      pendingProbes.delete(probe.threadId);
     });
 
-    ctx.on("session/event", (event) => {
-      if (!pendingProbe || pendingProbe.retried) return;
-      if (event?.type === "assistant/message" || event?.type === "turn/complete") {
-        markScopeVerified(pendingProbe.scopeKey);
-        pendingProbe = null;
-      }
+    ctx.on("session/event", (event, meta) => {
+      if (event?.type !== "assistant/message" && event?.type !== "turn/complete") return;
+      const probe = matchingProbe(meta?.sessionId || event.sessionId, event.turnId || meta?.turnId);
+      if (probe) pendingProbes.delete(probe.threadId);
     });
 
     ctx.onConfigUpdate((next) => {

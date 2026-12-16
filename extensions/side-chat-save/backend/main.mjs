@@ -319,9 +319,14 @@ function writeTemporary(directory, content) {
     fd = fs.openSync(temporary, "wx");
     fs.writeFileSync(fd, content);
     fs.fsyncSync(fd);
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+  } catch (error) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+      try { fs.unlinkSync(temporary); } catch {}
+    }
+    throw error;
   }
+  fs.closeSync(fd);
   return temporary;
 }
 
@@ -349,36 +354,31 @@ function writeRollout(directory, filename, content) {
   return target;
 }
 
-function replaceFile(temporary, target) {
-  try {
-    fs.renameSync(temporary, target);
-  } catch (error) {
-    if (!fs.existsSync(target)) throw error;
-    fs.unlinkSync(target);
-    fs.renameSync(temporary, target);
-  }
-}
-
-function writeRolloutReplacing(directory, filename, content) {
-  try {
-    fs.mkdirSync(directory, { recursive: true });
-  } catch {
-    throw new Error("创建会话目录失败");
-  }
+function writeRolloutReplacing(directory, filename, content, contentHash, expectedHash) {
+  if (!/^[0-9a-f]{64}$/.test(expectedHash || "")) return null;
   const target = path.join(directory, filename);
-  if (fs.existsSync(target) && fs.readFileSync(target, "utf8") === content) return target;
+  if (!fs.existsSync(target)) return null;
   const temporary = writeTemporary(directory, content);
   try {
-    replaceFile(temporary, target);
-  } catch {
-    throw new Error("更新会话文件失败");
+    // 先写临时文件，最后一刻再核对目标。独立续聊、归档和删除都不能被旧副本覆盖。
+    const before = fs.lstatSync(target, { bigint: true });
+    if (!before.isFile()) return null;
+    const current = sha256(fs.readFileSync(target));
+    const after = fs.lstatSync(target, { bigint: true });
+    if (before.ino !== after.ino || before.size !== after.size || before.ctimeNs !== after.ctimeNs) return null;
+    if (current === contentHash) return target;
+    if (current !== expectedHash) return null;
+    fs.renameSync(temporary, target);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw new Error("更新会话文件失败，原文件已保留");
   } finally {
     try { fs.unlinkSync(temporary); } catch {}
   }
   return target;
 }
 
-function save(home, payload) {
+function save(home, stateDir, payload) {
   localOnly(payload);
   const sourceId = uuid(payload, "source_id");
   const sideId = uuid(payload, "side_id");
@@ -454,10 +454,18 @@ function save(home, payload) {
   // 原生分页列表只扫描日期目录和标准 rollout 文件名。
   const directory = path.join(home, "sessions", filenameTime.slice(0, 4), filenameTime.slice(5, 7), filenameTime.slice(8, 10));
   const filename = `rollout-${filenameTime}-${saveId}.jsonl`;
+  const contentHash = sha256(content);
+  const conflict = { status: "conflict", message: "已保存的会话发生变化，请另存副本" };
+  if (payload.allow_update === true) {
+    const link = readTree(stateDir).links.get(saveId);
+    if ((!link && payload.require_link === true) || (link && (link.detached || link.archived
+      || link.parent_id !== sourceId || link.side_id !== sideId))) return conflict;
+  }
   const written = payload.allow_update === true
-    ? writeRolloutReplacing(directory, filename, content)
+    ? writeRolloutReplacing(directory, filename, content, contentHash, payload.expected_sha256)
     : writeRollout(directory, filename, content);
-  return { status: "ok", session_id: saveId, path: written, turn_count: turns.length };
+  if (!written) return conflict;
+  return { status: "ok", session_id: saveId, path: written, turn_count: turns.length, sha256: contentHash };
 }
 
 function defaultTree() {
@@ -545,17 +553,16 @@ function readTree(stateDir) {
   let raw;
   try {
     raw = fs.readFileSync(path.join(stateDir, SIDE_CHAT_TREE_FILE), "utf8");
-  } catch {
-    return defaultTree();
+  } catch (error) {
+    if (error.code === "ENOENT") return defaultTree();
+    throw new Error("读取侧边对话账本失败，已保留原文件");
   }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return defaultTree();
-  }
-  const tree = parseTree(parsed);
-  return tree ? sanitizeTree(tree) : defaultTree();
+  let tree;
+  try { tree = parseTree(JSON.parse(raw)); } catch {}
+  if (!tree || tree.version !== 1) throw new Error("侧边对话账本格式不正确，已保留原文件");
+  const sanitized = sanitizeTree(tree);
+  if (sanitized.links.size !== tree.links.size) throw new Error("侧边对话账本含无效关联，已保留原文件");
+  return sanitized;
 }
 
 function linkToJson(link) {
@@ -603,7 +610,7 @@ function writeTree(stateDir, tree) {
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
-    replaceFile(temporary, target);
+    fs.renameSync(temporary, target);
   } catch {
     throw new Error("保存侧边对话账本失败");
   } finally {
@@ -755,7 +762,7 @@ export default function createSideChatBackend({ config, dataDir, emit, codexHome
       return sourceSnapshot(home, params ?? {});
     },
     save(params) {
-      return save(home, params ?? {});
+      return save(home, stateDir, params ?? {});
     },
     tree(params) {
       return treeRoute(stateDir, params ?? {});

@@ -232,6 +232,13 @@ export function patchCatalogPayload(payload, { modelPattern, extraModelSlug = ""
     // 刚整条新增的模型由 createdDigest 整体认领，档位不再单独记账，否则记录会混成读不回的形状。
     const record = slug === addedSlug ? undefined : onAddition;
     let entryChanged = false;
+    // 任一档位字段存在但不是数组（如 null）时属于无法识别的输入，整个模型跳过并保留原值。
+    if (
+      (entry.service_tiers !== undefined && !Array.isArray(entry.service_tiers)) ||
+      (entry.additional_speed_tiers !== undefined && !Array.isArray(entry.additional_speed_tiers))
+    ) {
+      continue;
+    }
     const tiers = Array.isArray(entry.service_tiers) ? [...entry.service_tiers] : [];
     const hasTier = (id) => tiers.some((tier) => tierId(tier) === id);
 

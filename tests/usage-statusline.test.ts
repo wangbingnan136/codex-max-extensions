@@ -1225,6 +1225,78 @@ test("自动压缩按当前聊天的非零 token 数触发，等待空闲，越�
   assert.deepEqual(calls, ["a", "a"]);
 });
 
+for (const scenario of [
+  { name: "明确失败", timeout: false },
+  { name: "结果未知", timeout: true },
+]) {
+  test(`自动压缩${scenario.name}后不自动重试，提示可在缓存热度里手动重试`, async () => {
+    let prefs: any = { threshold: 120000, triggered: false };
+    const calls: string[] = [];
+    const toasts: Array<{ message: string; options: any }> = [];
+    const state = { compacting: false };
+    const check = new Function("codexPlusUsageHost", "codexPlusUsageState", "codexPlusUsageText",
+      declaration("codexPlusUsageMaybeCompact") + ";return codexPlusUsageMaybeCompact;")(
+      {
+        autoPrefs: () => prefs,
+        saveAutoPrefs: (_id: string, value: any) => { prefs = value; },
+        compact: async (id: string) => {
+          calls.push(id);
+          throw Object.assign(new Error(scenario.timeout ? "request timed out" : "compaction failed"), {
+            name: scenario.timeout ? "TimeoutError" : "Error",
+          });
+        },
+        toast: (message: string, options: any) => toasts.push({ message, options }),
+      }, state, () => ({ auto: "自动压缩", compact: "趁热压缩上下文" }),
+    );
+
+    await check("thread-a", 120001, true);
+    await check("thread-a", 130000, true);
+    await check("thread-a", 140000, true);
+    assert.deepEqual(calls, ["thread-a"]);
+    assert.equal(prefs.triggered, true);
+    assert.equal(prefs.lastAttemptStatus, scenario.timeout ? "unknown" : "failed");
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0].message, /手动重试/);
+    assert.equal(toasts[0].options.type, "error");
+
+    await check("thread-a", 20000, true);
+    assert.equal(prefs.triggered, false);
+    assert.equal(prefs.lastAttemptStatus, undefined, "回落后清掉失败状态");
+  });
+}
+
+test("手动压缩成功会重置自动压缩失败状态，结果未知时保留手动重试提示", async () => {
+  for (const manualOutcome of ["success", "unknown"]) {
+    let prefs: any = { threshold: 120000, triggered: true, lastAttemptStatus: "failed" };
+    const toasts: string[] = [];
+    const update = () => {};
+    const manual = new Function("codexPlusUsageState", "codexPlusUsageHost", "codexPlusUsageReadHeatConfig",
+      "codexPlusUsageSnapshot", "codexPlusUsageCacheHeat", "codexPlusUsageUpdatePopoverLive",
+      "codexPlusUsageClosePopover", declaration("codexPlusUsageCompact") + ";return codexPlusUsageCompact;")(
+      { threadId: "thread-a", compacting: false, cache: new Map() },
+      {
+        ask: async () => ({ value: "compact" }),
+        compact: async () => {
+          if (manualOutcome === "unknown") {
+            throw Object.assign(new Error("request timed out"), { name: "TimeoutError" });
+          }
+        },
+        autoPrefs: () => prefs,
+        saveAutoPrefs: (_id: string, value: any) => { prefs = value; },
+        toast: (message: string) => toasts.push(message),
+      },
+      () => ({ cacheTtlMinutes: 15, warmRemainPercent: 33 }),
+      () => null, () => null, update, () => {},
+    );
+
+    await manual();
+    assert.equal(prefs.lastAttemptStatus, manualOutcome === "success" ? "succeeded" : "unknown");
+    assert.equal(prefs.triggered, true);
+    assert.equal(toasts.length, 1);
+    if (manualOutcome === "unknown") assert.match(toasts[0], /手动重试/);
+  }
+});
+
 test("阈值设置拒绝非法值，保存到打开设置的聊天，填 0 关闭", async () => {
   const state = { threadId: "thread-a", running: true };
   let answer: { value: string; text: string } | null = null;

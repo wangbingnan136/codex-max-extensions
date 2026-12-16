@@ -78,29 +78,24 @@ function relayFastResolveEffectiveTier({ desiredTier, downgradedMap, scopeKey, a
   return { effectiveTier: desired, downgraded: false };
 }
 
-function relayFastIsUnsupportedError(errorText, isVerifiedUltrafast = false) {
+/**
+ * 只认明确的档位 / 套餐拒绝证据。
+ * 不能因为上游返回 400 / 422 就当成套餐限制：同一条 400 也可能来自 invalid output schema
+ * 之类的请求错误，误判会让拓展把用户的输入再发一遍。
+ */
+function relayFastIsUnsupportedError(errorText) {
   const text = String(errorText || "").trim();
   if (!text) return false;
 
+  const hasTierTerm = /(?:ultrafast|ultra\s*fast|service[_ -]?tier|speed[_ -]?tier)/i.test(text);
+  const hasRejectionTerm =
+    /(?:not\s+support|unsupported|not\s+available|unavailable|not\s+eligible|ineligible|not\s+allowed|not\s+enabled|requires?|only\s+available|不支持|不可用|未开放|仅对|仅限)/i.test(text);
+  // 套餐也可能拒绝其他能力，不能只凭套餐名称重发。
+  if (!hasTierTerm || !hasRejectionTerm) return false;
+
   const nonTierFailure =
     /(?:rate[_ -]?limit|too many requests|\b429\b|at capacity|server[_ -]?overloaded|overloaded|insufficient[_ -]?quota|quota[_ -]?exceeded|billing|context[_ -]?length|maximum context|max[_ -]?tokens|image[_ -]?url|unauthorized|invalid[_ -]?api[_ -]?key|\b401\b|econnrefused|etimedout|enotfound|network error|socket hang up|stream was interrupted|turn[_ -]?aborted|余额不足|额度不足|上下文超长)/i;
-  if (nonTierFailure.test(text)) return false;
-
-  if (/(?:ultrafast|service[_ -]?tier|speed[_ -]?tier)/i.test(text)) {
-    return true;
-  }
-
-  const planRejected =
-    /(?:plan|subscription|entitlement|pro\s*(?:100|200)?|coding\s+plan|套餐|订阅|等级)[^.\n]{0,90}(?:not\s+support|unsupported|not\s+available|unavailable|not\s+eligible|ineligible|require|only\s+available|不支持|不可用|未开放|仅对|仅限)/i.test(text) ||
-    /(?:not\s+support|unsupported|not\s+available|unavailable|not\s+eligible|requires?)[^.\n]{0,60}(?:plan|pro\b|tier|套餐)/i.test(text);
-  if (planRejected) return true;
-
-  if (!isVerifiedUltrafast) {
-    if (/(?:\b(?:http|status(?:\s+code)?)\s*[:=]?\s*(?:400|422)\b|"detail"\s*:\s*"bad request"|\binvalid_request_error\b|^bad request$)/i.test(text)) {
-      return true;
-    }
-  }
-  return false;
+  return !nonTierFailure.test(text);
 }
 
 /**
@@ -137,7 +132,7 @@ function relayFastCleanInputForRetry(input) {
   return input
     .filter((item) => {
       if (!item || typeof item !== "object") return false;
-      if (item.type === "text" && typeof item.text === "string" && item.text.includes(RELAY_FAST_REPLY_SUGGESTION_MARKER)) {
+      if (item.type === "text" && typeof item.text === "string" && item.text.trimStart().startsWith(RELAY_FAST_REPLY_SUGGESTION_MARKER)) {
         return false;
       }
       return true;

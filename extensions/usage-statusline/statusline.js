@@ -1434,6 +1434,8 @@
     const contextTokens = Number(snapshot?.contextTokens) || 0;
     const thresholdTokens = Math.max(0, Math.round(prefs.compactThresholdK * 1000));
     const readyToCompact = contextTokens >= thresholdTokens;
+    const autoPrefs = codexPlusUsageHost.autoPrefs?.(codexPlusUsageState.threadId);
+    const autoAttemptStatus = autoPrefs?.lastAttemptStatus;
 
     popover.dataset.state = heat?.state || "none";
     parts.badgeText.nodeValue = !heat
@@ -1527,6 +1529,11 @@
           ? "正在发起压缩…"
           : cold ? text.compactCold : text.compact,
       ));
+      if (!codexPlusUsageState.compacting && (autoAttemptStatus === "failed" || autoAttemptStatus === "unknown")) {
+        button.appendChild(document.createTextNode(
+          autoAttemptStatus === "unknown" ? "（手动重试）" : "（自动压缩失败，可手动重试）",
+        ));
+      }
       button.addEventListener("click", codexPlusUsageCompact);
       parts.foot.appendChild(button);
       parts.foot.appendChild(codexPlusUsagePopoverElement(
@@ -1582,16 +1589,31 @@
     const prefs = codexPlusUsageHost.autoPrefs(id);
     if (!prefs?.threshold || !Number.isFinite(tokens) || tokens <= 0) return;
     if (tokens < prefs.threshold) {
-      if (prefs.triggered) codexPlusUsageHost.saveAutoPrefs(id, { ...prefs, triggered: false });
+      if (prefs.triggered || prefs.lastAttemptStatus) {
+        const next = { ...prefs, triggered: false };
+        delete next.lastAttemptStatus;
+        codexPlusUsageHost.saveAutoPrefs(id, next);
+      }
       return;
     }
     if (!ready || prefs.triggered || codexPlusUsageState.compacting) return;
     // 先保存再请求，避免轮询、切换聊天或热重载反复压缩同一段历史。
-    codexPlusUsageHost.saveAutoPrefs(id, { ...prefs, triggered: true });
+    codexPlusUsageHost.saveAutoPrefs(id, { ...prefs, triggered: true, lastAttemptStatus: "pending" });
     try {
       await codexPlusUsageHost.compact(id);
+      const current = codexPlusUsageHost.autoPrefs(id);
+      if (current?.lastAttemptStatus === "pending") {
+        const next = { ...current, lastAttemptStatus: "succeeded" };
+        codexPlusUsageHost.saveAutoPrefs(id, next);
+      }
     } catch (error) {
-      codexPlusUsageHost.toast(`${codexPlusUsageText().auto}: ${error?.message || error}`, { type: "error" });
+      const current = codexPlusUsageHost.autoPrefs(id);
+      const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError" || /timed?\s*out|timeout/i.test(String(error?.message || ""));
+      if (current?.lastAttemptStatus === "pending") {
+        codexPlusUsageHost.saveAutoPrefs(id, { ...current, lastAttemptStatus: timedOut ? "unknown" : "failed" });
+      }
+      const retry = timedOut ? "压缩结果未知，可在缓存热度弹层手动重试" : "压缩失败，可在缓存热度弹层手动重试";
+      codexPlusUsageHost.toast(`${codexPlusUsageText().auto}: ${retry}。${error?.message || error}`, { type: "error" });
     }
   }
 
@@ -1609,19 +1631,32 @@
         ? "缓存已经变冷，这次压缩会按全价重读一遍上下文。继续？"
         : "缓存还热，现在压缩能省下一次全价读。继续？",
       options: [
-        { value: "cancel", label: "取消" },
         { value: "compact", label: "压缩" },
       ],
     });
-    if (answer?.value !== "compact") return;
+    if (answer?.value !== "compact" || codexPlusUsageState.threadId !== threadId || codexPlusUsageState.compacting) return;
     codexPlusUsageState.compacting = true;
     codexPlusUsageUpdatePopoverLive();
     try {
       await codexPlusUsageHost.compact(threadId);
+      const current = codexPlusUsageHost.autoPrefs(threadId);
+      if (current) {
+        codexPlusUsageHost.saveAutoPrefs(threadId, { ...current, triggered: true, lastAttemptStatus: "succeeded" });
+      }
       codexPlusUsageHost.toast("已发起上下文压缩", { type: "success" });
       codexPlusUsageClosePopover();
     } catch (error) {
-      codexPlusUsageHost.toast(`压缩失败：${error?.message || error}`, { type: "error" });
+      const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError" || /timed?\s*out|timeout/i.test(String(error?.message || ""));
+      const current = codexPlusUsageHost.autoPrefs(threadId);
+      if (current) {
+        codexPlusUsageHost.saveAutoPrefs(threadId, {
+          ...current, triggered: true, lastAttemptStatus: timedOut ? "unknown" : "failed",
+        });
+      }
+      codexPlusUsageHost.toast(
+        timedOut ? `压缩结果未知，请在缓存热度弹层手动重试。${error?.message || error}` : `压缩失败，请在缓存热度弹层手动重试。${error?.message || error}`,
+        { type: "error" },
+      );
     } finally {
       codexPlusUsageState.compacting = false;
       codexPlusUsageUpdatePopoverLive();

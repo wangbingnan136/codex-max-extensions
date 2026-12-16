@@ -5,6 +5,8 @@
     const managers = new Map();
     const active = new Map();
     const prefix = 'CODEX_REWIND_RESULT_';
+    const databaseName = 'codex-plus-turn-rewind';
+    const legacyDatabaseName = 'codexPlus.turnRewind.v1';
     let nativeSaveCopy = null;
     let isEnabled = () => false;
 
@@ -34,15 +36,61 @@
     }
     async function openDB() {
       return new Promise((resolve, reject) => {
-        const request = root.indexedDB.open('codexPlus.turnRewind.v1', 1);
+        const request = root.indexedDB.open(databaseName, 1);
         request.onupgradeneeded = () => request.result.createObjectStore('runs', { keyPath: 'id' });
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(Error('无法保存回退恢复记录，未开始回滚。'));
       });
     }
+    async function migrateLegacyRecords(db) {
+      const legacy = await new Promise((resolve) => {
+        const request = root.indexedDB.open(legacyDatabaseName);
+        request.onupgradeneeded = () => request.transaction.abort();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => resolve(null);
+      });
+      if (!legacy || !Array.from(legacy.objectStoreNames).includes('runs')) {
+        legacy?.close();
+        return;
+      }
+      try {
+        const records = await new Promise((resolve, reject) => {
+          const request = legacy.transaction('runs', 'readonly').objectStore('runs').getAll();
+          request.onsuccess = () => resolve(request.result || []);
+          request.onerror = () => reject(request.error || Error('旧恢复记录暂时无法读取，未开始回滚。'));
+        });
+        if (!records.length) {
+          legacy.close();
+          await new Promise((resolve) => {
+            const request = root.indexedDB.deleteDatabase(legacyDatabaseName);
+            request.onsuccess = request.onerror = request.onblocked = () => resolve();
+          });
+          return;
+        }
+        const existingKeys = await new Promise((resolve, reject) => {
+          const request = db.transaction('runs', 'readonly').objectStore('runs').getAllKeys();
+          request.onsuccess = () => resolve(new Set(request.result || []));
+          request.onerror = () => reject(request.error || Error('现有恢复记录暂时无法读取，未开始回滚。'));
+        });
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction('runs', 'readwrite');
+          const store = tx.objectStore('runs');
+          for (const record of records) if (!existingKeys.has(record.id)) store.add(record);
+          tx.oncomplete = resolve;
+          tx.onerror = () => reject(tx.error || Error('旧恢复记录迁移失败，未开始回滚。'));
+          tx.onabort = () => reject(tx.error || Error('旧恢复记录迁移中断，未开始回滚。'));
+        });
+        legacy.close();
+        await new Promise((resolve) => {
+          const request = root.indexedDB.deleteDatabase(legacyDatabaseName);
+          request.onsuccess = request.onerror = request.onblocked = () => resolve();
+        });
+      } finally { legacy.close(); }
+    }
     async function saveRun(record) {
       const db = await openDB();
       try {
+        await migrateLegacyRecords(db);
         await new Promise((resolve, reject) => {
           const tx = db.transaction('runs', 'readwrite');
           tx.objectStore('runs').put(JSON.parse(JSON.stringify(record)));
@@ -64,7 +112,8 @@
       return { cancelled: false, path: result.path };
     }
     function statusPanel(record, cancel) {
-      if (!root.document) return { update() {} };
+      if (!root.document) return { update() {}, truncationStarted() {} };
+      let truncationStarted = false;
       const panel = root.document.createElement('section');
       panel.setAttribute('data-codex-plus-ext', turnRewindPanelMark);
       panel.setAttribute('role', 'status');
@@ -105,10 +154,16 @@
       panel.append(title, body, stop, exportButton, close, exportStatus);
       root.document.body.appendChild(panel);
       return {
+        truncationStarted() {
+          truncationStarted = true;
+          stop.disabled = true;
+          stop.hidden = true;
+          body.textContent = '正在截断会话，此后无法停止；请等待实际回退结果。';
+        },
         update(message, done = false, success = false) {
           body.textContent = message;
           title.textContent = done ? success ? '回退完成' : '回退未完成' : '正在回退';
-          stop.hidden = done || record.historyTruncated === true;
+          stop.hidden = done || record.historyTruncated === true || truncationStarted;
           close.hidden = !done;
         }
       };
@@ -128,6 +183,7 @@
       const record = { id: token, threadId, turnId, startedAt: new Date().toISOString(), status: 'preparing' };
       let cancelled = false;
       let timedOut = false;
+      let truncationStarted = false;
       let cancelWait = () => {};
       let rollbackTurnId = null;
       let disposeCompleted = () => {};
@@ -135,10 +191,16 @@
       const persist = dependencies.saveRun || saveRun;
       const panel = dependencies.panel || statusPanel(record, async () => {
         if (record.historyTruncated) return;
+        if (truncationStarted) {
+          panel.update('会话截断请求已经发出，无法停止；请等待实际回退结果。');
+          return;
+        }
         cancelled = true;
         if (rollbackTurnId) await m.interruptConversation(threadId, 'user-stop', rollbackTurnId).catch(() => {});
         cancelWait(Error('回退已停止。已经撤销的操作不会自动重做，原对话保留。'));
-        panel.update('正在停止。已经撤销的操作不会自动重做，原对话会保留。');
+        panel.update(rollbackTurnId
+          ? '正在停止。已经撤销的操作不会自动重做，原对话会保留。'
+          : '回退已停止，原对话保留。');
       });
       active.set(threadId, record);
       try {
@@ -220,6 +282,8 @@
         if (m.validateHistory) await m.validateHistory(threadId, expected);
         if ((await m.getStreamRole?.(threadId))?.role === 'follower') throw Error('聊天执行权已转移，原对话保留。');
         if (cancelled || !isEnabled()) throw Error('回退已停止，原对话保留。');
+        truncationStarted = true;
+        panel.truncationStarted();
         const response = await m.sendRequest('thread/revert', { threadId, beforeTurnId: turnId });
         record.historyTruncated = true;
         panel.update('后台已截断会话，正在刷新当前窗口。');
@@ -237,7 +301,9 @@
           await m.interruptConversation(threadId, 'user-stop', rollbackTurnId).catch(() => {});
         }
         record.status = record.historyTruncated ? 'ui-refresh-required' : 'incomplete';
-        record.error = record.historyTruncated
+        record.error = cancelled && !record.historyTruncated && !rollbackTurnId
+          ? '回退已停止，原对话保留。'
+          : record.historyTruncated
           ? '后台已截断会话，但界面同步失败。请重新打开此聊天；恢复记录仍保留。'
           : String(error?.message || error);
         await persist(record).catch(() => {});

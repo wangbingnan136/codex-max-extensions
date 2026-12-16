@@ -66,6 +66,13 @@ function writeAtomic(file, content) {
   fs.renameSync(tmp, file);
 }
 
+function assertTaskFileSize(content) {
+  const bytes = Buffer.byteLength(content, "utf8");
+  if (bytes > MAX_TASK_FILE_BYTES) {
+    throw new Error(`任务内容过大：完整任务文件为 ${bytes} 字节，不能超过 1 MiB（${MAX_TASK_FILE_BYTES} 字节）`);
+  }
+}
+
 function isDirectory(target) {
   try {
     return fs.statSync(target).isDirectory();
@@ -265,11 +272,13 @@ export function createTask(dir, input) {
     statusAt: now,
     extra: new Map(),
   };
+  const content = renderTask(task);
+  assertTaskFileSize(content);
   // wx：并发新建时撞号直接失败，不会互相覆盖。
   try {
     const fd = fs.openSync(taskPath(dir, id), "wx");
     try {
-      fs.writeFileSync(fd, renderTask(task));
+      fs.writeFileSync(fd, content);
     } finally {
       fs.closeSync(fd);
     }
@@ -315,7 +324,9 @@ export function updateTask(dir, id, patch) {
   }
   if (taskSnapshot(task) === before) return task;
   task.updatedAt = now;
-  writeAtomic(taskPath(dir, id), renderTask(task));
+  const content = renderTask(task);
+  assertTaskFileSize(content);
+  writeAtomic(taskPath(dir, id), content);
   return task;
 }
 
@@ -481,11 +492,14 @@ export function rolloutRunState(filePath) {
         return { state: state ?? "running", startedAt: at, finishedAt, lastMessage };
       }
       if (type === "task_complete" && state == null) {
-        state = "finished";
+        const failed = payload.error != null;
+        state = failed ? "failed" : "finished";
         finishedAt = at;
-        const message = payload.last_agent_message;
-        lastMessage =
-          typeof message === "string" && message.trim() !== "" ? takeChars(message.trim(), LAST_MESSAGE_CHARS) : null;
+        if (!failed) {
+          const message = payload.last_agent_message;
+          lastMessage =
+            typeof message === "string" && message.trim() !== "" ? takeChars(message.trim(), LAST_MESSAGE_CHARS) : null;
+        }
       } else if (type === "turn_aborted" && state == null) {
         state = "aborted";
         finishedAt = at;

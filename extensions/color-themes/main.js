@@ -302,6 +302,7 @@ codexPlus.extension((ctx) => {
         tx.objectStore(IDB_STORE).delete(IDB_KEY);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error("壁纸删除事务已中止"));
       });
     } finally {
       db.close();
@@ -411,12 +412,14 @@ codexPlus.extension((ctx) => {
       await deleteImageRecord();
     } catch (error) {
       ctx.fail(error);
+      ctx.toast("壁纸清除失败，当前壁纸已保留，请重试", { type: "error" });
+      return;
     }
     state.record = null;
     state.loaded = true;
     state.palettes = null;
     selectTheme(null, true);
-    ctx.toast("已清除壁纸，恢复原生外观");
+    ctx.toast("已清除壁纸，恢复原生外观", { type: "success" });
   }
 
   // ---------------------------------------------------------------- 选择与设置

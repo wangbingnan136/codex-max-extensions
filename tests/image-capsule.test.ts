@@ -22,9 +22,9 @@ function loadCore() {
   return sandbox.__codexPlusImageCapsuleCore;
 }
 
-test("manifest declares image-capsule 2.0.0 renderer cleanly", () => {
+test("manifest declares image-capsule renderer cleanly", () => {
   assert.equal(manifest.id, "image-capsule");
-  assert.equal(manifest.version, "2.0.0");
+  assert.equal(manifest.version, "2.0.1");
   assert.deepEqual(manifest.renderer, ["main.js"]);
 });
 
@@ -86,6 +86,44 @@ test("reorders attached images to match user text order and maps [Image #6]/[Ima
   // 复制/清理逻辑能完整剥离映射块
   const combined = `${next.input[0].text}${mapItem.text}`;
   assert.equal(core.codexPlusImageCapsuleStripMapLines(combined), next.input[0].text);
+});
+
+test("recleaning mixed text recomputes the old mapping instead of dropping a re-edited attachment", () => {
+  const core = loadCore();
+  const poolEntries = [{ num: 7, localPath: "/tmp/test.png", orderIndex: 0, chipConfirmed: true }];
+  const request = {
+    input: [
+      { type: "text", text: "看 [Image #7] 的报错", text_elements: [] },
+      { type: "localImage", path: "/tmp/test.png" },
+    ],
+  };
+  const outgoing = core.codexPlusImageCapsuleSyncTurnParams(request, { poolEntries });
+  const mixed = request.input[0].text + outgoing.params.input.at(-1).text;
+  const result = core.codexPlusImageCapsuleSyncTurnParams({
+    input: [{ type: "text", text: mixed, text_elements: [] }, request.input[1]],
+  }, { poolEntries });
+
+  assert.equal(result.params.input.filter((item: any) => item.type === "localImage").length, 1);
+  assert.equal(result.params.input[0].text, request.input[0].text);
+  assert.equal(result.params.input.filter((item: any) => item.text?.includes(core.codexPlusImageCapsuleMapMarker)).length, 1);
+  assert.deepEqual(Array.from(result.matchedImages.map((entry: any) => entry.number)), [7]);
+});
+
+test("strips only a complete mapping block and keeps prose, incomplete markers and code examples", () => {
+  const core = loadCore();
+  const opening = "[[codex-max-image-map]] Inline image references (`[Image #N]` / 图片N / 图N)";
+  const closing = "Always resolve every `[Image #N]`, `图片N`, or `图N` mentioned by the user to its exact mapped image above.";
+  const map = `${opening}\nCurrent turn attached images (exact attachment order):\n`
+    + `- Attached image 1 (raw tag [Image #1]) = user's [Image #7] (a.png)\n${closing}`;
+  const mapLine = `${core.codexPlusImageCapsuleMapMarker} ${map.split("\n")[1]}`;
+  assert.equal(core.codexPlusImageCapsuleStripMapLines(`请保留 [Image #7] 和后文\n${map}\n后文也保留`), "请保留 [Image #7] 和后文\n后文也保留");
+  assert.equal(core.codexPlusImageCapsuleStripMapLines(`解释一次 ${core.codexPlusImageCapsuleMapMarker}，后文必须保留`), `解释一次 ${core.codexPlusImageCapsuleMapMarker}，后文必须保留`);
+  assert.equal(core.codexPlusImageCapsuleStripMapLines(`${opening}\n没有结束语的正文`), `${opening}\n没有结束语的正文`);
+  assert.equal(core.codexPlusImageCapsuleStripMapLines(`\`\`\`text\n${map}\n\`\`\``), `\`\`\`text\n${map}\n\`\`\``);
+  assert.equal(core.codexPlusImageCapsuleStripMapLines(`${opening}\n这一行不是映射：${closing}`), `${opening}\n这一行不是映射：${closing}`);
+
+  // Markdown 可以跨行排版，但正文里的旧式单行示例不是本插件写入的完整映射。
+  assert.equal(core.codexPlusImageCapsuleStripMapLines(`说明\n${mapLine}\n结尾`), `说明\n${mapLine}\n结尾`);
 });
 
 test("handles duplicate identical pasted images 1-to-1 ([Image #2], [Image #3], [Image #4]) and prunes deleted chips", () => {
@@ -173,7 +211,6 @@ test("does not touch structured Codex control envelopes", () => {
   assert.equal(next, params);
 });
 
-
 test("finds the complete rendered map across Markdown siblings without hiding adjacent user text", () => {
   const core = loadCore();
   const nodes = [
@@ -241,4 +278,57 @@ test("finds only preceding image buttons in the same sent turn when native class
   assert.deepEqual(Array.from(core.codexPlusImageCapsuleSentTiles(bubble, 1)), [inline]);
   assert.deepEqual(Array.from(core.codexPlusImageCapsuleSentTiles(bubble, 2)), []);
   assert.deepEqual(Array.from(core.codexPlusImageCapsuleSentTiles(bubble, 0)), []);
+});
+
+function editMap(text: string) {
+  const transactions: any[] = [];
+  const state = {
+    doc: {
+      childCount: 1,
+      child: () => ({
+        isTextblock: true, nodeSize: text.length + 2,
+        forEach(fn: Function) { fn({ isText: true, textContent: text }, 0); },
+      }),
+    },
+    // 与 ProseMirror 一样，每次读取 tr 都会得到新的事务。
+    get tr() {
+      return {
+        deletions: [] as number[][],
+        delete(from: number, to: number) { this.deletions.push([from, to]); return this; },
+        setMeta() { return this; },
+      };
+    },
+  };
+  loadCore().codexPlusImageCapsuleStripMapFromEditor({
+    state, dispatch(tr: any) { transactions.push(...tr.deletions); },
+  });
+  return transactions;
+}
+
+test("re-edit preserves surrounding text, even for history-only mapping and a literal marker", () => {
+  const core = loadCore();
+  const before = "解释 [[codex-max-image-map]] 后继续 [Image #7]";
+  const after = "这段后文也要保留";
+  for (const key of ["currentImages", "historyImages"]) {
+    const map = core.codexPlusImageCapsuleBuildMapBlock({ [key]: [{ number: 7, filename: "图片.png" }] });
+    const mixed = before + "\n" + map + "\n" + after;
+    assert.deepEqual(editMap(mixed), [[1 + before.length, 2 + before.length + map.length]]);
+    assert.equal(core.codexPlusImageCapsuleStripMapLines(mixed), before + "\n" + after);
+    assert.equal(core.codexPlusImageCapsuleStripMapLines(map), "");
+  }
+  assert.deepEqual(editMap(before), []);
+  const result = core.codexPlusImageCapsuleSyncTurnParams({
+    input: [{ type: "text", text: before }, { type: "localImage", path: "/tmp/test.png" }],
+  }, { poolEntries: [{ num: 7, localPath: "/tmp/test.png", orderIndex: 0, chipConfirmed: true }] });
+  assert.equal(result.params.input[0].text, before);
+  assert.equal(result.params.input.filter((item: any) => item.type === "localImage").length, 1);
+});
+
+test("regenerating an image mapping twice leaves no empty text items or duplicate markers", () => {
+  const core = loadCore();
+  const opts = { poolEntries: [{ num: 7, localPath: "/tmp/test.png", orderIndex: 0, chipConfirmed: true }] };
+  const params = { input: [{ type: "text", text: "看 [Image #7]" }, { type: "localImage", path: "/tmp/test.png" }] };
+  const first = core.codexPlusImageCapsuleSyncTurnParams(params, opts).params;
+  const again = core.codexPlusImageCapsuleSyncTurnParams(first, opts).params;
+  assert.equal(JSON.stringify(again), JSON.stringify(first));
 });

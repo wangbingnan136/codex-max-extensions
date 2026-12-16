@@ -111,6 +111,59 @@ test("rates drawer pre-fills official defaults, omits top-right close button, an
   dispose();
 });
 
+test("rates drawer is not rebuilt and preserves the entered price during index polling", async () => {
+  const nodes = new Map<string, any>();
+  const node = (selector: string): any => {
+    if (!nodes.has(selector)) nodes.set(selector, {
+      value: selector === "[data-period]" ? "week" : "",
+      style: {}, querySelector: node, querySelectorAll: () => [],
+      addEventListener(event: string, callback: () => void) { this[`${event}Handler`] = callback; },
+      click() { this.clickHandler?.(); }, appendChild() {}, remove() {},
+    });
+    return nodes.get(selector);
+  };
+  let resetCount = 0, draft = "", drawerHtml = "";
+  const drawerHost: any = {
+    get innerHTML() { return drawerHtml; },
+    set innerHTML(html: string) { if (html) { resetCount += 1; draft = ""; } drawerHtml = html; },
+    querySelector: node,
+    querySelectorAll: () => [],
+  };
+  const root: any = node("root");
+  root.querySelector = (selector: string) => selector === "[data-drawer]" ? drawerHost : node(selector);
+  const timers: Array<() => Promise<void>> = [];
+  let historyReads = 0;
+  const context = vm.createContext({
+    document: { createElement: () => root },
+    codexMaxUi: { style() {}, text: (zh: string) => zh, escape: String, number: String, native: async () => ({}) },
+    setTimeout: (callback: () => Promise<void>) => { timers.push(callback); return timers.length; },
+    clearTimeout() {},
+  });
+  vm.runInContext(source, context);
+  const dispose = context.codexMaxRenderUsage({ appendChild() {} }, {
+    storage: { get: () => ({}) },
+    call: async (route: string) => route === "/usage/history"
+      ? {
+          status: "partial",
+          days: [{ date: "2026-12-07", breakdowns: [row("magpie", "openai/gpt-6.2-sol")] }],
+          scan: { processing: true, indexedFiles: historyReads++, discoveredFiles: 2, pendingFiles: 2 - historyReads },
+        }
+      : { entries: [] },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  node("[data-open-rates]").click();
+  assert.equal(resetCount, 1, "打开抽屉应渲染一次");
+  const renderedDrawer = drawerHtml;
+  draft = "0.65";
+  assert.equal(timers.length, 1, "索引未完成时应安排轮询");
+  await timers.shift()!();
+  assert.equal(historyReads, 2, "应完成一次索引轮询");
+  assert.equal(resetCount, 1, "索引轮询不应重建价格抽屉");
+  assert.equal(drawerHtml, renderedDrawer, "索引轮询不应改写价格抽屉内容");
+  assert.equal(draft, "0.65", "索引轮询应保留已输入的价格");
+  dispose();
+});
+
 test("recent requests obey selected date, model and provider without counting future records", () => {
   const now = new Date("2026-12-07T12:00:00");
   const entries = [{timestampMs:new Date("2026-12-07T10:00:00").getTime(),model:"m",relayId:"p"},{timestampMs:new Date("2026-12-01T10:00:00").getTime(),model:"m",relayId:"p"},{timestampMs:now.getTime()+1000,model:"m",relayId:"p"}];

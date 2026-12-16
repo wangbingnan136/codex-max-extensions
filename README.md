@@ -33,7 +33,7 @@
 
 | 拓展 | 能做什么 | 标记 |
 | --- | --- | --- |
-| [任务面板](extensions/task-board) | 管理任务、状态与关联的 Codex 对话。任务数据保存在本机，每个任务一个 Markdown 文件；正常卸载会保留这些文件，只有明确清除拓展数据时才会删除。 | 独立后台 |
+| [任务面板](extensions/task-board) | 管理任务、状态与关联的 Codex 对话。任务数据保存在本机，每个任务一个 Markdown 文件；普通卸载会保留这些文件，清除数据时的保留范围取决于宿主版本。 | 独立后台 |
 | [会话删除](extensions/session-delete) | 在会话列表悬停显示删除按钮，并支持撤销。本机会话删除后可在提示里撤销；远端/SSH 会话永久删除，始终要确认。 | 推荐组合 / 原生权限 |
 | [会话创建时间与项目](extensions/thread-id-badge) | 在侧栏会话标题前显示本地创建时间和项目名称。无法确认的字段留空。 | 单独选择 |
 | [侧栏环境切换器](extensions/sidebar-env-filter) | 按本机、远程环境或指定 SSH 服务器筛选侧栏项目与会话。 | 单独选择 |
@@ -60,7 +60,7 @@
 
 - 会话删除、侧边对话保存、轮次回退及切换会话保留位置使用原生权限。原生接口随宿主版本变化，旧宿主可能拒绝安装。轮次回退为实验性功能。
 - 用量统计需要允许读取本机用量历史。SSH 连接保护与环境筛选使用宿主共享的连接状态接口，可以分别安装。
-- 任务面板与侧边对话保存从 1.1.0 起由各自后台管理数据。兼容宿主首次启动时迁移旧任务和侧聊账本。普通卸载保留这些数据，主动清除数据会删除。
+- 任务面板与侧边对话保存从 1.1.0 起由各自后台管理数据。兼容宿主首次启动时迁移旧任务和侧聊账本。普通卸载会保留这些数据。部分宿主在清除拓展数据时仍会保留任务文件和侧聊账本，具体以宿主版本为准。
 - 只安装可信来源的 ZIP。拓展的页面脚本及后台可在本机运行，权限和数据用途以对应清单与宿主提示为准。
 
 沿用 [AGPL-3.0](LICENSE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。
@@ -135,9 +135,12 @@ tests/<id>.test.ts    # 单元测试
 ```bash
 npm ci
 npm test
-python3 build.py --out "dist/<tag>"   # 用空目录，生成 catalog.json 和每个包的 ZIP
+python3 -B -m unittest discover -s tests -p 'test_*.py'
+python3 -B scripts/render_catalog.py --check
+python3 build.py --out "dist/<tag>" --previous-catalog "dist/<上一版>/catalog.json"
 ```
 
+- 发布前用上一版的 `catalog.json` 校验各包版本。内容发生变化的 ZIP 必须提高版本号。输出目录须为空或尚未创建。首次在本地试打包可省略 `--previous-catalog`。
 - 试装：在 codex-max 管理器里打开 **功能增强 → 官方目录与导入**，导入单个 ZIP。要预览整份目录，就在启动管理器时把 `CODEX_MAX_EXTENSION_CATALOG` 设为 `dist/<tag>` 的绝对路径。
 - 发布：提交并推送后，把 `dist/<tag>/catalog.json` 和全部 ZIP 作为 GitHub Release 附件，命令是 `gh release create <tag> --latest dist/<tag>/catalog.json dist/<tag>/*.zip`。构建本身不会上传。
 

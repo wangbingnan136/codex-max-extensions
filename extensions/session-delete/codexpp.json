@@ -1,7 +1,7 @@
 {
   "id": "session-delete",
   "name": "会话删除",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "在会话列表悬停显示删除按钮，并支持撤销。本机会话删除后可在提示里撤销；远端/SSH 会话永久删除，始终要确认。",
   "engines": {
     "codexpp": 1

@@ -40,11 +40,17 @@ function codexPlusReplySuggestionsIsStructuredControlInput(input) {
   }
   if (!textParts.length) return false;
   const joined = textParts.join("\n");
+  // 桥接正文也可能含有请求标题，先检查整个信封，再检查宿主包装内的正文。
+  const bridge = /^\[DOT_BRIDGE[ \t]+[^\]\r\n]+\](?:\s|$)/;
+  const isBridgeEnvelope = text => bridge.test(text.trimStart())
+    || /^<codex_multi_user_message>[\s\S]*?<body>\s*\[DOT_BRIDGE[ \t]+[^\]\r\n]+\](?:\s|$)/.test(text.trimStart());
+  if (isBridgeEnvelope(joined)) return true;
   const requestHeader = /(?:^|\r?\n)## My request(?: for Codex)?:\r?\n/g;
   let requestOffset = 0;
   let headerMatch;
   while ((headerMatch = requestHeader.exec(joined))) {
     requestOffset = headerMatch.index + headerMatch[0].length;
+    if (isBridgeEnvelope(joined.slice(requestOffset))) return true;
   }
   let body = joined.slice(requestOffset).trim();
   const multiStart = body.lastIndexOf("<codex_multi_user_message>");
@@ -63,13 +69,14 @@ function codexPlusReplySuggestionsIsStructuredControlInput(input) {
         .trim();
     }
   }
-  return /^<(send_user_message_question_reply|heartbeat|realtime_delegation|codex_delegation|codex_delegation_content)\b[^>]*>[\s\S]*<\/\1>$/.test(body)
+  return bridge.test(body)
+    || /^<(send_user_message_question_reply|heartbeat|realtime_delegation|codex_delegation|codex_delegation_content)\b[^>]*>[\s\S]*<\/\1>$/.test(body)
     || /^<(?:external_event|codex_automation_message)\b/.test(body);
 }
 
 /** 给 turn/start、turn/steer 的 input 末尾补上隐藏指令；已经补过或属于官方结构化控制信封时原样返回。 */
 function codexPlusReplySuggestionsInject(params) {
-  if (!Array.isArray(params?.input) || !params.input.length) return params;
+  if (!Array.isArray(params?.input) || !params.input.length || params.outputSchema != null || params.output_schema != null) return params;
   let lastText = "";
   for (const item of params.input) {
     if (item?.type !== "text" || typeof item.text !== "string") continue;
