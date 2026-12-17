@@ -1232,6 +1232,25 @@ display: block;
   const sideChatArchiveIconSvg = sideChatIconSvg(["M21 8v13H3V8", "M1 3h22v5H1z", "M10 12h4"]);
   const sideChatDeleteIconSvg = sideChatIconSvg(["M3 6h18", "M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2", "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"]);
 
+  // 「优先事项」区块里的行需要即时关注（运行中/待输入/未读），与置顶行一样保留显示且不设 inert。
+  const sideChatPrioritySectionSelector = '[role="list"][class*="priority-list"] > :has(> [data-sidebar-sticky-heading="true"] button[aria-haspopup="menu"])';
+
+  function sideChatIsPriorityRow(row) {
+    if (!row) return false;
+    try {
+      if (row.closest?.(sideChatPrioritySectionSelector)) return true;
+    } catch {}
+    for (let cur = row.parentElement; cur; cur = cur.parentElement) {
+      const list = cur.parentElement;
+      if (list?.getAttribute?.("role") === "list" && String(list.className || "").includes("priority-list")) {
+        const heading = cur.querySelector?.(':scope > [data-sidebar-sticky-heading="true"]') || cur.firstElementChild || cur.children?.[0];
+        return heading?.getAttribute?.("data-sidebar-sticky-heading") === "true"
+          && Boolean(heading.querySelector?.('button[aria-haspopup="menu"]'));
+      }
+    }
+    return false;
+  }
+
   function updateSideChatHiddenRowsStyle(hiddenChildIds) {
     let style = document.getElementById?.(sideChatTreeStyleId);
     if (!hiddenChildIds.size) {
@@ -1249,8 +1268,8 @@ display: block;
     for (const id of [...hiddenChildIds].sort()) {
       const escaped = sideChatEscapeCss(id);
       const sel = `[data-app-action-sidebar-thread-id$="${escaped}" i]:not([data-app-action-sidebar-thread-pinned="true"])`;
-      rules.push(`${sel}{display:none !important}`);
-      rules.push(`div.pb-px:has(> .contents > [data-codex-tab-conversation-drop-target] > ${sel}){display:none !important}`);
+      rules.push(`${sel}:not(${sideChatPrioritySectionSelector} *){display:none !important}`);
+      rules.push(`div.pb-px:not(${sideChatPrioritySectionSelector} *):has(> .contents > [data-codex-tab-conversation-drop-target] > ${sel}){display:none !important}`);
     }
     const css = rules.join("\n");
     if (style.textContent !== css) style.textContent = css;
@@ -1259,7 +1278,8 @@ display: block;
   function syncSideChatInertRows(rows, hiddenChildIds) {
     const hiddenRows = new Set(rows.filter(row =>
       hiddenChildIds.has(sideChatUuid(row.getAttribute("data-app-action-sidebar-thread-id")))
-      && row.getAttribute("data-app-action-sidebar-thread-pinned") !== "true",
+      && row.getAttribute("data-app-action-sidebar-thread-pinned") !== "true"
+      && !sideChatIsPriorityRow(row),
     ));
     for (const row of sideChatInertRows) {
       if (hiddenRows.has(row)) continue;

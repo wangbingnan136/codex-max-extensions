@@ -848,6 +848,10 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
       for (const child of this.children) {
         if (clean === '[data-codex-plus-ext="side-chat-fold"]' && child.getAttribute("data-codex-plus-ext") === "side-chat-fold") return child;
         if (clean === '[data-codex-plus-ext="side-chat-pocket"]' && child.getAttribute("data-codex-plus-ext") === "side-chat-pocket") return child;
+        if (clean === '[data-sidebar-sticky-heading="true"]' && child.getAttribute("data-sidebar-sticky-heading") === "true") return child;
+        if (clean === 'button[aria-haspopup="menu"]' && child.tagName === "BUTTON" && child.getAttribute("aria-haspopup") === "menu") return child;
+        const nested = child.querySelector(clean);
+        if (nested) return nested;
       }
       return null;
     }
@@ -934,8 +938,39 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
   assert.equal(parentHost.getAttribute("data-codex-side-chat-active"), "true");
   const hiddenStyle = head.children.find(c => c.id === "codex-plus-side-chat-tree-hidden-rows");
   assert.ok(hiddenStyle?.textContent.includes(childId), "父对话可见时隐藏子对话原生平级行");
+  assert.match(hiddenStyle?.textContent || "", /:not\(\[role="list"\]\[class\*="priority-list"\] > :has\(> \[data-sidebar-sticky-heading="true"\] button\[aria-haspopup="menu"\]\) \*\)/, "隐藏规则放行优先事项区块");
   assert.equal(childNativeRow.getAttribute("inert"), "");
   assert.equal(parentRow.getAttribute("inert"), null);
+
+  // 「优先事项」区块里的子侧聊行不设 inert，下方日期分组里的同行仍设 inert。
+  const priorityList = new MiniEl("div");
+  priorityList.setAttribute("role", "list");
+  priorityList.className = "@container/priority-list flex flex-col";
+  const prioritySection = new MiniEl("div");
+  const priorityHeading = new MiniEl("div");
+  priorityHeading.setAttribute("data-sidebar-sticky-heading", "true");
+  const priorityMenuBtn = new MiniEl("button");
+  priorityMenuBtn.setAttribute("aria-haspopup", "menu");
+  priorityHeading.appendChild(priorityMenuBtn);
+  prioritySection.appendChild(priorityHeading);
+  const priorityChildRow = new MiniEl("div");
+  priorityChildRow.setAttribute("data-app-action-sidebar-thread-id", `local:${childId}`);
+  prioritySection.appendChild(priorityChildRow);
+  priorityList.appendChild(prioritySection);
+  const todaySection = new MiniEl("div");
+  const todayHeading = new MiniEl("div");
+  todayHeading.setAttribute("data-sidebar-sticky-heading", "true");
+  todaySection.appendChild(todayHeading);
+  const todayChildRow = new MiniEl("div");
+  todayChildRow.setAttribute("data-app-action-sidebar-thread-id", `local:${childId}`);
+  todaySection.appendChild(todayChildRow);
+  priorityList.appendChild(todaySection);
+  sidebarRows = [parentRow, priorityChildRow, todayChildRow];
+  api.refreshTree();
+  assert.equal(priorityChildRow.getAttribute("inert"), null, "优先事项里的子侧聊行不能被设 inert");
+  assert.equal(todayChildRow.getAttribute("inert"), "", "日期分组里的子侧聊行仍应设 inert");
+  sidebarRows = [parentRow, childNativeRow];
+  api.refreshTree();
   const pocket = parentHost.querySelector('[data-codex-plus-ext="side-chat-pocket"]');
   assert.equal(pocket?.children.length, 1);
   assert.equal(pocket?.children[0].getAttribute("data-side-chat-child-id"), childId);
@@ -1005,7 +1040,7 @@ test("清单声明 native 权限与删除路由、自带后台，并登记侧聊
     routes: ["/delete"],
   });
   assert.deepEqual(manifest.backend, { script: "backend/main.mjs" });
-  assert.equal(manifest.version, "1.1.2");
+  assert.equal(manifest.version, "1.1.3");
   const h = harness();
   assert.deepEqual(h.registrations, [
     '[data-codex-plus-ext="side-chat-save"]',
