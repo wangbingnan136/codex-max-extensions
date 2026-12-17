@@ -1040,7 +1040,11 @@ function createPlanCornerController(ctx, env = {}) {
     hostEl.querySelectorAll('[data-cpn-step-timer="running"]').forEach((node) => {
       const startedAt = Number(node.getAttribute("data-started-at"));
       if (Number.isFinite(startedAt)) {
-        node.textContent = formatStepDuration(Math.max(0, now - startedAt));
+        // 原地改文字节点：textContent 会把节点换掉，每换一次 Codex 都要重算上百个元素的样式，而这里每 200ms 跑一次。
+        const text = formatStepDuration(Math.max(0, now - startedAt));
+        const first = node.firstChild;
+        if (first?.nodeType === 3 && !first.nextSibling) first.data = text;
+        else node.textContent = text;
       }
     });
   };

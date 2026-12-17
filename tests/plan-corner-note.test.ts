@@ -474,7 +474,7 @@ function attachComposer(doc: any, sessionId: string, placement = "thread") {
 
 test("manifest declares plan-corner-note cleanly with zero host privileges", () => {
   assert.equal(manifest.id, "plan-corner-note");
-  assert.equal(manifest.version, "1.1.1");
+  assert.equal(manifest.version, "1.1.2");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.renderer, ["main.js"]);
   assert.deepEqual(manifest.permissions?.routes || [], []);

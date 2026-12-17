@@ -639,7 +639,7 @@ test("消息 token 角标只挂在真实 turn 的最后一个 assistant 动作�
   };
   const source = [
     ...["codexPlusUsageOwner", "codexPlusUsageState", "codexPlusUsageText",
-      "codexPlusUsageFormatNumber", "codexPlusUsageRenderTurnUsage"].map(declaration),
+      "codexPlusUsageFormatNumber", "codexPlusUsageSetText", "codexPlusUsageRenderTurnUsage"].map(declaration),
     "return { state: codexPlusUsageState, render: codexPlusUsageRenderTurnUsage };",
   ].join("\n");
   const runtime = new Function("document", "navigator", source)(
@@ -688,7 +688,7 @@ test("新版 Codex 回复没有时间戳节点时，最终回复操作栏按 dat
   };
   const source = [
     ...["codexPlusUsageOwner", "codexPlusUsageState", "codexPlusUsageText",
-      "codexPlusUsageFormatNumber", "codexPlusUsageRenderTurnUsage"].map(declaration),
+      "codexPlusUsageFormatNumber", "codexPlusUsageSetText", "codexPlusUsageRenderTurnUsage"].map(declaration),
     "return { state: codexPlusUsageState, render: codexPlusUsageRenderTurnUsage };",
   ].join("\n");
   const runtime = new Function("document", "navigator", source)(
@@ -784,7 +784,7 @@ test("完成轮次只补轻量尾部：最后一条 turn 记录生效且不延�
   const source = [
     ...["codexPlusUsageState", "codexPlusUsageValidThreadId", "codexPlusUsageMessageUsage",
       "codexPlusUsageLiveTurnUsage", "codexPlusUsageRememberTurnUsage", "codexPlusUsageMergeLiveTurnUsage",
-      "codexPlusUsageRenderTurnUsage", "codexPlusUsageRefreshLiveTurnUsage"].map(declaration),
+      "codexPlusUsageSetText", "codexPlusUsageRenderTurnUsage", "codexPlusUsageRefreshLiveTurnUsage"].map(declaration),
     "return { state: codexPlusUsageState, refresh: codexPlusUsageRefreshLiveTurnUsage };",
   ].join("\n");
   const calls: string[] = [];
@@ -1319,4 +1319,17 @@ test("阈值设置拒绝非法值，保存到打开设置的聊天，填 0 关�
   await pending;
   assert.equal(errors, 5);
   assert.deepEqual(saved, [["thread-a", { threshold: 120000, triggered: false }], ["thread-a", null]]);
+});
+
+test("改文字时原地改已有的文字节点，结构不符时才整体替换", () => {
+  const setText = new Function(`${declaration("codexPlusUsageSetText")}\nreturn codexPlusUsageSetText;`)() as (node: any, text: string) => void;
+  const textNode = { nodeType: 3, nextSibling: null, data: "12%" };
+  let replaced = 0;
+  const single = { firstChild: textNode, set textContent(_value: string) { replaced += 1; } };
+  setText(single, "13%");
+  assert.equal(textNode.data, "13%");
+  assert.equal(replaced, 0, "已有单个文字节点时不能换节点：换节点会让 Codex 重算上百个元素的样式");
+  const empty = { firstChild: null, value: "", set textContent(value: string) { this.value = value; } };
+  setText(empty, "--");
+  assert.equal(empty.value, "--");
 });
