@@ -96,10 +96,12 @@ test("动态首帧过滤样式在筛选态暂停最近加载哨兵并过滤非�
   assert.equal(buildDynamicCss("all"), "");
   const sshCss = buildDynamicCss("host:remote-ssh-discovered:tencent-vps");
   assert.match(sshCss, /\[data-loading-indicator\]/);
+  assert.match(sshCss, /:not\(:has\(\[data-app-action-sidebar-thread-row\], \[data-sidebar-project-container-id\], \[data-sidebar-archive-key\]\)\)/);
   assert.match(sshCss, /remote-ssh-discovered:tencent-vps/);
   assert.match(sshCss, /data-sidebar-project-kind="local"/);
   const localCss = buildDynamicCss("local");
   assert.match(localCss, /\[data-loading-indicator\]/);
+  assert.match(localCss, /:not\(:has\(\[data-app-action-sidebar-thread-row\], \[data-sidebar-project-container-id\], \[data-sidebar-archive-key\]\)\)/);
   assert.match(localCss, /data-sidebar-project-kind="remote"/);
 });
 
@@ -259,7 +261,7 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}, options: { w
 
 test("方案3顶栏零占位胶囊、无框顶层搜索下拉、隐藏偏好与卸载清理均只依赖公开接口", () => {
   assert.equal(manifest.id, "sidebar-env-filter");
-  assert.equal(manifest.version, "1.2.1");
+  assert.equal(manifest.version, "1.2.2");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.permissions.routes, ["/connections/catalog"]);
 

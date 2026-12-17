@@ -390,7 +390,8 @@ function installSidebarEnvStyle() {
   function buildCodexSidebarEnvDynamicCss(env) {
     const normalized = normalizeCodexPlusSidebarEnv(env);
     if (normalized === "all") return "";
-    const sentinelRule = `[data-app-action-sidebar-scroll] [role="listitem"]:has([data-loading-indicator]) { display: none !important; }`;
+    // 只隐藏底部纯加载哨兵，排除运行中会话（自带 data-loading-indicator）及含运行中会话的项目容器。
+    const sentinelRule = `[data-app-action-sidebar-scroll] [role="listitem"]:has([data-loading-indicator]):not(:has([data-app-action-sidebar-thread-row], [data-sidebar-project-container-id], [data-sidebar-archive-key])) { display: none !important; }`;
     if (normalized === "local") {
       return `${sentinelRule}
 [data-app-action-sidebar-scroll] [data-sidebar-archive-key]:has(> [data-sidebar-project-container-id][data-sidebar-project-kind="remote"]),
