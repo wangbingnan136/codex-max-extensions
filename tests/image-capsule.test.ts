@@ -24,7 +24,7 @@ function loadCore() {
 
 test("manifest declares image-capsule renderer cleanly", () => {
   assert.equal(manifest.id, "image-capsule");
-  assert.equal(manifest.version, "2.0.1");
+  assert.equal(manifest.version, "2.0.2");
   assert.deepEqual(manifest.renderer, ["main.js"]);
 });
 
@@ -236,6 +236,39 @@ test("finds the complete rendered map across Markdown siblings without hiding ad
   nodes[1].closest = () => null;
   nodes[2].nextElementSibling = null;
   assert.equal(core.codexPlusImageCapsuleFindRenderedMap(bubble).blocks.length, 0);
+});
+
+test("marks the element before each hidden map block instead of selecting it with :has()", () => {
+  const core = loadCore();
+  const el = () => {
+    const attrs = new Map<string, string>();
+    return {
+      attrs,
+      previousElementSibling: null as any,
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      setAttribute: (name: string, value: string) => { attrs.set(name, value); writes++; },
+      removeAttribute: (name: string) => { attrs.delete(name); writes++; },
+    };
+  };
+  let writes = 0;
+  const attr = "data-codex-plus-image-map-before-hidden";
+  const [text, spacer, mapStart, mapEnd, stale] = [el(), el(), el(), el(), el()];
+  spacer.previousElementSibling = text;
+  mapStart.previousElementSibling = spacer;
+  mapEnd.previousElementSibling = mapStart;
+  stale.attrs.set(attr, "true");
+  const root = { querySelectorAll: () => [text, spacer, mapStart, mapEnd, stale].filter(node => node.attrs.has(attr)) };
+  core.codexPlusImageCapsuleSyncBeforeHidden(root, [spacer, mapStart, mapEnd]);
+  assert.equal(text.attrs.get(attr), "true", "the user's last paragraph loses its bottom margin, as with the old sibling rule");
+  assert.equal(mapEnd.attrs.has(attr), false);
+  assert.equal(stale.attrs.has(attr), false, "a marker whose next block is no longer hidden is removed");
+  const settled = writes;
+  core.codexPlusImageCapsuleSyncBeforeHidden(root, [spacer, mapStart, mapEnd]);
+  assert.equal(writes, settled, "an unchanged page gets no DOM writes");
+  core.codexPlusImageCapsuleSyncBeforeHidden(root, []);
+  assert.equal(root.querySelectorAll().length, 0, "disabling the extension leaves no marker behind");
+  assert.match(source, /\.rich-text-user-turn > \[\$\{codexPlusImageCapsuleBeforeHiddenAttr\}="true"\] \{\s*margin-bottom: 0 !important;/);
+  assert.doesNotMatch(source, /:has\(\+/, "a universal :has(+ …) subject makes every DOM insertion restyle hundreds of elements");
 });
 
 test("takes current attachment ordinal from rendered rows even when filenames and history contain references", () => {

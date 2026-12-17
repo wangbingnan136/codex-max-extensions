@@ -46,7 +46,7 @@ function harness(
   messages: any[] = [],
   paragraphs: any[] = [],
   bubbles: any[] = [],
-  options: { withMutationObserver?: boolean } = {},
+  options: { withMutationObserver?: boolean; nodes?: any[] } = {},
 ) {
   const intercepts = new Map<string, Function>();
   const scans: Array<() => void> = [];
@@ -74,7 +74,9 @@ function harness(
       if (selector === ".thread-scroll-container") return [root];
       if (selector === "[data-user-message-bubble]") return bubbles;
       if (selector.endsWith(" p")) return paragraphs;
-      if (selector === "[data-codex-plus-reply-hidden]") return [...paragraphs, ...bubbles].filter(n => n.hasAttribute("data-codex-plus-reply-hidden"));
+      // nodes：段落和气泡之外、真实页面里同样查得到的元素（如段落间的空行块）。
+      const marked = /^\[(data-codex-plus-reply-(?:before-)?hidden)\]$/.exec(selector);
+      if (marked) return [...paragraphs, ...bubbles, ...(options.nodes ?? [])].filter(n => n.hasAttribute(marked[1]));
       return [];
     },
     execCommand: (command: string, _ui: boolean, text: string) => { execCalls.push([command, text]); return true; },
@@ -353,10 +355,23 @@ test("后续建议：只藏独立的注入段落、它前面的空行块和纯�
     get: () => plainTextNode.nodeValue,
   });
 
-  const h = harness([], [userParagraph, userParagraph2, instruction, suggestion, body, prose], [plainBubble]);
+  userParagraph2.nextElementSibling = trailingSpacer;
+  trailingSpacer.nextElementSibling = instruction;
+  // 标记过期的情形：后面那个块已经不是被藏的块了。
+  const stale = fakeNode("p");
+  stale.setAttribute("data-codex-plus-reply-before-hidden", "true");
+  stale.nextElementSibling = body;
+
+  const h = harness([], [userParagraph, userParagraph2, instruction, suggestion, body, prose], [plainBubble], { nodes: [trailingSpacer, stale] });
   h.expose.codexPlusReplySuggestionsHideMarkers();
   assert.equal(instruction.hasAttribute("data-codex-plus-reply-hidden"), true);
   assert.equal(trailingSpacer.hasAttribute("data-codex-plus-reply-hidden"), true, "注入指令前的段落空行块一并藏掉，不留底部空白");
+  assert.equal(userParagraph2.getAttribute("data-codex-plus-reply-before-hidden"), "true", "被藏的块前面那一段打上标记，样式据此去掉它的下边距");
+  assert.equal(userParagraph.hasAttribute("data-codex-plus-reply-before-hidden"), false, "后面不是被藏的块，不打标记");
+  assert.equal(stale.hasAttribute("data-codex-plus-reply-before-hidden"), false, "过期的标记被摘掉");
+  const css = h.appended.map((node: any) => node.textContent).join("\n");
+  assert.match(css, /\.rich-text-user-turn>\[data-codex-plus-reply-before-hidden="true"\],\[data-markdown-text-style="assistant-message"\]>\[data-codex-plus-reply-before-hidden="true"\]\{margin-bottom:0!important/);
+  assert.doesNotMatch(css, /:has\(/, "不用 :has() 选前一个元素：它会让页面每次增删节点都重算几百个元素的样式");
   assert.equal(betweenUserParagraphsSpacer.style.display, undefined, "用户自己两段之间的空行块保留");
   assert.equal(suggestion.hasAttribute("data-codex-plus-reply-hidden"), true);
   assert.equal(body.style.display, undefined, "正常正文不动");
@@ -365,7 +380,10 @@ test("后续建议：只藏独立的注入段落、它前面的空行块和纯�
   instruction.textContent = "虚拟列表复用这个段落时的新正文";
   h.refresh();
   assert.equal(instruction.hasAttribute("data-codex-plus-reply-hidden"), false);
+  assert.equal(trailingSpacer.hasAttribute("data-codex-plus-reply-hidden"), false);
+  assert.equal(userParagraph2.hasAttribute("data-codex-plus-reply-before-hidden"), false, "块不再隐藏时，前一段的标记一并摘掉");
   h.dispose();
+  assert.equal([userParagraph2, trailingSpacer, suggestion].some(node => node.hasAttribute("data-codex-plus-reply-before-hidden") || node.hasAttribute("data-codex-plus-reply-hidden")), false, "停用后不留任何标记");
   assert.match(plainTextNode.nodeValue, /codex-max-next-instruction/);
 });
 
