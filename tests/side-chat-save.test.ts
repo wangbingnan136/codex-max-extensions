@@ -874,6 +874,8 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
   childHost.appendChild(childNativeRow);
 
   let sidebarRows: MiniEl[] = [parentRow, childNativeRow];
+  let priorityListRef: MiniEl | null = null;
+  const priorityAttr = "data-codex-side-chat-priority-section";
   const openTabs = [{
     getAttribute: () => `sidechat:${sideId}`,
     querySelector: (s: string) => s === ':scope > [data-app-shell-tab-close-button]' ? {} : null,
@@ -905,6 +907,8 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
       if (sel === "[data-app-action-sidebar-thread-id]") return sidebarRows;
       if (sel === '[data-codex-side-chat-parent="true"]') return parentHost.getAttribute("data-codex-side-chat-parent") === "true" ? [parentHost] : [];
       if (sel === '[data-tab-id^="sidechat:"]') return openTabs;
+      if (sel === '[role="list"][class*="priority-list"] > *') return priorityListRef?.children || [];
+      if (sel === `[${priorityAttr}]`) return (priorityListRef?.children || []).filter(c => c.getAttribute(priorityAttr) !== null);
       return [];
     },
   };
@@ -938,7 +942,8 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
   assert.equal(parentHost.getAttribute("data-codex-side-chat-active"), "true");
   const hiddenStyle = head.children.find(c => c.id === "codex-plus-side-chat-tree-hidden-rows");
   assert.ok(hiddenStyle?.textContent.includes(childId), "父对话可见时隐藏子对话原生平级行");
-  assert.match(hiddenStyle?.textContent || "", /:not\(\[role="list"\]\[class\*="priority-list"\] > :has\(> \[data-sidebar-sticky-heading="true"\] button\[aria-haspopup="menu"\]\) \*\)/, "隐藏规则放行优先事项区块");
+  assert.match(hiddenStyle?.textContent || "", /:not\(\[data-codex-side-chat-priority-section\] \*\)/, "隐藏规则靠区块标记放行优先事项区块");
+  assert.doesNotMatch(hiddenStyle?.textContent || "", /:not\([^)]*:has\(/, "规则的 :not() 里不能带 :has()：那会让页面任何变动都整页重算样式");
   assert.equal(childNativeRow.getAttribute("inert"), "");
   assert.equal(parentRow.getAttribute("inert"), null);
 
@@ -966,7 +971,10 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
   todaySection.appendChild(todayChildRow);
   priorityList.appendChild(todaySection);
   sidebarRows = [parentRow, priorityChildRow, todayChildRow];
+  priorityListRef = priorityList;
   api.refreshTree();
+  assert.equal(prioritySection.getAttribute(priorityAttr), "", "优先事项区块打上放行标记");
+  assert.equal(todaySection.getAttribute(priorityAttr), null, "日期分组不能被标成优先事项");
   assert.equal(priorityChildRow.getAttribute("inert"), null, "优先事项里的子侧聊行不能被设 inert");
   assert.equal(todayChildRow.getAttribute("inert"), "", "日期分组里的子侧聊行仍应设 inert");
   sidebarRows = [parentRow, childNativeRow];
@@ -996,6 +1004,7 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
   sidebarRows = [childNativeRow];
   api.refreshTree();
   assert.equal(head.children.find(c => c.id === "codex-plus-side-chat-tree-hidden-rows"), undefined);
+  assert.equal(prioritySection.getAttribute(priorityAttr), null, "没有要隐藏的行时摘掉区块标记");
   assert.equal(childNativeRow.getAttribute("inert"), null);
   sidebarRows = [parentRow, childNativeRow];
   api.refreshTree();
@@ -1040,7 +1049,7 @@ test("清单声明 native 权限与删除路由、自带后台，并登记侧聊
     routes: ["/delete"],
   });
   assert.deepEqual(manifest.backend, { script: "backend/main.mjs" });
-  assert.equal(manifest.version, "1.1.3");
+  assert.equal(manifest.version, "1.1.4");
   const h = harness();
   assert.deepEqual(h.registrations, [
     '[data-codex-plus-ext="side-chat-save"]',
