@@ -14,6 +14,9 @@ const codexPlusImageCapsuleLegacyMapOpening = `${codexPlusImageCapsuleMapMarker}
 const codexPlusImageCapsuleLegacyMapClosing = "Always resolve every [Image #N], 图片N, or 图N mentioned by the user to its exact mapped image above.";
 const codexPlusImageCapsuleStyleId = "codex-plus-image-capsule-style";
 const codexPlusImageCapsuleHiddenAttr = "data-codex-plus-image-map-hidden";
+// 打在被藏掉的映射块的前一个元素上，样式据此去掉它的下边距。不用 :has() 配相邻兄弟的写法选它：
+// 那种写法会被浏览器拿去试页面上每一个元素，之后页面任何一处增删节点都要重算几百个元素的样式。
+const codexPlusImageCapsuleBeforeHiddenAttr = "data-codex-plus-image-map-before-hidden";
 const codexPlusImageCapsuleTileHiddenAttr = "data-codex-plus-inline-tile-hidden";
 const codexPlusImageCapsuleSentTileHiddenAttr = "data-codex-plus-sent-tile-hidden";
 const codexPlusImageCapsuleLaneCollapsedAttr = "data-codex-plus-inline-lane-collapsed";
@@ -341,6 +344,20 @@ function codexPlusImageCapsuleStripMapFromEditor(view) {
 
 // Markdown may split the generated mapping into a paragraph, lists, and a closing paragraph.
 // Keep the original nodes so the host can still re-render them and disabling the extension restores display.
+/** 给每个被藏掉的映射块的前一个元素打标记，并摘掉 root 里过期的标记；只在变化时写 DOM。 */
+function codexPlusImageCapsuleSyncBeforeHidden(root, hiddenBlocks) {
+  const before = new Set();
+  for (const block of hiddenBlocks) {
+    const prev = block.previousElementSibling;
+    if (!prev) continue;
+    before.add(prev);
+    if (prev.getAttribute(codexPlusImageCapsuleBeforeHiddenAttr) !== "true") prev.setAttribute(codexPlusImageCapsuleBeforeHiddenAttr, "true");
+  }
+  for (const el of root.querySelectorAll(`[${codexPlusImageCapsuleBeforeHiddenAttr}]`)) {
+    if (!before.has(el)) el.removeAttribute(codexPlusImageCapsuleBeforeHiddenAttr);
+  }
+}
+
 function codexPlusImageCapsuleFindRenderedMap(bubble) {
   const none = { blocks: [], text: "" };
   const normalize = (value) => String(value || "").replaceAll(String.fromCharCode(96), "").replace(/\s+/g, " ").trim();
@@ -790,6 +807,7 @@ if (typeof globalThis !== "undefined") {
     codexPlusImageCapsuleMapBlockRanges,
     codexPlusImageCapsuleStripMapFromEditor,
     codexPlusImageCapsuleFindRenderedMap,
+    codexPlusImageCapsuleSyncBeforeHidden,
     codexPlusImageCapsuleMappedNumbers,
     codexPlusImageCapsuleSentTiles,
     codexPlusImageCapsuleSyncTurnParams,
@@ -824,7 +842,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
       [${codexPlusImageCapsuleHiddenAttr}="true"] {
         display: none !important;
       }
-      .rich-text-user-turn > :has(+ [${codexPlusImageCapsuleHiddenAttr}="true"]) {
+      .rich-text-user-turn > [${codexPlusImageCapsuleBeforeHiddenAttr}="true"] {
         margin-bottom: 0 !important;
         margin-block-end: 0 !important;
       }
@@ -1402,6 +1420,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
       for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleHiddenAttr}="true"]`)) {
         if (!hiddenNow.has(el)) el.removeAttribute(codexPlusImageCapsuleHiddenAttr);
       }
+      codexPlusImageCapsuleSyncBeforeHidden(document, hiddenNow);
     }
 
     function resolvePoolForOutgoingRequest(params) {
@@ -1660,6 +1679,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleHiddenAttr}]`)) {
           el.removeAttribute(codexPlusImageCapsuleHiddenAttr);
         }
+        codexPlusImageCapsuleSyncBeforeHidden(document, []);
         for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleChipAttr}]`)) {
           if (el.classList.contains("codex-plus-sent-img-chip")) {
             const num = el.getAttribute(codexPlusImageCapsuleChipAttr);

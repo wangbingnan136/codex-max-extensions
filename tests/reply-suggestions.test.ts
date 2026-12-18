@@ -46,7 +46,7 @@ function harness(
   messages: any[] = [],
   paragraphs: any[] = [],
   bubbles: any[] = [],
-  options: { withMutationObserver?: boolean } = {},
+  options: { withMutationObserver?: boolean; nodes?: any[] } = {},
 ) {
   const intercepts = new Map<string, Function>();
   const scans: Array<() => void> = [];
@@ -74,7 +74,9 @@ function harness(
       if (selector === ".thread-scroll-container") return [root];
       if (selector === "[data-user-message-bubble]") return bubbles;
       if (selector.endsWith(" p")) return paragraphs;
-      if (selector === "[data-codex-plus-reply-hidden]") return [...paragraphs, ...bubbles].filter(n => n.hasAttribute("data-codex-plus-reply-hidden"));
+      // nodes：段落和气泡之外、真实页面里同样查得到的元素（如段落间的空行块）。
+      const marked = /^\[(data-codex-plus-reply-(?:before-)?hidden)\]$/.exec(selector);
+      if (marked) return [...paragraphs, ...bubbles, ...(options.nodes ?? [])].filter(n => n.hasAttribute(marked[1]));
       return [];
     },
     execCommand: (command: string, _ui: boolean, text: string) => { execCalls.push([command, text]); return true; },
@@ -157,6 +159,35 @@ test("后续建议：清单登记为 reply-suggestions，默认注入 turn/start
   assert.equal(other.params.input.length, 0, "其它请求不改");
   const noInput: any = handler!({ method: "turn/start", params: {} }, next);
   assert.deepEqual(noInput.params, {}, "没有 input 时原样放行");
+});
+
+test("中断后编辑重发：正文丢了末尾换行时，只给复用的指令补回段落分隔", () => {
+  const handler = harness().intercepts.get("codex/request")!;
+  const next = (value: any) => value;
+  const original = handler({ method: "turn/start", params: { input: [{ type: "text", text: "原文\n" }] } }, next);
+  const instruction = original.params.input[1];
+  const edited = { type: "text", text: "改过的正文", text_elements: [{ placeholder: "附件" }] };
+  const image = { type: "localImage", path: "/tmp/test.png" };
+  for (const method of ["turn/start", "turn/steer"]) {
+    const request = { method, params: { input: [edited, image, instruction] } };
+    const sent = handler(request, next);
+    assert.equal(sent.params.input[2].text, "\n" + instruction.text);
+    assert.equal(sent.params.input.length, 3);
+    assert.equal(sent.params.input[0], edited);
+    assert.equal(sent.params.input[1], image);
+    assert.equal(handler(sent, next), sent, "重复经过中间件时保留同一份参数");
+    assert.equal(handler(original, next), original, "不改写原始历史记录");
+    assert.ok(instruction.text.startsWith("[[codex-max-next-instruction]]"));
+    for (const input of [
+      [edited, { type: "text", text: "[[codex-max-next-instruction]] 用户写的例子" }],
+      [edited, { ...instruction, text_elements: [{ placeholder: "保留" }] }],
+      [{ type: "text", text: "<heartbeat>check</heartbeat>" }, instruction],
+      [edited, instruction, { type: "text", text: "后文" }],
+    ]) {
+      const untouched = { method, params: { input } };
+      assert.equal(handler(untouched, next), untouched);
+    }
+  }
 });
 
 test("后续建议：遇到提问卡片回包与官方结构化控制信封时原样放行，不破坏头尾闭合解析", () => {
@@ -316,6 +347,39 @@ test("保留用户引用的标记、以示例开头的普通段落和代码片�
   assert.match(text.nodeValue, /原样保留$/);
 });
 
+test("重发记录的同一段落内只隐藏末尾的 br 和指令 span，复用和停用后恢复", () => {
+  const bubble = fakeNode();
+  const p = fakeNode("p");
+  p.closest = (s: string) => s === "[data-user-message-bubble]" ? bubble : null;
+  bubble.appendChild(p);
+  const body = fakeNode("span");
+  body.textContent = "改过的正文";
+  const br = fakeNode("br");
+  const tail = fakeNode("span");
+  tail.textContent = instructionText();
+  const nodes = [body, br, tail];
+  for (const [i, node] of nodes.entries()) {
+    node.tagName = node.tag.toUpperCase();
+    node.previousSibling = node.previousElementSibling = nodes[i - 1];
+    node.nextSibling = node.nextElementSibling = nodes[i + 1];
+    p.appendChild(node);
+  }
+  p.lastChild = tail;
+  Object.defineProperty(p, "textContent", { get: () => nodes.map(n => n.textContent).join("") });
+  const h = harness([], [p], [bubble], { nodes });
+  const hidden = () => [p, ...nodes].filter(node => node.hasAttribute("data-codex-plus-reply-hidden")).map(node => node.tag);
+  assert.deepEqual(hidden(), ["br", "span"]);
+  assert.equal(body.textContent, "改过的正文");
+  tail.textContent = "[[codex-max-next-instruction]] 只是示例";
+  h.refresh();
+  assert.deepEqual(hidden(), []);
+  tail.textContent = legacyInstruction;
+  h.refresh();
+  assert.deepEqual(hidden(), ["br", "span"]);
+  h.dispose();
+  assert.deepEqual(hidden(), []);
+});
+
 test("后续建议：只藏独立的注入段落、它前面的空行块和纯文本气泡尾行，不碰正常正文", () => {
   const userParagraph = fakeNode("p");
   userParagraph.textContent = "wifi切换到之前的环境了，继续吧";
@@ -353,10 +417,23 @@ test("后续建议：只藏独立的注入段落、它前面的空行块和纯�
     get: () => plainTextNode.nodeValue,
   });
 
-  const h = harness([], [userParagraph, userParagraph2, instruction, suggestion, body, prose], [plainBubble]);
+  userParagraph2.nextElementSibling = trailingSpacer;
+  trailingSpacer.nextElementSibling = instruction;
+  // 标记过期的情形：后面那个块已经不是被藏的块了。
+  const stale = fakeNode("p");
+  stale.setAttribute("data-codex-plus-reply-before-hidden", "true");
+  stale.nextElementSibling = body;
+
+  const h = harness([], [userParagraph, userParagraph2, instruction, suggestion, body, prose], [plainBubble], { nodes: [trailingSpacer, stale] });
   h.expose.codexPlusReplySuggestionsHideMarkers();
   assert.equal(instruction.hasAttribute("data-codex-plus-reply-hidden"), true);
   assert.equal(trailingSpacer.hasAttribute("data-codex-plus-reply-hidden"), true, "注入指令前的段落空行块一并藏掉，不留底部空白");
+  assert.equal(userParagraph2.getAttribute("data-codex-plus-reply-before-hidden"), "true", "被藏的块前面那一段打上标记，样式据此去掉它的下边距");
+  assert.equal(userParagraph.hasAttribute("data-codex-plus-reply-before-hidden"), false, "后面不是被藏的块，不打标记");
+  assert.equal(stale.hasAttribute("data-codex-plus-reply-before-hidden"), false, "过期的标记被摘掉");
+  const css = h.appended.map((node: any) => node.textContent).join("\n");
+  assert.match(css, /\.rich-text-user-turn>\[data-codex-plus-reply-before-hidden="true"\],\[data-markdown-text-style="assistant-message"\]>\[data-codex-plus-reply-before-hidden="true"\]\{margin-bottom:0!important/);
+  assert.doesNotMatch(css, /:has\(/, "不用 :has() 选前一个元素：它会让页面每次增删节点都重算几百个元素的样式");
   assert.equal(betweenUserParagraphsSpacer.style.display, undefined, "用户自己两段之间的空行块保留");
   assert.equal(suggestion.hasAttribute("data-codex-plus-reply-hidden"), true);
   assert.equal(body.style.display, undefined, "正常正文不动");
@@ -365,7 +442,10 @@ test("后续建议：只藏独立的注入段落、它前面的空行块和纯�
   instruction.textContent = "虚拟列表复用这个段落时的新正文";
   h.refresh();
   assert.equal(instruction.hasAttribute("data-codex-plus-reply-hidden"), false);
+  assert.equal(trailingSpacer.hasAttribute("data-codex-plus-reply-hidden"), false);
+  assert.equal(userParagraph2.hasAttribute("data-codex-plus-reply-before-hidden"), false, "块不再隐藏时，前一段的标记一并摘掉");
   h.dispose();
+  assert.equal([userParagraph2, trailingSpacer, suggestion].some(node => node.hasAttribute("data-codex-plus-reply-before-hidden") || node.hasAttribute("data-codex-plus-reply-hidden")), false, "停用后不留任何标记");
   assert.match(plainTextNode.nodeValue, /codex-max-next-instruction/);
 });
 
@@ -548,6 +628,8 @@ test("重新编辑历史消息时从编辑器文档删除重复尾行，保留�
   assert.deepEqual(paragraphs.deleted, [[6, paragraphs.size]], "保留正文和用户原有的一个空段");
   const hardBreaks = openEditor(["正文\n\n" + body]);
   assert.deepEqual(hardBreaks.deleted, [[3, hardBreaks.size]]);
+  const resent = openEditor(["正文\n" + body]);
+  assert.deepEqual(resent.deleted, [[3, resent.size]], "再次打开重发记录编辑时只保留正文");
   assert.deepEqual(openEditor(["示例", body, "后文"]).deleted, []);
   assert.deepEqual(openEditor([body], true).deleted, []);
 });

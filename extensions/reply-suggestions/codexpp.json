@@ -1,7 +1,7 @@
 {
   "id": "reply-suggestions",
   "name": "后续建议",
-  "version": "1.0.2",
+  "version": "1.0.4",
   "description": "在输入框上方给出最后一条回复的 3 到 5 条可点击后续消息，回复流式输出时先隐藏；点击后只填入输入框草稿，不会自动发送。停用后不再注入生成指令，也不再显示建议。",
   "engines": { "codexpp": 1 },
   "renderer": ["main.js"]
