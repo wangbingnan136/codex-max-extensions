@@ -101,6 +101,19 @@
     compacting: false,
   };
 
+  /**
+   * 改文字时原地改已有的文字节点。textContent 会把节点换掉，在 Codex 页面里每换一次都要重算上百个元素的样式
+   * （实测 10 次替换 84ms，原地改 0.8ms）。
+   */
+  function codexPlusUsageSetText(node, text) {
+    const first = node.firstChild;
+    if (first?.nodeType === 3 && !first.nextSibling) {
+      if (first.data !== text) first.data = text;
+    } else {
+      node.textContent = text;
+    }
+  }
+
   function codexPlusUsageVisible(node) {
     if (!node || typeof node.getBoundingClientRect !== "function") return false;
     const rect = node.getBoundingClientRect?.();
@@ -1079,17 +1092,17 @@
     }
     codexPlusUsageState.lastFingerprint = fingerprint;
 
-    parts.auto.textContent = threshold ? `${text.auto} ${codexPlusUsageFormatShortK(threshold)}` : text.auto;
+    codexPlusUsageSetText(parts.auto, threshold ? `${text.auto} ${codexPlusUsageFormatShortK(threshold)}` : text.auto);
     parts.auto.title = text.autoHelp;
-    parts.speed.value.textContent = text.speed(speed);
-    parts.ttft.value.textContent = text.ttft(firstToken);
-    parts.cache.value.textContent = text.cache(cache);
-    parts.context.value.textContent = text.context(context);
+    codexPlusUsageSetText(parts.speed.value, text.speed(speed));
+    codexPlusUsageSetText(parts.ttft.value, text.ttft(firstToken));
+    codexPlusUsageSetText(parts.cache.value, text.cache(cache));
+    codexPlusUsageSetText(parts.context.value, text.context(context));
     parts.heat.item.dataset.hidden = heat ? "false" : "true";
     parts.heat.item.dataset.state = heatState;
-    parts.heat.value.textContent = heat
+    codexPlusUsageSetText(parts.heat.value, heat
       ? heatState === "hot" ? text.heatHot : heatState === "warm" ? text.heatWarm : text.heatCold
-      : "";
+      : "");
     parts.heat.item.title = text.heatTitle(heat);
     if (!prefs.showCacheHeat && codexPlusUsageState.popover) codexPlusUsageClosePopover();
     if (parts.ring) {
@@ -1705,7 +1718,7 @@
         row.insertBefore(badge, time || null);
       }
       const total = text.turnUsage(codexPlusUsageFormatNumber(usage.total));
-      badge.textContent = total;
+      codexPlusUsageSetText(badge, total);
       badge.setAttribute("aria-label", total);
       badge.setAttribute("title", text.turnUsageTitle(usage));
     }
