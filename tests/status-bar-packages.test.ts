@@ -94,7 +94,7 @@ test("用量状态栏：经 composer.below 插槽挂载、提供 codexpp.usage�
   assert.deepEqual(h.slots.map((slot) => slot.slot), ["composer.below"]);
   assert.equal(h.scope.codexPlusUsageState.running, true, "拓展装上即开始");
   assert.deepEqual(h.legacyDisposed, ["usage"], "先停掉旧版注入里的内置用量状态栏");
-  assert.deepEqual([...h.listeners.keys()].sort(), ["agent/status", "codex/turn/completed"]);
+  assert.deepEqual([...h.listeners.keys()].sort(), ["agent/status", "codex/item/agentMessage/delta", "codex/turn/completed", "codex/turn/started"]);
   assert.equal(h.scans.length, 1, "消息节点重建时只走公开的轻量扫描");
   assert.ok(h.styles.has("codex-plus-usage-statusline-style"));
   assert.equal(h.styles.get("codex-plus-usage-statusline-style")!.dataset.codexPlusExt, "usage-statusline", "插入的节点带归属标记");
@@ -128,4 +128,47 @@ test("用量状态栏：经 composer.below 插槽挂载、提供 codexpp.usage�
   assert.equal(h.services.has("codexpp.usage"), false);
   assert.equal([...h.listeners.values()].reduce((sum, list) => sum + list.length, 0), 0);
   assert.equal(h.scans.length, 0);
+});
+
+test("状态栏只用 Codex 计时，首字和首 token 分开，压缩后的上下文单独显示", () => {
+  const h = harness("usage-statusline", ["statusline.js", "main.js"],
+    ["codexPlusUsageState", "codexPlusUsageHost", "codexPlusUsageRender", "codexPlusUsageSnapshot"], async () => ({}));
+  const { codexPlusUsageState: state, codexPlusUsageHost: host, codexPlusUsageRender: render,
+    codexPlusUsageSnapshot: snapshot } = h.scope;
+  const threadId = "thread-current-1";
+  const turnId = "turn-one";
+  const notify = (method: string, params: any) => h.listeners.get("codex/" + method)![0]({threadId, ...params});
+  const field = () => ({item:{dataset:{}, setAttribute() {}}, value:{textContent:""}});
+  const parts = {auto:{}, speed:field(), ttft:field(), cache:field(), heat:field(), context:field()};
+  state.parts = parts;
+  state.node = {isConnected:true, dataset:{}, setAttribute() {}, remove() {}};
+  host.autoPrefs = () => null;
+  notify("turn/started", {turn:{id:turnId}});
+  notify("item/agentMessage/delta", {turnId:"old", delta:"x"});
+  assert.equal(host.timing(threadId).firstTextMs, undefined);
+  notify("item/agentMessage/delta", {turnId, delta:"x"});
+  const timing = host.timing(threadId);
+  render(snapshot({threadId, timing, events:[]}));
+  assert.match(parts.ttft.value.textContent, /首字 ≈/);
+  const summary = {threadId, turnId, input:352636, cached:352397, output:2101, elapsedMs:53624,
+    compacted:true, lastRequestAt:new Date().toISOString()};
+  const events = [{turn_id:turnId, input_tokens:0, output_tokens:0, total_tokens:30421, context_window:828400}];
+  render(snapshot({threadId, summary, events}));
+  assert.equal(parts.speed.value.textContent, "吞吐 ≈39 tok/s");
+  assert.equal(parts.ttft.value.textContent, "首 token --");
+  assert.equal(parts.cache.value.textContent, "压缩轮命中 99.9%");
+  assert.equal(parts.heat.value.textContent, "预计热");
+  assert.equal(parts.context.value.textContent, "4%");
+  render(snapshot({threadId, events, timing, summary:{...summary, firstTokenMs:9380, textRate:55}}));
+  assert.equal(parts.ttft.value.textContent, "首 token 9.4s");
+  assert.equal(parts.speed.value.textContent, "≈55 tok/s");
+  h.dispose();
+  assert.equal(host.timing(threadId), null);
+});
+
+test("用量状态栏包不申请代理日志权限，后台和页面均不读取第三方日志", () => {
+  const manifest = JSON.parse(packageSource("usage-statusline", ["codexpp.json"]));
+  assert.deepEqual(manifest.permissions.routes, ["/thread-usage-live", "/thread-usage-history", "/diagnostics/log"]);
+  const source = packageSource("usage-statusline", [...manifest.renderer, manifest.backend.script]);
+  assert.doesNotMatch(source, /request-log|magpie|usage\.jsonl|\bfetch\s*\(/i);
 });

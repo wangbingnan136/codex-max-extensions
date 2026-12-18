@@ -1,8 +1,4 @@
-  // 用量状态栏拓展的入口：拓展启用时开始观察输入框、轮询本会话的 token 事件，停用 / 热重载时摘掉状态栏。
-  // 状态栏放进公开插槽 composer.below 给的容器；取数走清单里声明的 /thread-usage-live 与 /request-log/recent。
-  // 解码速度来自请求日志；缓存和上下文仍来自 rollout 尾部。缓存热度与「趁热压缩」用 rollout 的最后请求时间，
-  // 压缩经内置的 sessions 服务（app-server 的 thread/compact/start）。
-  // 算好的读数作为服务 codexpp.usage 提供：cached(threadId?) → { speed, decodeSpeed, outputThroughput, cache, context, stale, modelContextWindow, lastRequestAt, contextTokens } | null。
+  // 只读 Codex 会话用量。首 token 优先使用 Codex 的完成事件，首字计时仅作估算。
   codexPlus.extension({ inject: ["sessions"], apply: (ctx) => {
     const heatPrefsKey = "heatPrefs";
     const readNumber = (value, fallback, min, max) => {
@@ -23,6 +19,11 @@
       };
     };
 
+    const timers = new Map();
+    codexPlusUsageHost.timing = (id) => timers.get(id) || null;
+    codexPlusUsageHost.summary = (threadId, rolloutPath) => ctx.backend?.call(
+      "summary", { threadId, rolloutPath }, { timeout: 3000 },
+    );
     codexPlusUsageHost.call = (route, payload) => ctx.call(route, payload);
     codexPlusUsageHost.diagnose = (event, detail) => ctx.call("/diagnostics/log", { event, detail: detail || {} }).catch(() => {});
     codexPlusUsageHost.legacySessionId = () => codexPlus.currentSession().id;
@@ -103,11 +104,29 @@
       const disposeAgentStatus = ctx.on("agent/status", ({ sessionId, status }) => {
         if (status === "idle" || status === "aborted") onCompleted(sessionId);
       });
+      const disposeStart = ctx.on("codex/turn/started", ({ threadId, turn }) => {
+        if (!threadId || !turn?.id || timers.get(threadId)?.turnId === turn.id) return;
+        timers.delete(threadId);
+        timers.set(threadId, { turnId: turn.id, start: Date.now() });
+        if (timers.size > 32) timers.delete(timers.keys().next().value);
+      });
+      const disposeText = ctx.on("codex/item/agentMessage/delta", ({ threadId, turnId, delta }) => {
+        const timer = timers.get(threadId);
+        if (timer && timer.turnId === turnId && timer.firstTextMs == null && delta) {
+          timer.firstTextMs = Math.max(0, Date.now() - timer.start);
+        }
+      });
       const disposeLegacyCompletion = ctx.on("codex/turn/completed", (params) => {
+        const timer = timers.get(params?.threadId);
+        const ms = params?.turn?.timeToFirstTokenMs;
+        if (timer && timer.turnId === params?.turn?.id && Number.isFinite(ms) && ms >= 0) timer.firstTokenMs = ms;
         onCompleted(params?.threadId);
       });
       startCodexPlusUsageStatusLine();
       return () => {
+        disposeStart?.();
+        disposeText?.();
+        timers.clear();
         disposeLegacyCompletion?.();
         disposeAgentStatus?.();
         disposeScan?.();

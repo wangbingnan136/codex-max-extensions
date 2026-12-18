@@ -1,10 +1,11 @@
 {
   "id": "usage-statusline",
   "name": "用量状态栏",
-  "version": "1.4.2",
-  "description": "在输入框下方显示解码速度、首 token 延迟、缓存命中率、缓存热度和上下文占用，并在已完成消息旁显示该轮最后一次模型调用的 token 用量。缓存有效期、将冷提醒比例与趁热压缩门槛均可自由配置。支持为当前聊天设置自动压缩阈值。",
+  "version": "1.5.0",
+  "description": "根据 Codex 本地会话记录显示本轮缓存命中率、首 token 延迟、估算文字速度和上下文占用。支持消息用量、缓存热度估计与按聊天自动压缩。",
   "engines": { "codexpp": 1 },
   "renderer": ["statusline.js", "main.js"],
+  "backend": { "script": "backend/main.mjs" },
   "config": {
     "showCacheHeat": {
       "type": "boolean",
@@ -14,8 +15,8 @@
     },
     "cacheTtlMinutes": {
       "type": "number",
-      "title": "缓存有效期（分钟）",
-      "description": "距上次请求多久后缓存视为已冷（例如 5 / 15 / 30 / 60 分钟）",
+      "title": "估计缓存有效期（分钟）",
+      "description": "仅用于热度提示，不能保证下次请求命中缓存",
       "default": 15,
       "min": 1,
       "max": 240
@@ -38,6 +39,6 @@
     }
   },
   "permissions": {
-    "routes": ["/thread-usage-live", "/thread-usage-history", "/request-log/recent", "/diagnostics/log"]
+    "routes": ["/thread-usage-live", "/thread-usage-history", "/diagnostics/log"]
   }
 }

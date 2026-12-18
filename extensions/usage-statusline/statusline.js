@@ -1,17 +1,7 @@
   /**
-   * 输入框下方用量状态栏：解码速度 / 首 token 延迟 / 缓存命中率 / 上下文占用，
-   * 以及已完成消息的末次模型调用 token 用量。
-   *
-   * 缓存和上下文来自 Codex 自己写的 rollout 记录（`event_msg.token_count`），解码速度
-   * 来自 codex-max 的请求日志。首 token 延迟也来自同一份请求日志，按输出 token 加权。
-   * 缓存命中 = cached_input_tokens / input_tokens，上下文占用 =
-   * last_token_usage.total_tokens / model_context_window。这里的 model_context_window
-   * 正是 codex-max 注入 model_catalog_json 后 Codex 认到的每模型窗口，所以按模型配置
-   * 窗口的功能会直接反映在这一项上。
-   *
-   * 状态栏的实时数字走 `/thread-usage-live`，宿主只读文件尾部。消息 token 用量需要
-   * 完整 turn 记录，只在进入会话和收到 `turn/completed` 时读取一次 `/thread-usage-history`，
-   * 不参与秒级轮询。
+   * 本轮用量和计时来自扩展后台只读的 Codex 回执与事件。上下文和压缩条件
+   * 单独取 /thread-usage-live，避免把压缩后的占用当成请求。历史只用于消息角标。
+   * 没有后台时，尾部事件只能给出近似值。热度仅按时间估计。
    *
    * 节点放进公开插槽 composer.below 给的容器（输入框下方、卡片外）；没有插槽容器时紧跟在
    * 输入卡片（[data-composer-surface-variant]）之后。旧版 Codex 没有这个属性，退回旧类名或输入框所在的 form，
@@ -28,6 +18,8 @@
     call: () => Promise.reject(new Error("用量状态栏还没装上")),
     diagnose: () => {},
     legacySessionId: () => "",
+    summary: async () => null,
+    timing: () => null,
     /** 缓存热度配置；main.js 从拓展配置与本地快捷覆盖合并。 */
     heatConfig: () => ({
       showCacheHeat: true,
@@ -57,10 +49,6 @@
   const codexPlusUsageWarmupIntervalMs = 2500;
   /** 最近一条 token 事件超过这个时间就认为本轮已经结束，速度值转为淡化显示。 */
   const codexPlusUsageStaleMs = 120000;
-  /** 解码速度取最近多少次已完成请求的加权平均，避免单次短回答放大速度。 */
-  const codexPlusUsageDecodeSampleLimit = 10;
-  /** 首 token 延迟与解码速度共用最近成功请求窗口。 */
-  const codexPlusUsageFirstTokenSampleLimit = codexPlusUsageDecodeSampleLimit;
   /** 低于这个窗口的样本无法区分真实解码与上游整块/压缩下发，不能拿来算速度。 */
   const codexPlusUsageMinTimingWindowMs = 50;
   /** 单路模型流不可能达到这个量级；超过时按整块回放等异常遥测丢弃。 */
@@ -122,10 +110,6 @@
 
   const codexPlusUsageSvgNs = "http://www.w3.org/2000/svg";
 
-  /**
-   * 速度项只显示数字，名称和口径放在悬停提示里。主值是首 token 之后的纯解码速度；
-   * rollout 还能算出含首 token 等待和工具执行的输出吞吐，只放在提示里作对比。
-   */
   function codexPlusUsageText() {
     const language = (document.documentElement?.lang || navigator.language || "").toLowerCase();
     return language.startsWith("zh")
@@ -138,25 +122,28 @@
         invalidThreshold: "请输入非负整数，例如 120000。",
         save: "保存",
         context: (value) => value,
-        heatHot: "热",
-        heatWarm: "将冷",
-        heatCold: "已冷",
+        heatHot: "预计热",
+        heatWarm: "预计将冷",
+        heatCold: "预计冷",
         heatTitle: (heat) => {
           if (!heat) return "";
-          if (heat.state === "cold") return `缓存热度：已冷（距上次请求 ${codexPlusUsageFormatMinutes(heat.elapsedMinutes)}，TTL ${heat.ttlMinutes} 分钟）`;
-          return `缓存热度：${heat.state === "hot" ? "还热" : "将冷"}（距上次请求 ${codexPlusUsageFormatMinutes(heat.elapsedMinutes)}，预计还能热 ${codexPlusUsageFormatMinutes(heat.remainingMinutes)}）`;
+          if (heat.state === "cold") return `按请求间隔估计：已冷（距上次请求 ${codexPlusUsageFormatMinutes(heat.elapsedMinutes)}，TTL ${heat.ttlMinutes} 分钟）`;
+          return `按请求间隔估计：${heat.state === "hot" ? "还热" : "将冷"}（距上次请求 ${codexPlusUsageFormatMinutes(heat.elapsedMinutes)}，预计还能热 ${codexPlusUsageFormatMinutes(heat.remainingMinutes)}）`;
         },
         compact: "趁热压缩上下文",
-        compactCold: "已冷，压缩要按全价读一遍",
+        compactCold: "预计已冷，仍可压缩",
         turnUsage: (value) => `${value} tokens`,
         aria: "用量状态栏",
         separator: "：",
         comma: "，",
-        speedTitle: (value) => `解码速度（decode_tps）${value} tok/s（最近最多 10 次已完成请求的加权平均，按输出 token ÷ 首 token 后的生成耗时；不含首 token 等待和工具执行，并忽略不足 50ms 或超过 5000 tok/s 的异常样本）`,
-        ttftTitle: (value) => `首 token 延迟 ${value}s（最近最多 10 次成功请求的加权平均，按输出 token 加权，包含排队与提示词处理）`,
-        callTitle: (value) => `模型调用吞吐（call_tps）${value} tok/s（最近最多 10 次成功请求，输出 token ÷ 完整请求耗时；含首 token 等待，不含工具执行）`,
-        throughputTitle: (value) => `整轮近似吞吐 ${value} tok/s（由 rollout 相邻 token 事件估算，包含首 token 等待、工具和轮次内等待；不是精确的 e2e_tps，仅作对比）`,
-        cacheTitle: (value) => `缓存命中 ${value}`,
+        throughput: (value) => `吞吐 ${value} tok/s`,
+        firstText: (value) => `首字 ${value}`,
+        compactCache: (value) => `压缩轮命中 ${value}`,
+        speedTitle: (value) => `本轮文字速度 ${value} tok/s（回复正文 token 数 ÷ 各段文字生成总时长，排除工具时间和异常短片段）`,
+        ttftTitle: (value) => `本轮首 token ${value}（Codex 记录的首次输出等待时间）`,
+        firstTextTitle: (value) => `首字 ${value}（本轮开始到第一段可见回复的估计时间）`,
+        throughputTitle: (value) => `近似吞吐 ${value} tok/s（输出 token 数 ÷ 统计时长，含等待和工具执行）`,
+        cacheTitle: (value, partial) => value + (partial ? "（仅有部分用量，按可用记录估算）" : "（本轮缓存输入 ÷ 总输入）"),
         contextTitle: (value) => `上下文占用 ${value}`,
         windowTitle: (value) => `窗口 ${value}`,
         turnUsageTitle: (usage) => [
@@ -177,25 +164,28 @@
         invalidThreshold: "Enter a non-negative integer, e.g. 120000.",
         save: "Save",
         context: (value) => value,
-        heatHot: "hot",
-        heatWarm: "cooling",
-        heatCold: "cold",
+        heatHot: "est. hot",
+        heatWarm: "est. cooling",
+        heatCold: "est. cold",
         heatTitle: (heat) => {
           if (!heat) return "";
-          if (heat.state === "cold") return `Cache heat: cold (last request ${codexPlusUsageFormatMinutes(heat.elapsedMinutes)} ago, TTL ${heat.ttlMinutes} min)`;
-          return `Cache heat: ${heat.state === "hot" ? "hot" : "cooling"} (last request ${codexPlusUsageFormatMinutes(heat.elapsedMinutes)} ago, about ${codexPlusUsageFormatMinutes(heat.remainingMinutes)} left)`;
+          if (heat.state === "cold") return `Estimated heat: cold (last request ${codexPlusUsageFormatMinutes(heat.elapsedMinutes)} ago, TTL ${heat.ttlMinutes} min)`;
+          return `Estimated heat: ${heat.state === "hot" ? "hot" : "cooling"} (last request ${codexPlusUsageFormatMinutes(heat.elapsedMinutes)} ago, about ${codexPlusUsageFormatMinutes(heat.remainingMinutes)} left)`;
         },
         compact: "Compact while warm",
-        compactCold: "Cold — compaction will read at full price",
+        compactCold: "Likely cold, compact anyway",
         turnUsage: (value) => `${value} tokens`,
         aria: "Usage status line",
         separator: ": ",
         comma: ", ",
-        speedTitle: (value) => `Decode speed (decode_tps) ${value} tok/s (token-weighted average of up to 10 completed requests, using output tokens ÷ generation time after the first token; excludes first-token wait and tool runs, and ignores anomalous samples below 50ms or above 5000 tok/s)`,
-        ttftTitle: (value) => `First-token latency ${value}s (token-weighted average of up to 10 successful requests, including queueing and prompt processing)`,
-        callTitle: (value) => `Model-call throughput (call_tps) ${value} tok/s (up to 10 successful requests, output tokens ÷ full request time; includes first-token wait and excludes tool runs)`,
-        throughputTitle: (value) => `Approximate turn throughput ${value} tok/s (estimated from adjacent rollout token events and includes first-token wait, tools, and in-turn waiting; not exact e2e_tps, shown only for comparison)`,
-        cacheTitle: (value) => `Cache hit ${value}`,
+        throughput: (value) => `Throughput ${value} tok/s`,
+        firstText: (value) => `First text ${value}`,
+        compactCache: (value) => `Compact turn hit ${value}`,
+        speedTitle: (value) => `Estimated text speed ${value} tok/s (visible tokens over message generation time, excluding tools and anomalous samples)`,
+        ttftTitle: (value) => `First token ${value} (this turn, reported by Codex)`,
+        firstTextTitle: (value) => `First text ${value} (estimated wait for the first visible message)`,
+        throughputTitle: (value) => `Estimated throughput ${value} tok/s (includes waiting and tool execution)`,
+        cacheTitle: (value, partial) => value + (partial ? " (estimated from available samples)" : " (cached input / total input for this turn)"),
         contextTitle: (value) => `Context used ${value}`,
         windowTitle: (value) => `window ${value}`,
         turnUsageTitle: (usage) => [
@@ -224,7 +214,7 @@
   }
 
   /**
-   * 缓存热度：距最后一次模型请求的时间对照 TTL。
+   * 按请求间隔估计：距最后一次模型请求的时间对照 TTL。
    * 剩余比例高于 warmRemainPercent（缺省 1/3，即已过 < 2/3 TTL）为热，超过 TTL 为已冷。
    */
   function codexPlusUsageCacheHeat(lastRequestAt, ttlMinutes, nowMs, warmRemainPercent) {
@@ -279,7 +269,7 @@
       .turn-action-controls>[data-codex-plus-turn-usage]{display:inline-flex;align-items:center;min-height:20px;margin-left:6px;color:var(--color-token-text-tertiary,rgba(180,180,190,.86));font-size:12px;line-height:17px;font-variant-numeric:tabular-nums;white-space:nowrap;user-select:none}
       /* 本轮结束超过阈值只淡化速度：缓存命中与上下文占用仍然是当前值，不该跟着变灰。 */
       #${codexPlusUsageStatusLineId}[data-stale="true"] .codex-plus-usage-item[data-usage="speed"]{opacity:.55}
-      /* 缓存热度：热 / 将冷 / 已冷，语义色与内存守护一致，兼顾浅米色与深色主题。 */
+      /* 按请求间隔估计：热 / 将冷 / 已冷，语义色与内存守护一致，兼顾浅米色与深色主题。 */
       #${codexPlusUsageStatusLineId} .codex-plus-usage-item[data-usage="heat"]{
         cursor:pointer;border-radius:999px;padding:1px 6px;margin:0 -4px;
         transition:background-color .15s ease,color .15s ease;
@@ -812,87 +802,17 @@
     if (typeof turnId === "string" && turnId) {
       while (start > 0 && events[start - 1].turn_id === turnId) start -= 1;
     }
-    return events.slice(start);
-  }
-
-  /**
-   * 解码速度：请求日志里 `duration_ms - first_token_ms` 是首 token 后的生成时间。
-   * 对最近最多 10 次成功请求做 token 加权，避免很短的请求把平均值放大。缺少首 token
-   * 时间、输出为空或线程不匹配的记录不进入样本；没有合格样本时返回 null。
-   */
-  function codexPlusUsageDecodeRate(requests, threadId) {
-    if (!Array.isArray(requests)) return null;
-    let tokens = 0;
-    let seconds = 0;
-    let samples = 0;
-    for (const request of requests) {
-      if (samples >= codexPlusUsageDecodeSampleLimit) break;
-      const requestThreadId = String(request?.threadId || "");
-      if (threadId && requestThreadId !== threadId) continue;
-      if (request?.success !== true) continue;
-      const outputTokens = Number(request?.usage?.outputTokens) || 0;
-      const durationMs = Number(request?.durationMs) || 0;
-      const firstTokenMs = request?.firstTokenMs == null
-        ? Number.NaN
-        : Number(request.firstTokenMs);
-      const decodeWindowMs = durationMs - firstTokenMs;
-      if (!Number.isFinite(firstTokenMs) || firstTokenMs < 0
-        || !codexPlusUsageTimingSampleIsPlausible(outputTokens, decodeWindowMs)) continue;
-      tokens += outputTokens;
-      seconds += decodeWindowMs / 1000;
-      samples += 1;
+    // 兼容旧版宿主时只用连续的本轮事件。同一个累计输出的重报不能改变时间基线。
+    const segment = [];
+    for (const event of events.slice(start)) {
+      if (!(event.input_tokens > 0 || event.output_tokens > 0 || event.turn_output_tokens > 0)) continue;
+      const previous = segment.at(-1);
+      if (previous && event.turn_output_tokens > 0 && event.turn_output_tokens === previous.turn_output_tokens
+          && event.input_tokens === previous.input_tokens && event.output_tokens === previous.output_tokens
+          && event.cached_input_tokens === previous.cached_input_tokens) continue;
+      segment.push(event);
     }
-    return seconds > 0 ? tokens / seconds : null;
-  }
-
-  /**
-   * 模型调用吞吐（call_tps）：输出 token 除以完整请求耗时，包含首 token 等待，
-   * 不包含工具执行。与 decode_tps 分开聚合，不能拿解码速度冒充接口调用速度。
-   */
-  function codexPlusUsageCallRate(requests, threadId) {
-    if (!Array.isArray(requests)) return null;
-    let tokens = 0;
-    let seconds = 0;
-    let samples = 0;
-    for (const request of requests) {
-      if (samples >= codexPlusUsageDecodeSampleLimit) break;
-      const requestThreadId = String(request?.threadId || "");
-      if (threadId && requestThreadId !== threadId) continue;
-      if (request?.success !== true) continue;
-      const outputTokens = Number(request?.usage?.outputTokens) || 0;
-      const durationMs = Number(request?.durationMs) || 0;
-      if (!codexPlusUsageTimingSampleIsPlausible(outputTokens, durationMs)) continue;
-      tokens += outputTokens;
-      seconds += durationMs / 1000;
-      samples += 1;
-    }
-    return seconds > 0 ? tokens / seconds : null;
-  }
-
-  /**
-   * 首 token 延迟：与解码速度共用最近 10 次成功请求，按输出 token 加权。
-   * 短请求不应和长回答等权，否则一个很小的请求会把真实等待感冲淡。
-   */
-  function codexPlusUsageFirstTokenMs(requests, threadId) {
-    if (!Array.isArray(requests)) return null;
-    let weightedMs = 0;
-    let tokens = 0;
-    let samples = 0;
-    for (const request of requests) {
-      if (samples >= codexPlusUsageFirstTokenSampleLimit) break;
-      const requestThreadId = String(request?.threadId || "");
-      if (threadId && requestThreadId !== threadId) continue;
-      if (request?.success !== true) continue;
-      const outputTokens = Number(request?.usage?.outputTokens) || 0;
-      const firstTokenMs = request?.firstTokenMs == null
-        ? Number.NaN
-        : Number(request.firstTokenMs);
-      if (outputTokens <= 0 || !Number.isFinite(firstTokenMs) || firstTokenMs < 0) continue;
-      weightedMs += firstTokenMs * outputTokens;
-      tokens += outputTokens;
-      samples += 1;
-    }
-    return tokens > 0 ? weightedMs / tokens : null;
+    return segment;
   }
 
   /**
@@ -945,7 +865,9 @@
     const output = Math.max(0, Number(value.outputTokens) || 0);
     const reasoning = Math.max(0, Number(value.reasoningTokens) || 0);
     const reportedTotal = Math.max(0, Number(value.totalTokens) || 0);
-    const total = reportedTotal || input + cached + output;
+    // cached 是 input 的子集。零输入、零输出、仅 total 的压缩快照不属于消息用量。
+    if (value.inputTokens === 0 && value.outputTokens === 0 && !cached) return null;
+    const total = reportedTotal || input + output;
     if (total <= 0 && input <= 0 && cached <= 0 && output <= 0) return null;
     return {
       total,
@@ -964,10 +886,11 @@
     let cached = 0;
     for (const event of segment) {
       const currentInput = Number(event.input_tokens) || 0;
-      const currentCached = Number(event.cached_input_tokens) || 0;
+      const currentCached = event.cached_input_tokens;
       if (currentInput > 0) {
         input += currentInput;
-        cached += Math.max(0, Math.min(currentCached, currentInput));
+        if (!Number.isFinite(currentCached) || currentCached < 0 || currentCached > currentInput) return null;
+        cached += currentCached;
       }
     }
     return input > 0 ? codexPlusUsagePercent(cached, input) : null;
@@ -976,23 +899,7 @@
   /** 单个区间超过这个时长就当作长停顿（等审批、挂起、断线重连），不计入吞吐。 */
   const codexPlusUsageMaxIntervalSeconds = 120;
 
-  /**
-   * 输出吞吐（token/s），issue #2636。
-   *
-   * Codex 只在每次模型调用结束时写一条 token_count，拿不到首个 token 的时间，事件
-   * 间隔里同时包含首 token 等待、解码和工具执行，所以这里只能给「吞吐」，不能叫
-   * 生成速度 / 解码速度，界面上也按这个口径命名。
-   *
-   * 口径：本轮各区间的输出 token 求和 ÷ 对应时长求和。不能对各区间速率等权平均：
-   * 工具步骤输出少、耗时长，最终回答输出多、耗时短，等权平均会让几十 token 的工具
-   * 步骤和上千 token 的回答同样有分量（issue 的算例：10.46 / 14.11 / 109.83 等权得
-   * 44.8，按总量是 1781 / 54.293 ≈ 32.8）。
-   *
-   * 不合格的区间整段剔除（分子分母一起剔）：累计输出没增长（重复记录 / 非单调）、
-   * 间隔过短（同一批写入）、间隔过长（中间停了很久）。没有合格区间时返回 null，
-   * 界面显示 `--`。turn_output_tokens 是历史字段名，实际为会话累计输出，需用真实
-   * 轮 id 切段。
-   */
+  // 旧宿主仅能在相邻的有效采样间估算吞吐，包含工具和等待。
   function codexPlusUsageRate(events) {
     const segment = codexPlusUsageLatestTurn(events);
     let tokens = 0;
@@ -1010,42 +917,54 @@
       tokens += currentOutput - previousOutput;
       seconds += interval;
     }
-    return seconds > 0 ? tokens / seconds : null;
+    return seconds > 0 && tokens / seconds <= 5000 ? tokens / seconds : null;
   }
 
   function codexPlusUsageSnapshot(source) {
     const bundle = Array.isArray(source) ? { events: source } : source && typeof source === "object" ? source : {};
     const events = Array.isArray(bundle.events) ? bundle.events : [];
-    if (!Array.isArray(events) || !events.length) return null;
-    const latest = events[events.length - 1];
-    const observedAt = Date.parse(latest.t);
-    const outputThroughput = codexPlusUsageRate(events);
+    const latest = events.at(-1) || {};
+    const native = bundle.threadId && bundle.summary?.threadId === bundle.threadId && bundle.summary?.turnId
+      ? bundle.summary : null;
+    const timer = bundle.timing;
+    if (!events.length && !native && timer?.firstTextMs == null && timer?.firstTokenMs == null) return null;
+    const turnId = native?.turnId || latest.turn_id || timer?.turnId;
+    const timing = timer?.turnId === turnId ? timer : null;
+    const segment = codexPlusUsageLatestTurn(events);
+    const lastCall = segment.findLast(e => e.input_tokens > 0 || e.output_tokens > 0);
+    const lastRequestAt = native ? native.lastRequestAt : lastCall?.t;
+    const elapsed = native?.elapsedMs;
+    const outputThroughput = native
+      ? (codexPlusUsageTimingSampleIsPlausible(native.output, elapsed) ? native.output * 1000 / elapsed : null)
+      : codexPlusUsageRate(events);
+    const rate = native?.textRate ?? null;
+    const cache = native
+      ? (native.cached == null ? null : codexPlusUsagePercent(native.cached, native.input))
+      : codexPlusUsageTurnCache(events);
+    const observedAt = Date.parse(lastRequestAt || latest.t);
     return {
       speed: outputThroughput,
-      decodeSpeed: codexPlusUsageDecodeRate(bundle.requests, String(bundle.threadId || latest.thread_id || "")),
-      firstTokenMs: codexPlusUsageFirstTokenMs(bundle.requests, String(bundle.threadId || latest.thread_id || "")),
-      callTps: codexPlusUsageCallRate(bundle.requests, String(bundle.threadId || latest.thread_id || "")),
-      outputThroughput,
-      cache: codexPlusUsageTurnCache(events),
+      decodeSpeed: null, callTps: null, // 保留服务字段，没有逐请求解码计时。
+      textRate: rate,
+      firstTokenMs: native?.firstTokenMs ?? timing?.firstTokenMs ?? null,
+      firstTextMs: native?.firstTextMs ?? timing?.firstTextMs ?? null,
+      outputThroughput, cache,
+      partial: !native || native.partial === true,
+      compacted: native?.compacted === true,
       context: codexPlusUsagePercent(Number(latest.total_tokens), Number(latest.context_window)),
-      // 缓存热度与「趁热压缩」用：最后一次模型请求的时间与当前上下文 token 数。
-      lastRequestAt: String(bundle.lastRequestAt || latest.t || ""),
+      lastRequestAt: String(lastRequestAt || ""),
       contextTokens: Math.max(0, Number(latest.total_tokens) || 0),
       stale: Number.isFinite(observedAt) ? Date.now() - observedAt > codexPlusUsageStaleMs : false,
       modelContextWindow: Number(latest.context_window) || 0,
     };
   }
 
-  /**
-   * 主速度位的取值：优先 decode_tps；请求日志没有样本时（直连上游、不走本地代理的 profile）
-   * 退回 rollout 推算的整轮近似吞吐，不能比改版前更差地永久显示 `--`。
-   * `source` 决定悬停文案用哪种口径，避免把近似吞吐标成 decode_tps。
-   */
   function codexPlusUsageSpeedDisplay(snapshot) {
-    const usable = (value) => value !== null && value !== undefined && Number.isFinite(Number(value));
-    const round = (value) => String(Math.max(0, Math.round(Number(value))));
-    if (usable(snapshot?.decodeSpeed)) return { value: round(snapshot.decodeSpeed), source: "decode" };
-    if (usable(snapshot?.outputThroughput)) return { value: round(snapshot.outputThroughput), source: "throughput" };
+    const display = (n, source) => ({ value: n < 1 ? "<1" : String(Math.round(n)), source });
+    if (Number.isFinite(snapshot?.textRate) && snapshot.textRate > 0) return display(snapshot.textRate, "text");
+    if (Number.isFinite(snapshot?.outputThroughput) && snapshot.outputThroughput > 0) {
+      return display(snapshot.outputThroughput, "throughput");
+    }
     return { value: "--", source: "none" };
   }
 
@@ -1055,23 +974,18 @@
     if (!node?.isConnected) return;
     const parts = codexPlusUsageState.parts || codexPlusUsageBuild(node);
     const text = codexPlusUsageText();
-    const format = (value) => (value === null || value === undefined || Number.isNaN(value) ? "--" : value);
     const speedDisplay = codexPlusUsageSpeedDisplay(snapshot);
-    const speed = speedDisplay.value;
-    // 主速度位已经在显示近似吞吐时，悬停里不再重复一条同值的近似吞吐。
+    const speed = speedDisplay.value === "--" ? "--" : "≈" + speedDisplay.value;
     const speedFromThroughput = speedDisplay.source === "throughput";
-    const speedTitle = speedFromThroughput ? text.throughputTitle(speed) : text.speedTitle(format(speed));
-    const firstToken = snapshot?.firstTokenMs == null
-      ? "--"
-      : `${(Math.max(0, snapshot.firstTokenMs) / 1000).toFixed(1)}s`;
-    const callTps = snapshot?.callTps == null
-      ? null
-      : String(Math.max(0, Math.round(snapshot.callTps)));
-    const outputThroughput = snapshot?.outputThroughput == null
-      ? null
-      : String(Math.max(0, Math.round(snapshot.outputThroughput)));
-    const cache = snapshot?.cache == null ? "--" : `${snapshot.cache.toFixed(1)}%`;
-    const context = snapshot?.context == null ? "--" : `${Math.round(snapshot.context)}%`;
+    const speedTitle = speedFromThroughput ? text.throughputTitle(speed) : text.speedTitle(speed);
+    const firstText = snapshot?.firstTokenMs == null && snapshot?.firstTextMs != null;
+    const delay = snapshot?.firstTokenMs ?? snapshot?.firstTextMs;
+    const firstToken = delay == null ? "--" : (firstText ? "≈" : "") + (delay / 1000).toFixed(1) + "s";
+    const cache = snapshot?.cache == null ? "--" : (snapshot.partial ? "≈" : "") + snapshot.cache.toFixed(1) + "%";
+    const context = snapshot?.context == null ? "--" : Math.round(snapshot.context) + "%";
+    const cacheText = snapshot?.compacted ? text.compactCache(cache) : text.cache(cache);
+    const firstLabel = firstText ? text.firstText(firstToken) : text.ttft(firstToken);
+    const speedLabel = speedFromThroughput ? text.throughput(speed) : text.speed(speed);
     const stale = snapshot?.stale === true;
     const contextWindow = snapshot?.modelContextWindow || 0;
     const prefs = codexPlusUsageReadHeatConfig();
@@ -1083,7 +997,7 @@
     const heatMinute = heat ? Math.floor(heat.elapsedMinutes) : -1;
     const threshold = codexPlusUsageHost.autoPrefs(codexPlusUsageState.threadId)?.threshold || 0;
     const fingerprint = [
-      threshold, speed, speedDisplay.source, firstToken, callTps, outputThroughput, cache, context, stale, contextWindow,
+      threshold, speedLabel, firstLabel, cacheText, snapshot?.partial, context, stale, contextWindow,
       prefs.showCacheHeat, prefs.cacheTtlMinutes, prefs.warmRemainPercent, prefs.compactThresholdK, heatState, heatMinute,
     ].join("|");
     if (fingerprint === codexPlusUsageState.lastFingerprint) {
@@ -1094,9 +1008,9 @@
 
     codexPlusUsageSetText(parts.auto, threshold ? `${text.auto} ${codexPlusUsageFormatShortK(threshold)}` : text.auto);
     parts.auto.title = text.autoHelp;
-    codexPlusUsageSetText(parts.speed.value, text.speed(speed));
-    codexPlusUsageSetText(parts.ttft.value, text.ttft(firstToken));
-    codexPlusUsageSetText(parts.cache.value, text.cache(cache));
+    codexPlusUsageSetText(parts.speed.value, speedLabel);
+    codexPlusUsageSetText(parts.ttft.value, firstLabel);
+    codexPlusUsageSetText(parts.cache.value, cacheText);
     codexPlusUsageSetText(parts.context.value, text.context(context));
     parts.heat.item.dataset.hidden = heat ? "false" : "true";
     parts.heat.item.dataset.state = heatState;
@@ -1112,14 +1026,12 @@
     node.dataset.stale = String(stale);
     node.setAttribute("title", [
       speedTitle,
-      text.ttftTitle(firstToken === "--" ? "--" : firstToken.replace(/s$/, "")),
-      callTps == null ? "" : text.callTitle(format(callTps)),
-      outputThroughput == null || speedFromThroughput ? "" : text.throughputTitle(format(outputThroughput)),
-      text.cacheTitle(format(cache)),
-      text.contextTitle(format(context)),
+      firstText ? text.firstTextTitle(firstToken) : text.ttftTitle(firstToken),
+      text.cacheTitle(cacheText, snapshot?.partial),
+      text.contextTitle(context),
       contextWindow > 0 ? text.windowTitle(codexPlusUsageFormatNumber(contextWindow)) : "",
     ].filter(Boolean).join(" · "));
-    node.setAttribute("aria-label", `${text.aria}${text.separator}${[speedTitle, text.ttft(firstToken), text.cache(cache), context, text.heatTitle(heat)].filter(Boolean).join(text.comma)}`);
+    node.setAttribute("aria-label", `${text.aria}${text.separator}${[speedTitle, firstLabel, cacheText, context, text.heatTitle(heat)].filter(Boolean).join(text.comma)}`);
     if (codexPlusUsageState.popover) codexPlusUsageUpdatePopoverLive();
   }
 
@@ -1295,7 +1207,7 @@
 
     // 1. 缓存有效期 TTL
     const ttlField = buildPresetField({
-      label: "缓存有效期",
+      label: "估计有效期",
       unit: "分钟",
       value: prefs.cacheTtlMinutes,
       min: 1,
@@ -1370,7 +1282,7 @@
 
     const head = codexPlusUsagePopoverElement("div", "ch-head");
     const titleWrap = codexPlusUsagePopoverElement("div", "ch-title-wrap");
-    titleWrap.appendChild(codexPlusUsagePopoverElement("div", "ch-title", "缓存热度"));
+    titleWrap.appendChild(codexPlusUsagePopoverElement("div", "ch-title", "缓存热度估计"));
     const badge = codexPlusUsagePopoverElement("span", "ch-badge");
     const badgeDot = codexPlusUsagePopoverElement("span", "ch-badge-dot");
     const badgeText = document.createTextNode("");
@@ -1454,10 +1366,10 @@
     parts.badgeText.nodeValue = !heat
       ? "待采样"
       : heat.state === "hot"
-        ? "还热"
+        ? "预计热"
         : heat.state === "warm"
-          ? "即将变冷"
-          : "已冷却";
+          ? "预计将冷"
+          : "预计已冷";
 
     // 1. 余温仪表 + 上下文进度
     parts.live.textContent = "";
@@ -1480,7 +1392,7 @@
     if (!heat) {
       numWrap.appendChild(codexPlusUsagePopoverElement("span", "ch-hero-num", "--"));
     } else if (heat.state === "cold") {
-      numWrap.appendChild(codexPlusUsagePopoverElement("span", "ch-hero-num", "已冷却"));
+      numWrap.appendChild(codexPlusUsagePopoverElement("span", "ch-hero-num", "预计已冷"));
     } else if (heat.remainingMinutes < 1) {
       numWrap.appendChild(codexPlusUsagePopoverElement("span", "ch-hero-num", String(Math.max(0, Math.round(heat.remainingMinutes * 60)))));
       numWrap.appendChild(codexPlusUsagePopoverElement("span", "ch-hero-unit", "秒"));
@@ -1489,7 +1401,7 @@
       numWrap.appendChild(codexPlusUsagePopoverElement("span", "ch-hero-unit", "分钟"));
     }
     valRow.appendChild(numWrap);
-    valRow.appendChild(codexPlusUsagePopoverElement("span", "ch-sub", `有效期 ${prefs.cacheTtlMinutes} 分钟`));
+    valRow.appendChild(codexPlusUsagePopoverElement("span", "ch-sub", `假设有效期 ${prefs.cacheTtlMinutes} 分钟`));
     hero.appendChild(valRow);
 
     const track = codexPlusUsagePopoverElement("div", "ch-track");
@@ -1552,7 +1464,7 @@
       parts.foot.appendChild(codexPlusUsagePopoverElement(
         "div",
         "codex-plus-usage-popover-note",
-        cold ? "缓存已过有效期，压缩会按全价重读上下文" : "趁缓存还热压缩，可省下一次全价重读",
+        "热度仅按时间估计。实际命中取决于模型和请求内容。",
       ));
     } else {
       const gap = Math.max(0, thresholdTokens - contextTokens);
@@ -1641,8 +1553,8 @@
     const answer = await codexPlusUsageHost.ask({
       title: "压缩上下文",
       message: cold
-        ? "缓存已经变冷，这次压缩会按全价重读一遍上下文。继续？"
-        : "缓存还热，现在压缩能省下一次全价读。继续？",
+        ? "预计缓存已冷，实际命中以请求结果为准。继续压缩？"
+        : "缓存热度仅供参考，实际命中以请求结果为准。继续压缩？",
       options: [
         { value: "compact", label: "压缩" },
       ],
@@ -1920,19 +1832,9 @@
 
   function codexPlusUsageRemember(threadId, update) {
     const bundle = Array.isArray(update) ? { events: update } : update;
-    if (!bundle?.events?.length) return;
-    const previous = codexPlusUsageState.cache.get(threadId);
-    const incomingRequests = Array.isArray(bundle.requests)
-      ? bundle.requests.filter((request) => String(request?.threadId || "") === threadId)
-      : [];
-    // 请求完成事件和 request-log 落盘不是同一时刻。临时空结果或读取失败时保留
-    // 本会话最近一组可计算的速度样本，避免轮次刚结束时 TPS 跳成 `--`。
-    const requests = codexPlusUsageDecodeRate(incomingRequests, threadId) == null
-      && Array.isArray(previous?.requests)
-      ? previous.requests
-      : incomingRequests;
+    if (!bundle?.events?.length && !bundle?.summary && !bundle?.timing) return;
     codexPlusUsageState.cache.delete(threadId);
-    codexPlusUsageState.cache.set(threadId, { ...bundle, requests, events: bundle.events.slice(-24) });
+    codexPlusUsageState.cache.set(threadId, { ...bundle, threadId, events: bundle.events });
     if (codexPlusUsageState.cache.size > 32) {
       codexPlusUsageState.cache.delete(codexPlusUsageState.cache.keys().next().value);
     }
@@ -1973,10 +1875,8 @@
     codexPlusUsageState.inFlight = true;
     try {
       // ctx.call 遇到 status: "failed" 会 reject，和桥接出错一样按失败计数。
-      const [result, requestLog] = await Promise.all([
-        codexPlusUsageHost.call("/thread-usage-live", { session_id: threadId }),
-        codexPlusUsageHost.call("/request-log/recent", { limit: 100 }).catch(() => null),
-      ]);
+      const result = await codexPlusUsageHost.call("/thread-usage-live", { session_id: threadId });
+      if (result?.session_id && result.session_id !== threadId) return null;
       codexPlusUsageState.failures = 0;
       if (result?.status !== "ok" || !Array.isArray(result.events)) {
         // 栏位照样显示占位符；这里只把宿主给的原因记一次，便于区分「没挂上」和「没数据」。
@@ -1987,12 +1887,14 @@
         });
         return null;
       }
-      const requests = requestLog?.status === "ok" && Array.isArray(requestLog.entries)
-        ? requestLog.entries
-        : [];
+      // 后台只接收宿主确认的当前会话路径。旧宿主或远程会话没有本地文件时降级。
+      let summary = null;
+      if (result.rollout_path && result.session_id === threadId) {
+        try { summary = await codexPlusUsageHost.summary(threadId, result.rollout_path); } catch {}
+      }
       codexPlusUsageNoteDataGaps(result.events);
       codexPlusUsageMergeLiveTurnUsage(threadId, result.events);
-      return { threadId, events: result.events, requests, canCompact: result.can_compact === true, lastRequestAt: String(result.last_request_at || "") };
+      return { threadId, events: result.events, summary, timing: codexPlusUsageHost.timing(threadId), canCompact: result.can_compact === true };
     } finally {
       codexPlusUsageState.inFlight = false;
     }
