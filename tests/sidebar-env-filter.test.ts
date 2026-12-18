@@ -261,7 +261,7 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}, options: { w
 
 test("方案3顶栏零占位胶囊、无框顶层搜索下拉、隐藏偏好与卸载清理均只依赖公开接口", () => {
   assert.equal(manifest.id, "sidebar-env-filter");
-  assert.equal(manifest.version, "1.2.2");
+  assert.equal(manifest.version, "1.2.3");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.permissions.routes, ["/connections/catalog"]);
 
@@ -345,6 +345,53 @@ test("方案3顶栏零占位胶囊、无框顶层搜索下拉、隐藏偏好与�
   assert.equal(h.styles.size, 1);
   h.dispose();
   assert.equal(h.nodesById.size + h.styles.size + h.connectionListeners.size + h.scans.size, 0);
+});
+
+test("只改服务器名称时，已选胶囊和已打开的菜单同步更新", () => {
+  const h = lifecycleHarness({ filter: "host:remote-ssh:a" }, { withTopbar: true, withBody: true });
+  const root = h.nodesById.get("codex-plus-sidebar-env-switcher");
+  const rename = (displayName: string) => h.publish({ hosts: { "remote-ssh:a": { displayName, state: "connected" } } });
+  rename("旧名称");
+  root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
+  const portal = h.nodesById.get("codex-plus-sidebar-env-menu-portal");
+  rename("新名称");
+  for (const node of [root, portal]) {
+    assert.match(node.innerHTML, /新名称/);
+    assert.doesNotMatch(node.innerHTML, /旧名称/);
+  }
+  h.dispose();
+});
+
+test("组字时收到设置和连接刷新不替换输入框，关闭菜单后不沿用旧的输入法状态", () => {
+  const h = lifecycleHarness({}, { withTopbar: true, withBody: true });
+  const root = h.nodesById.get("codex-plus-sidebar-env-switcher");
+  const toggle = () => root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
+  const publish = (name: string) => h.publish({ hosts: Object.fromEntries([name, "乙", "丙", "丁"]
+    .map((displayName, i) => [`remote-ssh:${i}`, { displayName, state: "connected" }])) });
+  publish("甲");
+  toggle();
+  const portal = h.nodesById.get("codex-plus-sidebar-env-menu-portal");
+  const target = fakeTarget({ "data-codex-env-search": "true" }, { value: "新", selectionStart: 1 });
+  let html = portal.innerHTML;
+  let writes = 0;
+  Object.defineProperty(portal, "innerHTML", { get: () => html, set(next) { html = next; writes++; } });
+  portal.dispatch("compositionstart", { target });
+  portal.dispatch("input", { target, isComposing: true });
+  publish("新名称");
+  for (const name of ["settings/loaded", "settings/changed"]) {
+    h.eventListeners.get(name)!.forEach(fn => fn({ reason: "heartbeat" }));
+  }
+  assert.equal(writes, 0);
+  portal.dispatch("compositionend", { target });
+  assert.match(html, /新名称/);
+  assert.doesNotMatch(html, /乙/);
+  portal.dispatch("compositionstart", { target });
+  h.listeners.get("keydown")!.forEach(fn => fn({ key: "Escape", stopPropagation() {} }));
+  toggle();
+  const reopened = h.nodesById.get("codex-plus-sidebar-env-menu-portal");
+  reopened.dispatch("input", { target, isComposing: false });
+  assert.match(reopened.innerHTML, /value="新"/);
+  h.dispose();
 });
 
 test("缺少原生顶栏两列结构与 document.body 时平稳回退到 header 与内联菜单", () => {

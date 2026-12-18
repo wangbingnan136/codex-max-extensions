@@ -190,6 +190,35 @@ test("中断后编辑重发：正文丢了末尾换行时，只给复用的指�
   }
 });
 
+test("编辑重发时追加行内图片，图片映射和复用的指令仍各占一个段落", () => {
+  const imageSource = readFileSync(new URL("../extensions/image-capsule/main.js", import.meta.url), "utf8");
+  const core = new Function("globalThis", imageSource + "\nreturn globalThis.__codexPlusImageCapsuleCore;")({});
+  const handler = harness().intercepts.get("codex/request")!;
+  const next = (value: any) => value;
+  const instruction = { type: "text", text: instructionText(), text_elements: [] };
+  const body = { type: "text", text: "改看 [Image #7]", text_elements: [{ placeholder: "图片" }] };
+  const image = { type: "localImage", path: "/tmp/图片.png" };
+  for (const method of ["turn/start", "turn/steer"]) {
+    const { params } = core.codexPlusImageCapsuleSyncTurnParams({ input: [body, image, instruction] });
+    const map = params.input.at(-1);
+    assert.match(map.text, /^\n\[\[codex-max-image-map\]\]/);
+    const request = { method, params };
+    const sent = handler(request, next);
+    assert.deepEqual(sent.params.input, [body, image, { ...instruction, text: "\n" + instruction.text }, map]);
+    assert.equal(sent.params.input[3], map);
+    assert.equal(handler(sent, next), sent);
+    assert.equal(params.input[2], instruction);
+    for (const input of [
+      [body, instruction, { ...map, text: map.text + "\n还有正文" }],
+      [body, instruction, { ...map, text_elements: [{ placeholder: "用户写的内容" }] }],
+      [{ type: "text", text: "<heartbeat>check</heartbeat>" }, instruction, map],
+    ]) {
+      const untouched = { method, params: { input } };
+      assert.equal(handler(untouched, next), untouched);
+    }
+  }
+});
+
 test("后续建议：遇到提问卡片回包与官方结构化控制信封时原样放行，不破坏头尾闭合解析", () => {
   const h = harness();
   const handler = h.intercepts.get("codex/request")!;
@@ -370,6 +399,9 @@ test("重发记录的同一段落内只隐藏末尾的 br 和指令 span，复�
   const hidden = () => [p, ...nodes].filter(node => node.hasAttribute("data-codex-plus-reply-hidden")).map(node => node.tag);
   assert.deepEqual(hidden(), ["br", "span"]);
   assert.equal(body.textContent, "改过的正文");
+  p.lastChild = { nodeType: 3, nodeValue: " ", previousSibling: tail };
+  h.refresh();
+  assert.deepEqual(hidden(), ["br", "span"], "指令后的空白文本不影响识别");
   tail.textContent = "[[codex-max-next-instruction]] 只是示例";
   h.refresh();
   assert.deepEqual(hidden(), []);
@@ -378,6 +410,43 @@ test("重发记录的同一段落内只隐藏末尾的 br 和指令 span，复�
   assert.deepEqual(hidden(), ["br", "span"]);
   h.dispose();
   assert.deepEqual(hidden(), []);
+});
+
+test("段末 br 后的裸文本指令可逆隐藏，重复扫描、后文和节点复用不丢字", () => {
+  const bubble = fakeNode();
+  const p = fakeNode("p");
+  bubble.appendChild(p);
+  p.closest = (s: string) => s === "[data-user-message-bubble]" ? bubble : null;
+  const br = Object.assign(fakeNode("br"), { tagName: "BR" });
+  const original = instructionText() + " ";
+  const tail = { nodeType: 3, nodeValue: original, previousSibling: br, isConnected: true };
+  const space = { nodeType: 3, nodeValue: " \n", previousSibling: tail };
+  p.lastChild = space;
+  Object.defineProperty(p, "textContent", { get: () => "正文" + tail.nodeValue + space.nodeValue });
+  const h = harness([], [p], [bubble], { nodes: [br] });
+  const hidden = () => br.hasAttribute("data-codex-plus-reply-hidden");
+  assert.equal(tail.nodeValue, "");
+  h.refresh();
+  assert.equal(hidden(), true);
+  assert.equal(p.textContent, "正文 \n");
+  space.nodeValue = "还有后文";
+  h.refresh();
+  assert.equal(hidden(), false);
+  assert.equal(tail.nodeValue, original, "指令不再是末行时恢复原文");
+  space.nodeValue = "";
+  h.refresh();
+  assert.equal(tail.nodeValue, "");
+  tail.nodeValue = "用户重新写的正文";
+  h.refresh();
+  assert.equal(hidden(), false);
+  h.dispose();
+  assert.equal(tail.nodeValue, "用户重新写的正文");
+  tail.nodeValue = original;
+  const again = harness([], [p], [bubble], { nodes: [br] });
+  assert.equal(tail.nodeValue, "");
+  again.dispose();
+  assert.equal(tail.nodeValue, original);
+  assert.equal(hidden(), false);
 });
 
 test("后续建议：只藏独立的注入段落、它前面的空行块和纯文本气泡尾行，不碰正常正文", () => {

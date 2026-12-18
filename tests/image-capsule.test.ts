@@ -24,8 +24,59 @@ function loadCore() {
 
 test("manifest declares image-capsule renderer cleanly", () => {
   assert.equal(manifest.id, "image-capsule");
-  assert.equal(manifest.version, "2.0.2");
+  assert.equal(manifest.version, "2.0.3");
   assert.deepEqual(manifest.renderer, ["main.js"]);
+});
+
+test("停用会撤销粘贴和拖入的延迟刷新，排队的输入事件不再扫描文档", () => {
+  const listeners = new Map<string, Function>();
+  const disposers: Function[] = [];
+  const tasks = new Map<number, Function>();
+  const microtasks: Function[] = [];
+  let id = 0;
+  let scans = 0;
+  const schedule = (callback: Function) => {
+    tasks.set(++id, callback);
+    return id;
+  };
+  const ctx = {
+    disposed: false,
+    listen(_target: any, name: string, fn: Function) { listeners.set(name, fn); },
+    intercept() {},
+    effect(setup: Function) { disposers.push(setup()); },
+    onScan(run: Function) { return { run }; },
+    setTimeout(fn: Function) {
+      const task = schedule(fn);
+      disposers.push(() => tasks.delete(task));
+    },
+  };
+  const document = {
+    documentElement: { lang: "zh" }, head: { append() {} },
+    createElement: () => ({ setAttribute() {}, remove() {} }),
+    querySelectorAll(selector: string) {
+      if (selector === "[data-user-message-bubble]") scans++;
+      return [];
+    },
+  };
+  vm.runInNewContext(source, {
+    codexPlus: { extension: (apply: Function) => apply(ctx) }, document,
+    setTimeout: schedule, clearTimeout: (key: number) => tasks.delete(key),
+    requestAnimationFrame: schedule, cancelAnimationFrame: (key: number) => tasks.delete(key),
+    queueMicrotask: (fn: Function) => microtasks.push(fn),
+  });
+  listeners.get("paste")!();
+  listeners.get("drop")!();
+  listeners.get("input")!();
+  listeners.get("keyup")!({ key: "Delete" });
+  assert.ok(tasks.size > 0);
+  assert.ok(scans > 0);
+  ctx.disposed = true;
+  disposers.reverse().forEach(fn => fn());
+  const before = scans;
+  microtasks.forEach(fn => fn());
+  tasks.forEach(fn => fn());
+  assert.equal(scans, before, "停用后不再改动气泡或编辑器");
+  assert.equal(tasks.size, 0, "未执行的帧和定时器应被取消");
 });
 
 test("normalizes @Image #N to [Image #N] and shifts UTF-8 text_elements byteRange accurately", () => {

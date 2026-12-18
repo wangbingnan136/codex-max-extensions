@@ -545,7 +545,7 @@ function installSidebarEnvStyle() {
   function codexPlusSidebarEnvFilterExtension(ctx) {
     let disposed = false;
     let menuOpen = false;
-    let isComposingSearch = false;
+    let composingSearch = null;
     let hostQuery = "";
     let showHiddenHosts = false;
     let manualHiddenHosts = normalizeCodexPlusSidebarHostIdSet(ctx.storage.get("hiddenHosts", []));
@@ -597,6 +597,7 @@ function installSidebarEnvStyle() {
 
     const closeMenu = () => {
       menuOpen = false;
+      composingSearch = null;
       hostQuery = "";
       showHiddenHosts = false;
     };
@@ -624,6 +625,7 @@ function installSidebarEnvStyle() {
     };
 
     const removeSwitcher = () => {
+      closeMenu();
       removeMenuPortal();
       removeEmptyBar();
       document.getElementById(codexPlusSidebarEnvDynamicStyleId)?.remove();
@@ -884,13 +886,14 @@ function installSidebarEnvStyle() {
       // 拼音组字期间重绘会替换输入框、打断输入法；组字结束再按最终文字筛选。
       el.addEventListener("compositionstart", (event) => {
         const target = resolveEventElement(event.target);
-        if (target?.matches?.("[data-codex-env-search]")) isComposingSearch = true;
+        if (target?.matches?.("[data-codex-env-search]")) composingSearch = target;
       });
       el.addEventListener("input", (event) => {
-        if (!event.isComposing && !isComposingSearch) onSearchInput(event);
+        if (!event.isComposing && event.target !== composingSearch) onSearchInput(event);
       });
       el.addEventListener("compositionend", (event) => {
-        isComposingSearch = false;
+        if (event.target !== composingSearch) return;
+        composingSearch = null;
         onSearchInput(event);
       });
     };
@@ -992,7 +995,9 @@ function installSidebarEnvStyle() {
 
     const renderSwitcher = (root, force = false) => {
       if (!root) return;
-      if (isComposingSearch && !force) return;
+      // 设置刷新也不能打断组字。输入框被宿主重建时，旧节点可能收不到 compositionend。
+      if (composingSearch?.isConnected === false) composingSearch = null;
+      if (composingSearch) return;
       const key = JSON.stringify([
         currentEnv,
         menuOpen,
@@ -1007,7 +1012,7 @@ function installSidebarEnvStyle() {
         lastStats.remoteThreads,
         lastStats.visibleProjects,
         lastStats.visibleThreads,
-        lastStats.hosts.map((h) => [h.hostId, h.projectCount, h.threadCount, h.connected, h.state, h.autoConnect, h.failures]),
+        lastStats.hosts.map((h) => [h.hostId, h.label, h.projectCount, h.threadCount, h.connected, h.state, h.autoConnect, h.failures]),
       ]);
       if (!force && key === lastRenderKey) {
         if (menuOpen) {

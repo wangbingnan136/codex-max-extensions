@@ -1581,6 +1581,8 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
     }
 
     function refreshAll() {
+      // 已经排队的输入微任务无法取消，停用后不能再写入气泡或编辑器。
+      if (ctx.disposed) return;
       const nextFallback = new Set();
       for (const st of [...activeComposers]) {
         if (!st.root?.isConnected) activeComposers.delete(st);
@@ -1640,19 +1642,24 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
       true,
     );
 
+    let refreshFrame = null;
     const scheduleFastSync = () => {
-      if (typeof requestAnimationFrame === "function") requestAnimationFrame(refreshAll);
-      else queueMicrotask(refreshAll);
+      if (refreshFrame !== null) return;
+      if (typeof requestAnimationFrame !== "function") return queueMicrotask(refreshAll);
+      refreshFrame = requestAnimationFrame(() => {
+        refreshFrame = null;
+        refreshAll();
+      });
     };
     ctx.listen(document, "input", () => queueMicrotask(refreshAll), { capture: true, passive: true });
     ctx.listen(document, "paste", () => {
       scheduleFastSync();
-      setTimeout(refreshAll, 60);
-      setTimeout(refreshAll, 220);
+      ctx.setTimeout(refreshAll, 60);
+      ctx.setTimeout(refreshAll, 220);
     }, { capture: true, passive: true });
     ctx.listen(document, "drop", () => {
       scheduleFastSync();
-      setTimeout(refreshAll, 80);
+      ctx.setTimeout(refreshAll, 80);
     }, { capture: true, passive: true });
     ctx.listen(document, "keyup", (e) => {
       if (e.key === "Backspace" || e.key === "Delete" || e.key === "z" || e.key === "Z") {
@@ -1663,6 +1670,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
     ctx.effect(() => {
       document.head.append(style);
       return () => {
+        if (refreshFrame !== null) cancelAnimationFrame(refreshFrame);
         hideHoverPreview();
         style.remove();
         for (const el of fallbackMarked) el.removeAttribute(codexPlusImageCapsuleFallbackAttr);

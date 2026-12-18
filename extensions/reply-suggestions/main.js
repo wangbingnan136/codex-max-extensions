@@ -77,20 +77,32 @@ function codexPlusReplySuggestionsIsStructuredControlInput(input) {
     || /^<(?:external_event|codex_automation_message)\b/.test(body);
 }
 
+// 图片胶囊先运行，可能把一段映射追加在旧指令之后。普通后文和带标注的文本不能跳过。
+function codexPlusReplySuggestionsIsImageMap(item) {
+  return item?.type === "text" && typeof item.text === "string"
+    && !item.text_elements?.length && !item.textElements?.length
+    && item.text.startsWith("\n[[codex-max-image-map]] Inline image references (")
+    && /\n(?:Current turn attached images \(exact attachment order\)|Earlier turns in this conversation):\n- /.test(item.text)
+    && item.text.endsWith("\nAlways resolve every `[Image #N]`, `图片N`, or `图N` mentioned by the user to its exact mapped image above.");
+}
+
 /** 给 turn/start、turn/steer 的 input 末尾补上独立的指令段落。 */
 function codexPlusReplySuggestionsInject(params) {
   if (!Array.isArray(params?.input) || !params.input.length || params.outputSchema != null || params.output_schema != null) return params;
   let lastText = "";
-  for (const item of params.input) {
+  for (const [index, item] of params.input.entries()) {
     if (item?.type !== "text" || typeof item.text !== "string") continue;
     if (item.text.includes(codexPlusReplySuggestionsInstructionMarker)) {
-      // 中断后编辑重发可能复用旧指令，但正文末尾的换行已被裁掉。只修复独立的末项。
-      if (item !== params.input.at(-1) || !lastText || lastText.endsWith("\n")
+      // 只修复正文末尾丢失的分隔，保留原始记录、附件和图片映射的顺序。
+      const last = params.input.length - 1;
+      if (index !== last && !(index === last - 1 && codexPlusReplySuggestionsIsImageMap(params.input[last]))) return params;
+      if (!lastText || lastText.endsWith("\n")
         || item.text_elements?.length || item.textElements?.length
         || !codexPlusReplySuggestionsBodies.includes(item.text)) return params;
-      const input = params.input.slice(0, -1);
-      if (codexPlusReplySuggestionsIsStructuredControlInput(input)) return params;
-      return { ...params, input: [...input, { ...item, text: "\n" + item.text }] };
+      if (codexPlusReplySuggestionsIsStructuredControlInput(params.input.slice(0, index))) return params;
+      const input = params.input.slice();
+      input[index] = { ...item, text: "\n" + item.text };
+      return { ...params, input };
     }
     lastText = item.text;
   }
@@ -290,6 +302,36 @@ function codexPlusReplySuggestionsCleanPlainTextBubble(bubble, hide) {
   }
 }
 
+// 旧版重发记录可在正文后直接接 <br> 和指令。保留 React 持有的节点与末尾空白。
+function codexPlusReplySuggestionsHideInlineTail(block, hide, hidden) {
+  let tail = block.lastChild;
+  while (tail) {
+    const plain = tail.nodeType === 3;
+    const edit = plain && codexPlusReplySuggestionsEditedText.get(tail);
+    const saved = edit?.inline && tail.nodeValue === edit.cleaned;
+    if (plain && !saved && !tail.nodeValue.trim()) {
+      tail = tail.previousSibling;
+      continue;
+    }
+    if (!plain && (tail.tagName !== "SPAN" || tail.childElementCount)) break;
+    const br = tail.previousSibling;
+    const original = saved ? edit.original : plain ? tail.nodeValue : tail.textContent;
+    if (br?.tagName !== "BR" || !codexPlusReplySuggestionsBodies.includes(original.trimEnd())) break;
+    if (plain) {
+      // Text 没有可设样式的属性。只清空完整指令，保留原文以便复用或停用时恢复。
+      hidden.add(tail);
+      if (!saved) {
+        codexPlusReplySuggestionsEditedText.set(tail, { original, cleaned: "", inline: true });
+        tail.nodeValue = "";
+      }
+    } else {
+      hide(tail);
+    }
+    hide(br);
+    tail = br.previousSibling;
+  }
+}
+
 /** Only mark the extension's control lines. Virtualized paragraphs may later hold ordinary text. */
 function codexPlusReplySuggestionsHideMarkers(root = document) {
   for (const editor of codexPlusReplySuggestionsQueryAll(root, codexPlusReplySuggestionsEditSelector)) {
@@ -308,16 +350,8 @@ function codexPlusReplySuggestionsHideMarkers(root = document) {
     const text = String(block.textContent ?? "").trim();
     if (block.closest?.("pre, code, blockquote")) continue;
     const user = block.closest?.("[data-user-message-bubble]");
-    // 历史重发记录可能只有一个换行，渲染成同一段内的「正文 <br> <span>指令</span>」。
-    // 不改动 React 管理的节点，只标记末尾的指令及其换行，保留前面的链接、图片和正文。
-    if (user && text.includes(codexPlusReplySuggestionsInstructionMarker)) {
-      let tail = block.lastChild;
-      while (tail?.tagName === "SPAN" && tail.previousSibling?.tagName === "BR"
-        && !tail.childElementCount && codexPlusReplySuggestionsBodies.includes(tail.textContent)) {
-        hide(tail);
-        hide(tail.previousSibling);
-        tail = tail.previousSibling.previousSibling;
-      }
+    if (user && (text.includes(codexPlusReplySuggestionsInstructionMarker) || codexPlusReplySuggestionsEditedText.size)) {
+      codexPlusReplySuggestionsHideInlineTail(block, hide, hidden);
     }
     if (block.querySelector?.("code, img, video, audio, a, button")) continue;
     const assistant = block.closest?.('[data-markdown-text-style="assistant-message"], [data-response-annotation-target]');
@@ -341,9 +375,12 @@ function codexPlusReplySuggestionsHideMarkers(root = document) {
       node.removeAttribute(codexPlusReplySuggestionsBeforeHiddenAttr);
     }
   }
-  if (root === document) {
-    for (const [node, edit] of codexPlusReplySuggestionsEditedText) {
-      if (node.isConnected === false || node.nodeValue !== edit.cleaned) codexPlusReplySuggestionsEditedText.delete(node);
+  for (const [node, edit] of codexPlusReplySuggestionsEditedText) {
+    if (node.isConnected === false || node.nodeValue !== edit.cleaned) {
+      codexPlusReplySuggestionsEditedText.delete(node);
+    } else if (edit.inline && !hidden.has(node) && (root === document || root.contains?.(node))) {
+      node.nodeValue = edit.original;
+      codexPlusReplySuggestionsEditedText.delete(node);
     }
   }
 }
