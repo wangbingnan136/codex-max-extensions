@@ -77,13 +77,21 @@ function codexPlusReplySuggestionsIsStructuredControlInput(input) {
     || /^<(?:external_event|codex_automation_message)\b/.test(body);
 }
 
-/** 给 turn/start、turn/steer 的 input 末尾补上隐藏指令；已经补过或属于官方结构化控制信封时原样返回。 */
+/** 给 turn/start、turn/steer 的 input 末尾补上独立的指令段落。 */
 function codexPlusReplySuggestionsInject(params) {
   if (!Array.isArray(params?.input) || !params.input.length || params.outputSchema != null || params.output_schema != null) return params;
   let lastText = "";
   for (const item of params.input) {
     if (item?.type !== "text" || typeof item.text !== "string") continue;
-    if (item.text.includes(codexPlusReplySuggestionsInstructionMarker)) return params;
+    if (item.text.includes(codexPlusReplySuggestionsInstructionMarker)) {
+      // 中断后编辑重发可能复用旧指令，但正文末尾的换行已被裁掉。只修复独立的末项。
+      if (item !== params.input.at(-1) || !lastText || lastText.endsWith("\n")
+        || item.text_elements?.length || item.textElements?.length
+        || !codexPlusReplySuggestionsBodies.includes(item.text)) return params;
+      const input = params.input.slice(0, -1);
+      if (codexPlusReplySuggestionsIsStructuredControlInput(input)) return params;
+      return { ...params, input: [...input, { ...item, text: "\n" + item.text }] };
+    }
     lastText = item.text;
   }
   if (codexPlusReplySuggestionsIsStructuredControlInput(params.input)) return params;
@@ -298,8 +306,20 @@ function codexPlusReplySuggestionsHideMarkers(root = document) {
   );
   for (const block of blocks) {
     const text = String(block.textContent ?? "").trim();
-    if (block.querySelector?.("code, img, video, audio, a, button") || block.closest?.("pre, code, blockquote")) continue;
+    if (block.closest?.("pre, code, blockquote")) continue;
     const user = block.closest?.("[data-user-message-bubble]");
+    // 历史重发记录可能只有一个换行，渲染成同一段内的「正文 <br> <span>指令</span>」。
+    // 不改动 React 管理的节点，只标记末尾的指令及其换行，保留前面的链接、图片和正文。
+    if (user && text.includes(codexPlusReplySuggestionsInstructionMarker)) {
+      let tail = block.lastChild;
+      while (tail?.tagName === "SPAN" && tail.previousSibling?.tagName === "BR"
+        && !tail.childElementCount && codexPlusReplySuggestionsBodies.includes(tail.textContent)) {
+        hide(tail);
+        hide(tail.previousSibling);
+        tail = tail.previousSibling.previousSibling;
+      }
+    }
+    if (block.querySelector?.("code, img, video, audio, a, button")) continue;
     const assistant = block.closest?.('[data-markdown-text-style="assistant-message"], [data-response-annotation-target]');
     const instruction = text.startsWith(codexPlusReplySuggestionsInstructionMarker)
       && !codexPlusReplySuggestionsBodies.reduce((rest, body) => rest.replaceAll(body, ""), text).trim();
