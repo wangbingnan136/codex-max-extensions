@@ -1,8 +1,8 @@
 {
   "id": "relay-fast",
   "name": "闪电加速",
-  "version": "1.0.4",
-  "description": "检测到 GPT 系列模型时自动补齐输入框闪电加速开关并注入 Fast / Ultrafast；切换到非 GPT 模型时立即隐藏开关并清理会话残留加速档位，非 Pro100 / Pro200 套餐拒绝 Ultrafast 时自动降级为 Fast。",
+  "version": "1.0.5",
+  "description": "在 GPT 对话中单独切换关闭、Fast 或 Ultrafast，默认关闭。切换非 GPT 模型时清除该对话的加速档位。套餐拒绝 Ultrafast 时可在当前对话降级并重发。",
   "engines": { "codexpp": 1 },
   "renderer": ["engine.js", "main.js"],
   "backend": { "script": "backend/main.mjs" },
@@ -13,12 +13,12 @@
       "type": "select",
       "title": { "zh": "默认加速档位", "en": "Default speed tier" },
       "description": {
-        "zh": "检测到 GPT 系列模型时的初始档位；输入框模型按钮旁的闪电开关可随时切换 Fast / Ultra / 关闭",
-        "en": "Initial speed tier for GPT-series models; toggle Fast / Ultra / Off anytime via the lightning button"
+        "zh": "仅用于尚未单独选择档位的 GPT 会话，默认关闭。输入框旁的闪电开关只改变当前对话。",
+        "en": "Default for GPT chats without a saved choice. Off by default. The lightning button changes only the current chat."
       },
-      "default": "fast",
+      "default": "off",
       "options": [
-        { "value": "fast", "label": "Fast（priority 优先加速，推荐默认）" },
+        { "value": "fast", "label": "Fast（priority 优先加速）" },
         { "value": "ultrafast", "label": "Ultrafast（Pro100/200 极速，报错自动降级 Fast）" },
         { "value": "off", "label": "关闭（普通速度）" }
       ]
@@ -27,8 +27,8 @@
       "type": "boolean",
       "title": { "zh": "套餐不支持 Ultrafast 时自动降级为 Fast", "en": "Auto-downgrade Ultrafast to Fast on plan limits" },
       "description": {
-        "zh": "开启后当上游套餐拒绝 Ultrafast 时，自动切换并记住该渠道为 Fast（priority）且自动重发本轮，绝不退回普通模式；关闭则原样保留上游报错",
-        "en": "When upstream rejects Ultrafast due to plan limits, automatically downgrade that provider/model to Fast (priority) and retry the turn instead of falling back to standard mode"
+        "zh": "开启后当上游套餐拒绝 Ultrafast 时，仅在该会话中记住该渠道使用 Fast（priority）且自动重发本轮，绝不退回普通模式；关闭则原样保留上游报错",
+        "en": "When upstream rejects Ultrafast due to plan limits, automatically downgrade that provider/model in this chat to Fast (priority) and retry the turn instead of falling back to standard mode"
       },
       "default": true
     },

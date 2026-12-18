@@ -979,7 +979,16 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
   assert.equal(todayChildRow.getAttribute("inert"), "", "日期分组里的子侧聊行仍应设 inert");
   sidebarRows = [parentRow, childNativeRow];
   api.refreshTree();
+  const firstPocket = parentHost.querySelector('[data-codex-plus-ext="side-chat-pocket"]');
+  assert.equal(firstPocket?.children.length, 1);
+  firstPocket?.remove();
+  api.refreshTree();
   const pocket = parentHost.querySelector('[data-codex-plus-ext="side-chat-pocket"]');
+  assert.notEqual(pocket, firstPocket);
+  assert.equal(pocket?.children.length, 1, "只移除子列表时，父行未变也要补回入口");
+  pocket?.children[0].remove();
+  api.refreshTree();
+  api.refreshTree();
   assert.equal(pocket?.children.length, 1);
   assert.equal(pocket?.children[0].getAttribute("data-side-chat-child-id"), childId);
   assert.equal(pocket?.children[0].children[0].textContent, "↳");
@@ -1049,7 +1058,7 @@ test("清单声明 native 权限与删除路由、自带后台，并登记侧聊
     routes: ["/delete"],
   });
   assert.deepEqual(manifest.backend, { script: "backend/main.mjs" });
-  assert.equal(manifest.version, "1.1.4");
+  assert.equal(manifest.version, "1.1.5");
   const h = harness();
   assert.deepEqual(h.registrations, [
     '[data-codex-plus-ext="side-chat-save"]',

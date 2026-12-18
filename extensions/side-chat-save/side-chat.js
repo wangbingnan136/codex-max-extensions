@@ -1703,12 +1703,13 @@ display: block;
         pocket.setAttribute("data-codex-plus-ext", "side-chat-pocket");
         parent.host.appendChild(pocket);
       }
-      if (parent.host.dataset.codexSidePocketSig !== sig) {
-        parent.host.dataset.codexSidePocketSig = sig;
+      // 宿主可能只重建子列表，父行仍在。只让当前列表复用自己的渲染结果。
+      if (pocket.dataset.codexSidePocketSig !== sig || pocket.children.length !== children.length) {
         pocket.innerHTML = "";
         for (const child of children) {
           pocket.appendChild(createSideChatChildRowElement(child, child.id === currentId));
         }
+        pocket.dataset.codexSidePocketSig = sig;
       }
     }
 

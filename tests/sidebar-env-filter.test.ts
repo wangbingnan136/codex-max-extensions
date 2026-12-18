@@ -211,7 +211,13 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}, options: { w
   const hiddenBadge = makeNode();
   hiddenBadge.setAttribute("data-codex-plus-env-badge", "stale");
   const marked = [local, remote, hiddenBadge];
-  const scroll = { querySelectorAll: () => [] };
+  const projects: any[] = [];
+  const rows: any[] = [];
+  const scroll = { querySelectorAll: (selector: string) => {
+    if (selector.startsWith("[data-sidebar-project-container-id]")) return projects;
+    if (selector === "[data-app-action-sidebar-thread-row]") return rows;
+    return [];
+  } };
   const navRoot = {
     getBoundingClientRect: () => ({ left: 52, right: 520, top: 46, bottom: 980, width: 468, height: 934 }),
     querySelector: (selector: string) => selector === "nav" ? { firstElementChild: header } : scroll,
@@ -252,7 +258,7 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}, options: { w
   load();
   return {
     ctx, nodesById, styles, scans, listeners, eventListeners, connectionListeners, disposers, settingsReads, settingsWrites,
-    storage, marked, topRow, header, body, load,
+    storage, marked, topRow, header, body, load, projects, rows,
     dispose() { disposers.splice(0).reverse().forEach((fn) => fn()); },
     publish(next: any) { snapshot = next; [...connectionListeners].forEach((fn) => fn(snapshot)); },
     openSettings: () => settingsOpened,
@@ -261,7 +267,7 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}, options: { w
 
 test("方案3顶栏零占位胶囊、无框顶层搜索下拉、隐藏偏好与卸载清理均只依赖公开接口", () => {
   assert.equal(manifest.id, "sidebar-env-filter");
-  assert.equal(manifest.version, "1.2.3");
+  assert.equal(manifest.version, "1.2.4");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.permissions.routes, ["/connections/catalog"]);
 
@@ -345,6 +351,43 @@ test("方案3顶栏零占位胶囊、无框顶层搜索下拉、隐藏偏好与�
   assert.equal(h.styles.size, 1);
   h.dispose();
   assert.equal(h.nodesById.size + h.styles.size + h.connectionListeners.size + h.scans.size, 0);
+});
+
+test("远程会话移入项目后清除旧隐藏标记，项目徽标使用连接目录的新名称", () => {
+  const h = lifecycleHarness({ filter: "local" }, { withTopbar: true, withBody: true });
+  const [row, wrapper, badge] = h.marked as any[];
+  const hostId = "remote-ssh:test";
+  const project = fakeTarget({ "data-sidebar-project-container-id": "project", "data-sidebar-project-kind": "remote" });
+  project.__reactFiber$group = { memoizedProps: { group: { projectKind: "remote", hostId, hostDisplayName: "旧名称" } } };
+  project.querySelector = (sel: string) => sel === "[data-app-action-sidebar-project-label]" ? badge : null;
+  project.closest = () => wrapper;
+  row.setAttribute("data-app-action-sidebar-thread-host-id", hostId);
+  row.closest = (sel: string) => sel === "[data-sidebar-project-container-id]" ? h.projects[0] : null;
+  h.rows.push(row);
+  h.scans.forEach(scan => scan());
+  assert.equal(row.hasAttribute("data-codex-plus-env-hidden"), true);
+  h.projects.push(project);
+  h.publish({ hosts: { [hostId]: { displayName: "新名称", state: "connected" } } });
+  assert.equal(wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(row.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(badge.getAttribute("data-codex-plus-env-badge"), "新名称");
+  h.dispose();
+});
+
+test("宿主单独移除已打开的菜单后，扫描重建菜单并保留选中项", () => {
+  const h = lifecycleHarness({ filter: "local" }, { withTopbar: true, withBody: true });
+  const root = h.nodesById.get("codex-plus-sidebar-env-switcher");
+  root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
+  const portalId = "codex-plus-sidebar-env-menu-portal";
+  const old = h.nodesById.get(portalId);
+  old.remove();
+  h.scans.forEach(scan => scan());
+  const next = h.nodesById.get(portalId);
+  assert.ok(next && next !== old);
+  assert.match(next.innerHTML, /data-codex-env-pick="local"/);
+  h.scans.forEach(scan => scan());
+  assert.equal(h.nodesById.get(portalId), next);
+  h.dispose();
 });
 
 test("只改服务器名称时，已选胶囊和已打开的菜单同步更新", () => {

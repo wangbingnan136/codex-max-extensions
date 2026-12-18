@@ -48,7 +48,7 @@
 | [用量统计](extensions/usage-dashboard) | 汇总本机 Token、缓存和耗时，展示模型单价、用量趋势和官方额度。需要在 Codex 设置中允许读取本机用量历史。 | 推荐组合 |
 | [内存守护](extensions/memory-guard) | 在输入框下方显示 Codex 自身的内存与 CPU，点开可看各进程排名，回收页面 JS 堆、深度回收（重新加载页面），并单独列出 codex-max 自身、SSH 隧道守护和疑似残留进程。 | 推荐组合 |
 | [容量不足自动重试](extensions/capacity-auto-retry) | 模型容量不足时自动点击最新对话横幅里的重试按钮，并在浮标上显示等待、暂停和次数上限状态。 | 单独选择 |
-| [闪电加速](extensions/relay-fast) | 检测到 GPT 系列模型时自动补齐输入框闪电加速开关并注入 Fast / Ultrafast；切换到非 GPT 模型时立即隐藏开关并清理会话残留加速档位，非 Pro100 / Pro200 套餐拒绝 Ultrafast 时自动降级为 Fast。 | 独立后台 |
+| [闪电加速](extensions/relay-fast) | 在 GPT 对话中单独切换关闭、Fast 或 Ultrafast，默认关闭。切换非 GPT 模型时清除该对话的加速档位。套餐拒绝 Ultrafast 时可在当前对话降级并重发。 | 独立后台 |
 
 ### 外观
 

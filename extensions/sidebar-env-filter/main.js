@@ -1014,16 +1014,14 @@ function installSidebarEnvStyle() {
         lastStats.visibleThreads,
         lastStats.hosts.map((h) => [h.hostId, h.label, h.projectCount, h.threadCount, h.connected, h.state, h.autoConnect, h.failures]),
       ]);
-      if (!force && key === lastRenderKey) {
-        if (menuOpen) {
-          const existingPortal = document.getElementById(codexPlusSidebarEnvPortalId);
-          if (existingPortal) positionMenuPortal(root, existingPortal);
-        }
+      const prevPortal = document.getElementById(codexPlusSidebarEnvPortalId);
+      const needsPortal = menuOpen && document.body?.appendChild && prevPortal?.parentElement !== document.body;
+      if (!force && key === lastRenderKey && !needsPortal) {
+        if (menuOpen && prevPortal) positionMenuPortal(root, prevPortal);
         return;
       }
 
       const activeEl = typeof document !== "undefined" ? document.activeElement : null;
-      const prevPortal = document.getElementById(codexPlusSidebarEnvPortalId);
       const wasSearchFocused = Boolean(
         activeEl
         && ((root.contains?.(activeEl) || prevPortal?.contains?.(activeEl)) && activeEl.matches?.("[data-codex-env-search]")),
@@ -1102,6 +1100,8 @@ function installSidebarEnvStyle() {
       let visibleProjects = 0;
       let visibleThreads = 0;
       const seenProjectIds = new Set();
+      const hidden = new Set();
+      const badges = new Map();
 
       // 1. 扫描「置顶」和「项目」里的所有项目容器。
       const projectNodes = scroll.querySelectorAll(
@@ -1113,18 +1113,12 @@ function installSidebarEnvStyle() {
         const wrapper = node.closest("[data-sidebar-archive-key]") || node;
         const matched = codexPlusSidebarEnvMatches(currentEnv, info);
 
-        if (matched) wrapper.removeAttribute("data-codex-plus-env-hidden");
-        else wrapper.setAttribute("data-codex-plus-env-hidden", "true");
+        if (!matched) hidden.add(wrapper);
 
         const labelTarget = node.querySelector("[data-app-action-sidebar-project-label]");
-        if (labelTarget) {
-          if (info.kind === "remote" && !currentEnv.startsWith("host:") && info.hostLabel) {
-            if (labelTarget.getAttribute("data-codex-plus-env-badge") !== info.hostLabel) {
-              labelTarget.setAttribute("data-codex-plus-env-badge", info.hostLabel);
-            }
-          } else if (labelTarget.hasAttribute("data-codex-plus-env-badge")) {
-            labelTarget.removeAttribute("data-codex-plus-env-badge");
-          }
+        if (labelTarget && info.kind === "remote" && !currentEnv.startsWith("host:")) {
+          const label = hostStats.get(info.hostId)?.label || info.hostLabel;
+          if (label) badges.set(labelTarget, label);
         }
 
         const dedupKey = cid || wrapper.getAttribute("data-sidebar-archive-key") || "";
@@ -1151,12 +1145,8 @@ function installSidebarEnvStyle() {
         const info = classifyCodexSidebarThread(row);
         const wrapper = row.closest("[data-sidebar-archive-key]") || row;
         const matched = codexPlusSidebarEnvMatches(currentEnv, info);
-        if (matched) {
-          wrapper.removeAttribute("data-codex-plus-env-hidden");
-          visibleThreads += 1;
-        } else {
-          wrapper.setAttribute("data-codex-plus-env-hidden", "true");
-        }
+        if (matched) visibleThreads += 1;
+        else hidden.add(wrapper);
         if (info.kind === "local") {
           localThreads += 1;
         } else {
@@ -1183,6 +1173,20 @@ function installSidebarEnvStyle() {
         saveEnv("all");
         applyAll(true);
         return;
+      }
+
+      // 行移进项目或宿主复用外层节点时，旧标记不一定还在本轮扫描的 wrapper 上。
+      for (const node of document.querySelectorAll("[data-codex-plus-env-hidden]")) {
+        if (!hidden.has(node)) node.removeAttribute("data-codex-plus-env-hidden");
+      }
+      for (const node of hidden) {
+        if (node.getAttribute("data-codex-plus-env-hidden") !== "true") node.setAttribute("data-codex-plus-env-hidden", "true");
+      }
+      for (const node of document.querySelectorAll("[data-codex-plus-env-badge]")) {
+        if (!badges.has(node)) node.removeAttribute("data-codex-plus-env-badge");
+      }
+      for (const [node, label] of badges) {
+        if (node.getAttribute("data-codex-plus-env-badge") !== label) node.setAttribute("data-codex-plus-env-badge", label);
       }
 
       lastStats = {

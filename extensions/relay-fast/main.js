@@ -2,9 +2,6 @@
 // 对话中途切换到任何非 GPT 模型时立即收起闪电开关并在下一轮自动清除会话粘性 serviceTier。
 
 const RELAY_FAST_STYLE_ID = "codex-plus-ext-relay-fast-style";
-const RELAY_FAST_STORAGE_TIER = "desiredTier";
-const RELAY_FAST_STORAGE_MANUAL = "manualOverride";
-const RELAY_FAST_STORAGE_DOWNGRADED = "downgradedScopes";
 const RELAY_FAST_STORAGE_RELAY_STATE = "lastRelayState";
 
 const RELAY_FAST_BOLT_SVG =
@@ -24,35 +21,30 @@ codexPlus.extension({
         }
       : { isRelay: true, modelProvider: "", model: "" };
     const threadModels = new Map();
-    const injectedThreads = new Set();
     // 每个会话各自保存待处理的 Ultra 探测，别的会话发消息或结束都不会清掉它。
     const pendingProbes = new Map();
-    // Codex 自己画了速度控件时，档位以用户在原生菜单里的选择为准，拓展不再改写。
-    let nativeSpeedVisible = false;
-
-    let desiredTier = relayFastNormalizeTier(
-      ctx.storage.get(RELAY_FAST_STORAGE_MANUAL, false)
-        ? ctx.storage.get(RELAY_FAST_STORAGE_TIER, runtimeConfig.defaultTier)
-        : runtimeConfig.defaultTier,
-      "fast",
-    );
-    let downgradedScopes = cleanDowngrades(ctx.storage.get(RELAY_FAST_STORAGE_DOWNGRADED, {}));
-    function cleanDowngrades(raw) {
-      const next = {};
-      if (!raw || typeof raw !== "object") return next;
-      for (const [key, at] of Object.entries(raw)) {
-        if (relayFastIsScopeDowngraded(raw, key)) next[key] = Number(at);
-      }
-      return next;
-    }
-
-    function saveDowngradedScopes() {
-      downgradedScopes = cleanDowngrades(downgradedScopes);
-      ctx.storage.set(RELAY_FAST_STORAGE_DOWNGRADED, downgradedScopes);
-    }
+    const nativeSpeedContainers = new Map();
 
     function bareSessionId(rawId) {
-      return String(rawId || "").trim().replace(/^local:/i, "");
+      const id = String(rawId || "").trim().replace(/^local:/i, "");
+      return id === "home" || /^client-new-thread:/i.test(id) ? "" : id;
+    }
+
+    function composerId(root) {
+      if (!root || root.getAttribute?.("data-composer-placement") === "home") return "";
+      return bareSessionId(root.querySelector?.("[data-above-composer-conversation-id]")
+        ?.getAttribute?.("data-above-composer-conversation-id"));
+    }
+
+    // 旧版的全局手动选择没有会话归属，不再用作其他会话的默认值。
+    function tierForThread(threadId) {
+      const fallback = relayFastNormalizeTier(runtimeConfig.defaultTier, "off");
+      return relayFastNormalizeTier(ctx.storage.get("tier:" + threadId, fallback), fallback);
+    }
+
+    function downgradesForThread(threadId) {
+      const saved = ctx.storage.get("downgradedScopes:" + threadId, {});
+      return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
     }
 
     function currentProviderName() {
@@ -101,11 +93,9 @@ codexPlus.extension({
       const direct = String(params?.collaborationMode?.settings?.model || params?.model || "").trim();
       if (direct) return direct;
       // 若本轮请求未显式带 model，优先结合当前可见输入框的模型按钮解析，防止沿用旧轮次的过期模型
-      const visibleModelBtn = typeof document !== "undefined"
-        ? Array.from(document.querySelectorAll?.('[data-composer-navigation-target="reasoning"]') || []).find(
-            (b) => (b.getBoundingClientRect?.()?.width ?? 1) > 0,
-          )
-        : null;
+      const composerRoot = Array.from(document.querySelectorAll?.("[data-codex-composer-root]") || [])
+        .find(root => composerId(root) === threadId && (root.getBoundingClientRect?.().width ?? 1) > 0);
+      const visibleModelBtn = composerRoot?.querySelector?.('[data-composer-navigation-target="reasoning"]');
       const fromPicker = visibleModelBtn
         ? relayFastResolveUiModel({
             buttonText: readModelButtonLabel(visibleModelBtn),
@@ -207,8 +197,13 @@ codexPlus.extension({
         container.textContent = "";
         if (!isRelayActive()) return;
         const row = container.parentElement?.closest?.("div.flex") || container.parentElement;
-        nativeSpeedVisible = hasNativeSpeedButton(row);
-        if (nativeSpeedVisible) return;
+        const root = container.closest?.("[data-codex-composer-root]");
+        const threadId = composerId(root);
+        if (!threadId) return;
+        if (hasNativeSpeedButton(row)) {
+          nativeSpeedContainers.set(container, threadId);
+          return () => nativeSpeedContainers.delete(container);
+        }
 
         const modelBtn = row?.querySelector?.('[data-composer-navigation-target="reasoning"]');
         let lastObservedLabel = readModelButtonLabel(modelBtn);
@@ -234,10 +229,9 @@ codexPlus.extension({
           cleanupObserver = () => observer.disconnect();
         }
 
-        const activeThreadId = bareSessionId(ctx.currentSessionId());
         const uiModel = relayFastResolveUiModel({
           buttonText: lastObservedLabel,
-          threadModel: activeThreadId ? threadModels.get(activeThreadId) || "" : "",
+          threadModel: threadModels.get(threadId) || "",
           catalog: catalogSnapshot,
         });
 
@@ -248,8 +242,8 @@ codexPlus.extension({
 
         const scopeKey = relayFastScopeKey(uiModel, currentProviderName());
         const { effectiveTier, downgraded } = relayFastResolveEffectiveTier({
-          desiredTier,
-          downgradedMap: downgradedScopes,
+          desiredTier: tierForThread(threadId),
+          downgradedMap: downgradesForThread(threadId),
           scopeKey,
           autoDowngrade: runtimeConfig.autoDowngradeToFast !== false,
         });
@@ -296,18 +290,23 @@ codexPlus.extension({
         button.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
-          desiredTier = downgraded ? "off" : relayFastNextTier(desiredTier);
-          ctx.storage.set(RELAY_FAST_STORAGE_MANUAL, true);
-          ctx.storage.set(RELAY_FAST_STORAGE_TIER, desiredTier);
-          if (desiredTier === "ultrafast" && scopeKey && downgradedScopes[scopeKey]) {
-            delete downgradedScopes[scopeKey];
-            saveDowngradedScopes();
+          if (container.isConnected === false || composerId(container.closest?.("[data-codex-composer-root]")) !== threadId) {
+            slotHandle.refresh();
+            return;
+          }
+          const nextTier = downgraded ? "off" : relayFastNextTier(tierForThread(threadId));
+          ctx.storage.set("tier:" + threadId, nextTier);
+          clearPendingProbe(threadId);
+          const scopes = downgradesForThread(threadId);
+          if (nextTier === "ultrafast" && scopes[scopeKey]) {
+            delete scopes[scopeKey];
+            ctx.storage.set("downgradedScopes:" + threadId, scopes);
           }
           slotHandle.refresh();
           const notice =
-            desiredTier === "fast"
+            nextTier === "fast"
               ? "已开启 Fast（priority）优先加速"
-              : desiredTier === "ultrafast"
+              : nextTier === "ultrafast"
                 ? "已切换为 Ultrafast 极速加速（套餐不支持时将自动降级为 Fast）"
                 : "已关闭闪电加速（恢复普通模式）";
           ctx.toast(notice, { type: "info" });
@@ -326,7 +325,7 @@ codexPlus.extension({
         (event) => {
           const target = event?.target;
           if (target?.closest?.('[data-model-picker-view], [role="menuitemradio"], [role="option"]')) {
-            setTimeout(() => slotHandle.refresh(), 0);
+            ctx.setTimeout(() => slotHandle.refresh(), 0);
           }
         },
         true,
@@ -352,44 +351,47 @@ codexPlus.extension({
       const params = value?.params;
       if (!params || typeof params !== "object") return next(value);
 
-      const threadId = bareSessionId(params.threadId || params.conversationId || ctx.currentSessionId());
+      // 无 ID 的首轮可能来自新标签，不能借用侧栏仍选中的会话。
+      const threadId = bareSessionId(params.threadId || params.conversationId);
+      if (!threadId) return next(value);
       const model = modelFromTurnParams(params, threadId);
-      if (threadId && model) rememberThreadModel(threadId, model);
+      if (model) rememberThreadModel(threadId, model);
 
       const isGpt = Boolean(model) && relayFastMatchesModel(model, runtimeConfig.modelPattern);
-      const wasInjected = threadId ? injectedThreads.has(threadId) : false;
+      // 上一轮注入的档位可被宿主保留到热重载之后。只撤回本拓展为该会话写过的档位。
+      const injectedKey = "injected:" + threadId;
+      const wasInjected = ctx.storage.get(injectedKey, false) === true;
+      if ([...nativeSpeedContainers.values()].includes(threadId)) {
+        clearPendingProbe(threadId);
+        if (wasInjected) ctx.storage.remove(injectedKey);
+        return next(value);
+      }
 
       if (!isGpt) {
         clearPendingProbe(threadId);
         if (!wasInjected) return next(value);
-        if (threadId) injectedThreads.delete(threadId);
+        ctx.storage.remove(injectedKey);
         const cleared = relayFastApplyToTurnParams(params, "off", true, false);
         return cleared.params === params ? next(value) : next({ ...value, params: cleared.params });
       }
 
-      if (nativeSpeedVisible) {
-        clearPendingProbe(threadId);
-        if (threadId) injectedThreads.delete(threadId);
-        return next(value);
-      }
-
       const scopeKey = relayFastScopeKey(model, currentProviderName());
       const { effectiveTier } = relayFastResolveEffectiveTier({
-        desiredTier,
-        downgradedMap: downgradedScopes,
+        desiredTier: tierForThread(threadId),
+        downgradedMap: downgradesForThread(threadId),
         scopeKey,
         autoDowngrade: runtimeConfig.autoDowngradeToFast !== false,
       });
 
       const applied = relayFastApplyToTurnParams(params, effectiveTier, wasInjected, true);
 
-      if (threadId) {
-        if (applied.injected) injectedThreads.add(threadId);
-        else injectedThreads.delete(threadId);
+      if (applied.injected !== wasInjected) {
+        if (applied.injected) ctx.storage.set(injectedKey, true);
+        else ctx.storage.remove(injectedKey);
       }
 
       if (method === "turn/start") clearPendingProbe(threadId);
-      if (threadId && method === "turn/start" && effectiveTier === "ultrafast" && Array.isArray(params.input) && params.input.length > 0) {
+      if (method === "turn/start" && effectiveTier === "ultrafast" && Array.isArray(params.input) && params.input.length > 0) {
         const cleanInput = relayFastCleanInputForRetry(params.input);
         if (cleanInput.length > 0) {
           pendingProbes.set(threadId, {
@@ -430,8 +432,9 @@ codexPlus.extension({
       const probe = matchingProbe(threadId, turnId);
       if (!probe || !relayFastIsUnsupportedError(errorText)) return;
       pendingProbes.delete(probe.threadId);
-      downgradedScopes[probe.scopeKey] = Date.now();
-      saveDowngradedScopes();
+      const scopes = downgradesForThread(probe.threadId);
+      scopes[probe.scopeKey] = Date.now();
+      ctx.storage.set("downgradedScopes:" + probe.threadId, scopes);
       slotHandle.refresh();
 
       if (!probe.threadId || !ctx.sessions?.startTurn) {
@@ -450,9 +453,17 @@ codexPlus.extension({
     const seenErrorItems = new Set();
     ctx.registerSlot({
       slot: "activity.after",
-      render({ kind, itemIds, text }) {
+      render({ container, kind, itemIds, text }) {
         if (kind !== "error" || !text) return;
-        const key = ctx.currentSessionId() + ":" + (Array.isArray(itemIds) && itemIds.length ? itemIds.join(",") : text);
+        const owner = container?.closest?.("[data-response-annotation-conversation]");
+        const scroller = container?.closest?.(".thread-scroll-container");
+        const candidates = Array.from(document.querySelectorAll?.("[data-codex-composer-root]") || [])
+          .filter(root => (root.getBoundingClientRect?.().width ?? 1) > 0);
+        const threadId = bareSessionId(owner?.getAttribute?.("data-response-annotation-conversation"))
+          || composerId(scroller?.querySelector?.("[data-codex-composer-root]"))
+          || (candidates.length <= 1 ? bareSessionId(ctx.currentSessionId()) : "");
+        if (!threadId) return;
+        const key = threadId + ":" + (Array.isArray(itemIds) && itemIds.length ? itemIds.join(",") : text);
         if (seenErrorItems.has(key)) return;
         seenErrorItems.add(key);
         while (seenErrorItems.size > 64) {
@@ -460,7 +471,7 @@ codexPlus.extension({
           if (oldest === undefined) break;
           seenErrorItems.delete(oldest);
         }
-        void handlePotentialUltrafastRejection(text, ctx.currentSessionId());
+        void handlePotentialUltrafastRejection(text, threadId);
       },
     });
 
@@ -486,9 +497,6 @@ codexPlus.extension({
 
     ctx.onConfigUpdate((next) => {
       runtimeConfig = { ...(next || {}) };
-      if (!ctx.storage.get(RELAY_FAST_STORAGE_MANUAL, false)) {
-        desiredTier = relayFastNormalizeTier(runtimeConfig.defaultTier, "fast");
-      }
       void refreshRuntimeState();
       slotHandle.refresh();
       return true;

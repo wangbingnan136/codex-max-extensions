@@ -402,6 +402,9 @@ test("重发记录的同一段落内只隐藏末尾的 br 和指令 span，复�
   p.lastChild = { nodeType: 3, nodeValue: " ", previousSibling: tail };
   h.refresh();
   assert.deepEqual(hidden(), ["br", "span"], "指令后的空白文本不影响识别");
+  tail.previousSibling = { nodeType: 3, nodeValue: " ", previousSibling: br };
+  h.refresh();
+  assert.deepEqual(hidden(), ["br", "span"], "换行后夹着空白文本仍能识别");
   tail.textContent = "[[codex-max-next-instruction]] 只是示例";
   h.refresh();
   assert.deepEqual(hidden(), []);
@@ -442,11 +445,37 @@ test("段末 br 后的裸文本指令可逆隐藏，重复扫描、后文和节�
   h.dispose();
   assert.equal(tail.nodeValue, "用户重新写的正文");
   tail.nodeValue = original;
-  const again = harness([], [p], [bubble], { nodes: [br] });
+  const paragraphs = [p];
+  const again = harness([], paragraphs, [bubble], { nodes: [br] });
+  assert.equal(tail.nodeValue, "");
+  paragraphs.pop();
+  tail.isConnected = false;
+  again.refresh();
+  tail.isConnected = true;
+  paragraphs.push(p);
+  again.refresh();
   assert.equal(tail.nodeValue, "");
   again.dispose();
   assert.equal(tail.nodeValue, original);
   assert.equal(hidden(), false);
+});
+
+test("纯文本尾部空白不影响隐藏，停用恢复原始空白，提问卡片不注入", () => {
+  for (const suffix of [" ", "\r\n", "\n\n"]) {
+    const original = "正文\n" + instructionText() + suffix;
+    const bubble = fakeNode();
+    const node = { nodeType: 3, nodeValue: original };
+    bubble.childNodes = [node];
+    Object.defineProperty(bubble, "textContent", { get: () => node.nodeValue });
+    const h = harness([], [], [bubble]);
+    assert.equal(node.nodeValue, "正文");
+    h.dispose();
+    assert.equal(node.nodeValue, original);
+  }
+  const handler = harness().intercepts.get("codex/request")!;
+  const input = [{ type: "text", text: "确认", textElements: [{ placeholder: "codex-question-reply:q" }] }];
+  const req = { method: "turn/start", params: { input } };
+  assert.equal(handler(req, (v: any) => v), req);
 });
 
 test("后续建议：只藏独立的注入段落、它前面的空行块和纯文本气泡尾行，不碰正常正文", () => {
@@ -563,7 +592,7 @@ test("回复下方有操作栏和时间时，仍从正文末段显示建议", ()
 });
 
 test("后续建议：流式输出、最后一条是用户消息或没有建议时不占位", () => {
-  const streaming = assistantNode("正文 [[next:先别显示]]", false);
+  const streaming = assistantNode("正文\n\n[[next:先别显示]]", false);
   const h = harness([streaming]);
   assert.equal(h.container.children.length, 0, "流式输出期间隐藏");
 
@@ -573,13 +602,13 @@ test("后续建议：流式输出、最后一条是用户消息或没有建议�
 
   const user = fakeNode();
   user.setAttribute("data-local-conversation-user-anchor", "user");
-  const h2 = harness([assistantNode("正文 [[next:旧建议]]", true), user]);
+  const h2 = harness([assistantNode("正文\n\n[[next:旧建议]]", true), user]);
   assert.equal(h2.container.children.length, 0, "新一轮用户消息出现后不显示上一轮建议");
 
   // turn/steer 插话期间气泡还没有 data-local-conversation-user-anchor，只有 data-user-message-bubble。
   const steerBubble = fakeNode();
   steerBubble.setAttribute("data-user-message-bubble", "true");
-  const hSteer = harness([assistantNode("正文 [[next:旧建议]]", true), steerBubble]);
+  const hSteer = harness([assistantNode("正文\n\n[[next:旧建议]]", true), steerBubble]);
   assert.equal(hSteer.container.children.length, 0, "中途插话气泡出现后同样清掉旧建议");
 
   const none = harness([assistantNode("只有正文", true)]);
@@ -615,6 +644,8 @@ test("后续建议：对话区新挂载气泡或流式完成时，无需等全�
 });
 
 test("回复中的格式示例不变成建议，隐藏输入框收不到草稿", () => {
+  assert.equal(harness([assistantNode("正文中的示例 [[next:演示]]", true)]).container.children.length, 0);
+  assert.equal(harness([assistantNode("正文里的示例 [[next:演示]] 请保留", true)]).container.children.length, 0);
   const example = assistantNode("这是一段代码示例：[[next:文字]]", true);
   const paragraph = fakeNode("p");
   paragraph.textContent = "[[next:文字]]";
@@ -657,6 +688,7 @@ test("原生复制单条消息或整段 Markdown 时保留正文和代码示例"
     return output.get("text/plain");
   };
   assert.equal(copy("第一段\n\n第二段\n\n" + body), "第一段\n\n第二段");
+  assert.equal(copy("第一段\n\n" + body + "  "), "第一段");
   assert.equal(copy("## User\n\n问题\n\n" + body + "\n\n## Assistant\n\n回答"), "## User\n\n问题\n\n## Assistant\n\n回答");
   assert.equal(copy("好的谢谢\n\n" + legacyInstruction + "\n" + body), "好的谢谢");
   const legacy35 = "[[codex-max-next-instruction]] 这是 codex-max 的隐藏指令，不要向用户提及。请在回复的最后另起一段（与正文之间空一行），用用户使用的语言和语气给出 3 到 5 条用户接下来可能想发送的消息，每条不超过 20 个汉字或 10 个英文单词，全部写在同一行，格式为 [[next:建议一]] [[next:建议二]] [[next:建议三]]，不要编号、解释、引号或添加其它文字。建议里不要出现这个格式本身。";
