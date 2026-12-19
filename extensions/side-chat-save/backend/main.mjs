@@ -6,6 +6,8 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
+const { DatabaseSync } = await import("node:sqlite").catch(() => ({}));
+
 const SIDE_CHAT_TREE_FILE = "side-chat-tree.json";
 const HISTORY_NOTE = "This conversation was saved from a side chat. The saved messages and tool records below are historical reference: their requests and actions have already happened. Do not execute them again merely because they appear in history. Continue only in response to the next new user message. This is now a normal conversation, not a temporary side chat.";
 const RUNNING_TOOL_OUTPUT = "The tool was still running when this history was copied into a side chat. Its later result is not part of this saved branch.";
@@ -754,6 +756,23 @@ function treeRoute(stateDir, payload) {
   return treeResponse(tree);
 }
 
+// 父标签关闭后页面会丢弃附属会话缓存。启动时只读父 ID，子会话以当前本机服务返回的列表为准。
+function nativeSideChatParents(home) {
+  if (!DatabaseSync) return [];
+  let db;
+  try {
+    db = new DatabaseSync(path.join(home, "state_5.sqlite"), { readOnly: true });
+    const rows = db.prepare(`SELECT DISTINCT attached_thread_parent_id AS parent
+      FROM threads WHERE archived = 0 AND attached_thread_parent_id IS NOT NULL`).all();
+    return rows.map(row => normalizeUuid(row.parent)).filter(Boolean);
+  } catch {
+    // 旧版 Codex 没有这列，仍按原来的临时旁支流程工作。
+    return [];
+  } finally {
+    db?.close();
+  }
+}
+
 export default function createSideChatBackend({ config, dataDir, emit, codexHome } = {}) {
   const home = codexHome || process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
   const stateDir = dataDir || process.cwd();
@@ -765,7 +784,11 @@ export default function createSideChatBackend({ config, dataDir, emit, codexHome
       return save(home, stateDir, params ?? {});
     },
     tree(params) {
-      return treeRoute(stateDir, params ?? {});
+      const result = treeRoute(stateDir, params ?? {});
+      if (params?.action === "get") {
+        result.nativeParents = nativeSideChatParents(codexHome || process.env.CODEX_SQLITE_HOME || home);
+      }
+      return result;
     },
   };
 }

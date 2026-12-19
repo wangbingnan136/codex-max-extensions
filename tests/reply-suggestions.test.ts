@@ -46,7 +46,7 @@ function harness(
   messages: any[] = [],
   paragraphs: any[] = [],
   bubbles: any[] = [],
-  options: { withMutationObserver?: boolean; nodes?: any[] } = {},
+  options: { withMutationObserver?: boolean; nodes?: any[]; frames?: Map<number, () => void> } = {},
 ) {
   const intercepts = new Map<string, Function>();
   const scans: Array<() => void> = [];
@@ -117,8 +117,11 @@ function harness(
     { extension: (apply: (value: typeof ctx) => void) => apply(ctx) },
     document,
     options.withMutationObserver ? FakeMutationObserver : undefined,
-    (fn: () => void) => { fn(); return 0; },
-    () => {},
+    (fn: () => void) => {
+      if (options.frames) { const id = options.frames.size + 1; options.frames.set(id, fn); return id; }
+      fn(); return 0;
+    },
+    (id: number) => options.frames?.delete(id),
   ) as {
     codexPlusReplySuggestionsInject: (params: any) => any;
     codexPlusReplySuggestionsParse: (text: string) => string[];
@@ -982,4 +985,13 @@ test("主对话与侧边聊天并存时：建议只在各自分栏显示，点�
   assert.equal(homeSlotItem.children.length, 0, "右侧新开首页标签不借用主对话建议");
 
   slotCleanups.forEach((fn) => fn?.());
+});
+
+test("扫描和兜底定时器共享一次绘制，停用取消待处理的刷新", () => {
+  const frames = new Map<number, () => void>();
+  const h = harness([], [], [], { frames });
+  for (let i = 0; i < 8; i++) { h.refresh(); h.intervals[0](); }
+  assert.equal(frames.size, 1);
+  h.dispose();
+  assert.equal(frames.size, 0);
 });

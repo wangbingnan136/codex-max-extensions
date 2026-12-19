@@ -752,7 +752,7 @@ function lifecycle() {
       "codexPlusUsageDiagnosticLimit", "codexPlusUsageDiagnoseOnce", "codexPlusUsageNoteDataGaps",
       "codexPlusUsageRemember", "codexPlusUsageValidThreadId", "codexPlusUsageMessageUsage",
       "codexPlusUsageLiveTurnUsage", "codexPlusUsageRememberTurnUsage",
-      "codexPlusUsageMergeLiveTurnUsage", "codexPlusUsageRefresh", "codexPlusUsageMaybeCompact", "codexPlusUsageTick", "codexPlusUsageHost"].map(declaration),
+      "codexPlusUsageMergeLiveTurnUsage", "codexPlusUsageRefresh", "codexPlusUsageMaybeCompact", "codexPlusUsageOnFrame", "codexPlusUsageTick", "codexPlusUsageHost"].map(declaration),
     // main.js 装上时做的事：接上后端调用与诊断，标记为运行中。
     "codexPlusUsageHost.summary = getSummary; codexPlusUsageHost.call = hostCall; codexPlusUsageHost.diagnose = hostDiagnose; codexPlusUsageState.running = true;",
     "return { state: codexPlusUsageState, sync: codexPlusUsageSyncPlacement, tick: codexPlusUsageTick, remember: codexPlusUsageRemember };",
