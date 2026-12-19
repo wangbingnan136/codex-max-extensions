@@ -1295,7 +1295,11 @@ test("侧聊保存挂在公开的 codex/exchange 中间件上，总开关关掉�
   assert.equal(h.interceptors.length, 1, "装上即挂 codex/exchange 中间件");
   assert.equal(styleNodes.length, 1);
   assert.equal(styleNodes[0].getAttribute("data-codex-plus-ext"), "side-chat-save");
-  assert.match(styleNodes[0].textContent, /codex-side-chat-pocket/);
+  const css = styleNodes[0].textContent;
+  const parentRule = css.match(/\[data-codex-side-chat-parent="true"\]\s*\{([^}]+)\}/)?.[1];
+  assert.ok(parentRule);
+  assert.doesNotMatch(parentRule, /(?:padding|margin)[\w-]*\s*:/, "主对话沿用原生间距，不能为折叠按钮整行缩进");
+  assert.match(css, /\.codex-side-chat-pocket\s*\{[^}]*margin-inline-start:/, "仅子列表增加缩进");
 
   const wrapped = h.interceptors[0].handler({ hostId: "local", method: "turn/start", params: {}, send: async () => "sent" }, (value: any) => value);
   assert.equal(await wrapped.send(), "sent");

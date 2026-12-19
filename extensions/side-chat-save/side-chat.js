@@ -67,20 +67,32 @@ vertical-align: -1px;
 animation: codex-plus-side-chat-save-spin .8s linear infinite;
 }
 @keyframes codex-plus-side-chat-save-spin { to { transform: rotate(360deg); } }
-/* 保留原生主对话行的选中、悬停和间距，只为折叠按钮留出位置。 */
+/* 主标题沿用普通对话的起点。折叠按钮贴在左侧留白里，不挤动原生行。 */
 [data-codex-side-chat-parent="true"] {
+--side-chat-inset: var(--padding-row-cell-x, var(--padding-row-x, 8px));
+--side-chat-leading: 0px;
 position: relative !important;
-padding-inline-start: 18px !important;
-box-sizing: border-box;
+}
+/* 分组视图的标题前有一个图标位和间隙。树线跟随标题，只有空位才借给箭头。 */
+[data-codex-side-chat-parent="true"]:has(.w-4 + [data-thread-title-trigger]) {
+--side-chat-leading: calc(6 * var(--spacing, 4px));
+}
+[data-codex-side-chat-parent="true"]:has([data-app-action-sidebar-thread-id] .w-4 > div:only-child:empty) > .codex-side-chat-fold-btn {
+inset-inline-start: calc(var(--side-chat-inset) - 2px);
+width: 20px;
+padding-inline-start: 0;
 }
 .codex-side-chat-fold-btn {
 position: absolute;
-inset-inline-start: -1px;
-top: 5px;
+inset-inline-start: calc(var(--side-chat-inset) - 16px);
+top: calc((var(--height-token-row, 30px) - 20px) / 2);
 z-index: 6;
-width: 20px;
+width: 16px;
 height: 20px;
+box-sizing: border-box;
 padding: 0;
+/* 宿主会裁掉行外的内容，图标留在行内，点击范围向外延伸。 */
+padding-inline-start: 8px;
 border: 0;
 border-radius: 6px;
 background: transparent;
@@ -98,8 +110,8 @@ color: var(--codex-plus-text);
 background: var(--codex-plus-bg-hover);
 }
 .codex-side-chat-fold-chev {
-width: 12px;
-height: 12px;
+width: 10px;
+height: 10px;
 flex-shrink: 0;
 }
 .codex-side-chat-fold-btn[data-folded="true"] .codex-side-chat-fold-chev {
@@ -114,7 +126,7 @@ display: flex;
 flex-direction: column;
 order: 1;
 min-width: 0;
-margin-inline-start: 19px;
+margin-inline-start: calc(var(--side-chat-inset) + var(--side-chat-leading) + 10px);
 margin-block-end: 2px;
 pointer-events: auto;
 }
