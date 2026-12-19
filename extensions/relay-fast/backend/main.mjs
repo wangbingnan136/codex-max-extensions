@@ -3,6 +3,44 @@ import os from "node:os";
 import path from "node:path";
 import { syncRelayFastCatalog } from "../lib/catalog-sync.mjs";
 
+// 只在 Magpie 对话请求过加速时查本机回执。限定文件和读取量，不把用量行、账号或请求正文送回页面。
+export function readTierReceipt({ threadId, model, tier, since } = {}, file = path.join(os.homedir(), ".config", "magpie", "usage.jsonl")) {
+  if (!threadId || !model || !Number.isFinite(since) || !["priority", "ultrafast"].includes(tier)) return null;
+  let fd;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    const info = fs.fstatSync(fd);
+    if (!info.isFile() || !info.size) return null;
+    const size = Math.min(info.size, 256 * 1024);
+    const buf = Buffer.alloc(size);
+    const n = fs.readSync(fd, buf, 0, size, info.size - size);
+    const lines = buf.toString("utf8", 0, n).split("\n");
+    let latest = null;
+    let latestAt = since;
+    for (let i = info.size > size ? 1 : 0; i < lines.length; i++) {
+      if (!lines[i].includes(threadId)) continue;
+      let row;
+      try { row = JSON.parse(lines[i]); } catch { continue; }
+      if (row?.agent !== "codex" || row.status !== 200 || row.req !== model) continue;
+      const id = String(row.native_session || row.session || "").replace(/^local:/, "");
+      if (id !== threadId) continue;
+      const at = Date.parse(row.t);
+      if (at >= latestAt) {
+        latest = row;
+        latestAt = at;
+      }
+    }
+    // 仅返回响应字段。它无法证明实际速度，同一会话的后续请求使旧记录失效。
+    if (!latest || latest.tier_asked !== tier) return null;
+    if (latest.tier_served === "fast") return "priority";
+    return ["priority", "ultrafast", "default"].includes(latest.tier_served) ? latest.tier_served : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 export default function createRelayFastBackend({ config = {}, dataDir, emit, codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex") }) {
   let homeWatcher = null;
   let lastState = syncRelayFastCatalog({ codexHome, config, dataDir });
@@ -79,6 +117,10 @@ export default function createRelayFastBackend({ config = {}, dataDir, emit, cod
       clearTimeout(watchTimer);
       homeWatcher?.close();
       catalogDirWatcher?.close();
+    },
+    tierReceipt(params) {
+      if (lastState.modelProvider?.toLowerCase() !== "magpie" || !lastState.isRelay) return null;
+      return readTierReceipt(params);
     },
     sync() {
       return runSync(false);
