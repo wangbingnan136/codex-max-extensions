@@ -405,10 +405,11 @@ codexPlus.extension((ctx) => {
 ```
 
 ```js
-// tools/word-count.mjs：默认导出 (args, { extension, tool }) => 结果
+// tools/word-count.mjs：默认导出 (args, { extension, tool, threadId, config, sessionQuery, sessions, service }) => 结果
 export default ({ text }) => `共 ${[...text].length} 个字符`;
 ```
 
+- `threadId` 是调用这个工具的 Codex 会话 id（宿主从 MCP 调用的 `_meta` 取出）；旧版 codex-max 或不在会话里调用时为 `null`。
 - 对外工具名为 `<拓展 id>__<工具名>`（合计不超过 64 个字符）；`inputSchema` 必须是 `type: "object"` 的 JSON Schema，省略时为空对象。
 - 返回字符串作为文本；返回 `{ content: [...] }` 按 MCP 内容块原样返回；其它值转为 JSON 文本；抛错时以错误返回给模型。
   `timeout` 1~300 秒，默认 30。每次调用起一个 Node 进程。

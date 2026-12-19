@@ -1,0 +1,55 @@
+{
+  "id": "orchestrator",
+  "name": "Orchestrator 双模型编排",
+  "version": "0.1.0",
+  "description": "仿 Antigravity Orchestrator：Codex 模型下拉框多一项 Orchestrator，强模型只读规划、调 exit_plan_mode 交棒，便宜模型在同一对话里执行，连错、每 30 次调用复核或用户插话时交回规划模型。编排会话的阶段存在拓展数据目录；只对编排会话打开 code_mode 与交棒工具，不改 Codex 全局配置。需要能把会话 id 交给拓展工具的 codex-max。",
+  "engines": { "codexpp": 1 },
+  "renderer": ["engine.js", "main.js"],
+  "backend": { "script": "backend/main.mjs", "provides": ["orchestrator"] },
+  "permissions": { "native": true },
+  "tools": [
+    {
+      "name": "exit_plan_mode",
+      "description": "Turn plan mode off and hand the plan to the execution model. This turn ends and the next one runs on a faster, cheaper model in this same conversation, which sees everything so far, including the plan given here. Call it once the plan is complete.",
+      "inputSchema": { "type": "object", "properties": { "plan": { "type": "string" } }, "required": ["plan"] },
+      "script": "tools/exit.mjs",
+      "timeout": 20
+    },
+    {
+      "name": "enter_plan_mode",
+      "description": "Turn plan mode back on and hand back to the planning model. This turn ends and the next one runs on the planning model in this same conversation, which sees everything so far. Use it when carrying out the plan needs a design decision the plan did not make, and whenever a hidden \"[plan review due]\" message asks you to, with a status report as the reason. A new user message starts in plan mode on its own.",
+      "inputSchema": { "type": "object", "properties": { "reason": { "type": "string" } }, "required": ["reason"] },
+      "script": "tools/enter.mjs",
+      "timeout": 20
+    }
+  ],
+  "hooks": {
+    "PreToolUse": [{ "matcher": "^apply_patch$", "script": "hooks/gate.mjs", "timeout": 15 }]
+  },
+  "config": {
+    "planner": {
+      "type": "string",
+      "title": { "zh": "规划模型（A）", "en": "Planner (A)" },
+      "description": { "zh": "只读调查、写计划、复核。填 Codex 模型下拉框里的完整模型 id", "en": "Investigates read-only, plans and reviews. Full model id as in Codex's picker" },
+      "default": "openai/gpt-6.3-astra"
+    },
+    "plannerEffort": {
+      "type": "string",
+      "title": { "zh": "规划模型思考强度", "en": "Planner effort" },
+      "description": { "zh": "如 low / medium / high / xhigh；留空用模型默认", "en": "e.g. low / medium / high / xhigh; empty uses the model default" },
+      "default": "high"
+    },
+    "executor": {
+      "type": "string",
+      "title": { "zh": "执行模型（B）", "en": "Executor (B)" },
+      "description": { "zh": "按计划改代码、跑验证。填 Codex 模型下拉框里的完整模型 id", "en": "Edits and verifies by the plan. Full model id as in Codex's picker" },
+      "default": "workbuddys/cn:deepseek-v4.1-flash"
+    },
+    "executorEffort": {
+      "type": "string",
+      "title": { "zh": "执行模型思考强度", "en": "Executor effort" },
+      "description": { "zh": "留空用模型默认", "en": "Empty uses the model default" },
+      "default": "high"
+    }
+  }
+}

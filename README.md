@@ -2,7 +2,7 @@
 
 **把 Codex 的工作台，装成你顺手的样子。**
 
-从输入框里的图片胶囊，到会话整理、任务面板和用量观察。20 个拓展分别打包，可单独安装、升级和卸载。
+从输入框里的图片胶囊，到会话整理、任务面板和用量观察。21 个拓展分别打包，可单独安装、升级和卸载。
 
 [浏览拓展官网](https://wangbingnan136.github.io/codex-max-extensions/) · [下载最新发布](https://github.com/wangbingnan136/codex-max-extensions/releases/latest) · [阅读开发文档](docs/API.md)
 
@@ -20,6 +20,7 @@
 
 | 拓展 | 能做什么 | 标记 |
 | --- | --- | --- |
+| [Orchestrator 双模型编排](extensions/orchestrator) | 仿 Antigravity Orchestrator：Codex 模型下拉框多一项 Orchestrator，强模型只读规划、调 exit_plan_mode 交棒，便宜模型在同一对话里执行，连错、每 30 次调用复核或用户插话时交回规划模型。编排会话的阶段存在拓展数据目录；只对编排会话打开 code_mode 与交棒工具，不改 Codex 全局配置。需要能把会话 id 交给拓展工具的 codex-max。 | 原生权限 / 独立后台 |
 | [图片附件胶囊](extensions/image-capsule) | 像 agy-max 一样将粘贴/添加的图片以行内胶囊 [图片 N] 插入输入框光标处，支持悬停预览、点击放大、退格同步删除，并在发送时按正文顺序重排图片且向模型注入精确编号映射。 | 单独选择 |
 | [角落计划便签](extensions/plan-corner-note) | 将原生 update_plan 悬浮待办搬到右上角「更改」卡片下方，常驻展示当前步骤、单步耗时与总体进度，不挡聊天和输入框；支持按住标题栏自由拖动、记忆位置与一键归位，折叠及深浅主题自适应，停用后立即恢复原生待办。 | 单独选择 |
 | [后续建议](extensions/reply-suggestions) | 在输入框上方给出最后一条回复的 3 到 5 条可点击后续消息，回复流式输出时先隐藏；点击后只填入输入框草稿，不会自动发送。停用后不再注入生成指令，也不再显示建议。 | 推荐组合 |
