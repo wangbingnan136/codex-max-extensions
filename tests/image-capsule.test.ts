@@ -25,9 +25,11 @@ function loadCore() {
 function requestHarness() {
   let request!: Function;
   let scan!: Function;
+  let click!: Function;
   const roots: any[] = [];
   const ctx = {
-    listen() {}, effect(fn: Function) { fn(); },
+    listen(_target: any, name: string, fn: Function) { if (name === "click") click = fn; },
+    effect(fn: Function) { fn(); },
     onScan(fn: Function) { scan = fn; return { run: fn }; },
     intercept(name: string, fn: Function) { if (name === "codex/request") request = fn; },
   };
@@ -41,28 +43,60 @@ function requestHarness() {
     send(threadId: string, input: any[], method = "turn/start", clientUserMessageId?: string) {
       return request({ method, params: { threadId, input, clientUserMessageId } }, (v: any) => v.params.input);
     },
-    attach(threadId: string, file: string) {
+    attach(threadId: string, file: string, wrapped = false, count = 1) {
       const chips: any[] = [];
       const editor: any = { textContent: "" };
-      const view = { dom: editor, editable: true, state: {
-        schema: { nodes: { attachmentReference: {} } },
-        doc: { descendants(fn: Function) { chips.forEach((c, i) => fn(c, i)); } },
+      const create = (attrs: any) => ({ type: { name: "attachmentReference" }, attrs });
+      const removed: number[] = [];
+      const mutations: string[] = [];
+      const chipDOMs = Array.from({ length: count }, () => {
+        const styles = new Map<string, string>();
+        const attrs = new Map<string, string>();
+        return {
+          nodeType: 1, classList: { contains: () => false },
+          closest: () => root,
+          setAttribute(name: string, value: string) { mutations.push(name); attrs.set(name, value); },
+          getAttribute: (name: string) => attrs.get(name),
+          style: {
+            getPropertyValue: (name: string) => styles.get(name),
+            setProperty(name: string, value: string) { styles.set(name, value); },
+          },
+        };
+      });
+      const view: any = { dom: editor, editable: true, nodeDOM: (pos: number) => chipDOMs[pos - 1], state: {
+        schema: { nodes: { attachmentReference: { create } } },
+        doc: { descendants(fn: Function) { chips.forEach((c, i) => fn(c, i + 1)); } },
       } };
       editor.__reactFiber$test = { memoizedProps: { composerController: {
         view, insertAttachmentReference(key: string, filename: string) {
-          chips.push({ type: { name: "attachmentReference" }, attrs: { key, filename } });
+          chips.push(create({ key, filename }));
           return true;
         },
       } } };
       const attrs: Record<string, string> = { "data-local-path": "/tmp/" + file, "aria-label": file };
+      const clicks: string[] = [];
+      const preview = { isConnected: true, click: () => clicks.push("preview") };
+      const img = {
+        currentSrc: "blob:test",
+        closest: (s: string) => s === "button" ? (wrapped ? preview : tile) : null,
+      };
+      const imagePath = wrapped
+        ? ":scope > button > .composer-attachment-surface img"
+        : ":scope > .composer-attachment-surface img";
       const tile: any = {
-        querySelector: (s: string) => s.endsWith("img") ? { currentSrc: "blob:test" } : null,
+        children: wrapped ? [preview, {}] : [img],
+        isConnected: true, click: () => clicks.push(wrapped ? "wrapper" : "preview"),
+        querySelector: (s: string) => s === "img" || s.split(/,\s*/).includes(imagePath) ? img : null,
         closest: (s: string) => s === "[data-codex-composer-root]" ? root : null,
         getAttribute: (key: string) => attrs[key],
         setAttribute(key: string, value: string) { attrs[key] = value; },
         removeAttribute(key: string) { delete attrs[key]; },
       };
-      const lane = { setAttribute() {}, querySelector: () => ({ children: [tile], querySelectorAll: () => [tile] }) };
+      const tiles = Array.from({ length: count }, (_, i) => ({
+        ...tile, id: "tile-" + i,
+        __reactFiber$test: { memoizedProps: { variant: "composer", onRemove: () => removed.push(i) } },
+      }));
+      const lane = { setAttribute() {}, removeAttribute() {}, querySelector: () => ({ children: tiles, querySelectorAll: () => tiles }) };
       const root = {
         isConnected: true, getAttribute: () => null,
         querySelector: (s: string) => s.includes("conversation-id") ? { getAttribute: () => threadId }
@@ -70,11 +104,81 @@ function requestHarness() {
       };
       roots.push(root);
       scan();
-      assert.equal(chips.length, 1);
-      return () => { root.isConnected = false; roots.splice(roots.indexOf(root), 1); scan(); };
+      assert.equal(chips.length, count, "每张图片应生成一个行内胶囊");
+      return {
+        view, chips, removed, mutations, chipDOMs,
+        close() { root.isConnected = false; roots.splice(roots.indexOf(root), 1); scan(); },
+        rescan() { scan(); return chips.length; },
+        tileHidden: () => attrs["data-codex-plus-inline-tile-hidden"] === "true",
+        clickChip(index = 0) {
+          click({ target: { closest: () => chipDOMs[index] }, preventDefault() {}, stopPropagation() {} });
+          return clicks;
+        },
+      };
     },
   };
 }
+
+test("新旧输入框均只插入一个图片胶囊，点击时转交给实际预览按钮", () => {
+  for (const wrapped of [false, true]) {
+    const { attach } = requestHarness();
+    const draft = attach("A", "paste.png", wrapped);
+    assert.equal(draft.rescan(), 1, "后续扫描不能重复插入");
+    assert.ok(draft.tileHidden(), "隐藏整个附件卡片");
+    assert.deepEqual(draft.clickChip(), ["preview"]);
+    draft.close();
+  }
+});
+
+test("同时粘贴两图只写原生 NodeView 允许的样式，避免编辑器重建节点后露出 @Image", () => {
+  const draft = requestHarness().attach("A", "paste.png", true, 2);
+  draft.rescan();
+  assert.deepEqual(draft.mutations, [], "写自定义属性会触发原生附件节点重建");
+  assert.deepEqual(draft.chipDOMs.map(dom => dom.style.getPropertyValue("--codex-plus-img-label")), ['"图片 1"', '"图片 2"']);
+  assert.deepEqual(draft.clickChip(1), ["preview"]);
+});
+
+test("两张图片在中文输入或草稿恢复时变成 @Image 文字，原位恢复且不移除附件", () => {
+  const draft = requestHarness().attach("A", "paste.png", true, 2);
+  const { view, chips, removed } = draft;
+  const original = chips.map(chip => chip.attrs.key);
+  const text = "前 @Image #2 中 @Image #1 后 @Image #20";
+  chips.splice(0, chips.length, { isText: true, text });
+  const replacements: any[] = [];
+  view.state.tr = {
+    replaceWith(from: number, to: number, node: any) {
+      replacements.push([text.slice(from - 1, to - 1), node]);
+      return this;
+    },
+    setMeta(name: string, value: boolean) {
+      assert.deepEqual([name, value], ["addToHistory", false]);
+      return this;
+    },
+  };
+  view.dispatch = () => chips.splice(0, chips.length, ...replacements.map(([, node]) => node).reverse());
+  view.composing = true;
+  draft.rescan();
+  assert.deepEqual(removed, [], "组字期间不能误删图片");
+  assert.deepEqual(replacements, []);
+  view.composing = false;
+  assert.equal(draft.rescan(), 2);
+  assert.deepEqual(replacements.map(([s, node]) => [s, node.attrs.key]), [["@Image #1", original[0]], ["@Image #2", original[1]]]);
+  assert.equal(draft.rescan(), 2);
+  assert.deepEqual(removed, []);
+  chips.pop();
+  draft.rescan();
+  assert.deepEqual(removed, [0], "真正退格时只删除指定附件");
+});
+
+test("同号文字有歧义时保留对应图片，不替换文字，也不重复生成胶囊", () => {
+  const draft = requestHarness().attach("A", "paste.png", true, 2);
+  draft.chips.splice(1, 1, { isText: true, text: "@Image #2 对比 @Image #2" });
+  draft.rescan();
+  draft.rescan();
+  assert.deepEqual(draft.removed, []);
+  assert.equal(draft.chips[1].text, "@Image #2 对比 @Image #2");
+  assert.equal(draft.chips.length, 2);
+});
 
 const message = (text: string, name?: string) => [
   { type: "text", text }, ...(name ? [{ type: "localImage", path: "/tmp/" + name }] : []),
@@ -82,7 +186,7 @@ const message = (text: string, name?: string) => [
 
 test("活动和刚关闭的输入框都不能给其他会话提供图片名或删除依据", () => {
   const { send, attach } = requestHarness();
-  const close = attach("A", "private.png");
+  const { close } = attach("A", "private.png");
   for (const thread of ["B", "", "home", "C"]) {
     if (thread === "C") close();
     const input = message("查看附件", "private.png");
@@ -122,7 +226,7 @@ test("先筛选明确引用的历史图片，早期编号不会被最近的无�
 
 test("manifest declares image-capsule renderer cleanly", () => {
   assert.equal(manifest.id, "image-capsule");
-  assert.equal(manifest.version, "2.0.4");
+  assert.equal(manifest.version, "2.0.5");
   assert.deepEqual(manifest.renderer, ["main.js"]);
 });
 
