@@ -56,7 +56,11 @@ test("建会话 / 新会话首条消息 / 恢复编排会话：打开 code_mode 
   const start = engine.orchRewriteRequest("thread/start", { model: "orchestrator", cwd: "/w" }, env());
   assert.deepEqual(start.params.config, { "features.code_mode": true, "mcp_servers.codex_plus_extensions.enabled": true });
   assert.match(start.params.developerInstructions, /An Orchestrator runs this conversation/);
+  assert.match(start.params.developerInstructions, /text\(r\.content\[0\]\.text\)/);
+  assert.match(start.params.developerInstructions, /Never print the response object or JSON/);
   assert.match(start.params.developerInstructions, /Plan mode — the planning model/);
+  assert.match(start.params.developerInstructions, /tools\.mcp__codex_plus_extensions__orchestrator__exit_plan_mode/);
+  assert.match(start.params.developerInstructions, /tools\.mcp__codex_plus_extensions__orchestrator__enter_plan_mode/);
   assert.match(start.params.developerInstructions, /Execution mode — the execution model/);
   assert.equal(start.params.model, "openai/gpt-6.3-astra", "虚拟模型名不留给 app-server");
   const collab = engine.orchRewriteRequest("thread/start", { collaborationMode: { mode: "default", settings: { model: "orchestrator", reasoning_effort: "high" } } }, env());
@@ -138,7 +142,8 @@ test("阶段表：登记、交棒、持久化，重开后还在；非编排会�
 
 test("清单：两个交棒工具、只拦 apply_patch 的门禁钩子、后台服务", () => {
   assert.equal(manifest.id, "orchestrator");
-  assert.deepEqual(manifest.renderer, ["engine.js", "main.js"]);
+  assert.deepEqual(manifest.renderer, ["engine.js", "settings.js", "main.js"]);
+  assert.equal(manifest.settings.page, "settings.html");
   assert.deepEqual(manifest.tools.map((tool: any) => tool.name), ["exit_plan_mode", "enter_plan_mode"]);
   assert.deepEqual(manifest.hooks.PreToolUse.map((hook: any) => hook.matcher), ["^apply_patch$"]);
   assert.deepEqual(manifest.backend.provides, ["orchestrator"]);
@@ -151,7 +156,7 @@ const enterTool = (await import("../extensions/orchestrator/tools/enter.mjs")).d
 const gate = (await import("../extensions/orchestrator/hooks/gate.mjs")).default;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function rig(t: any) {
+function rig(t: any, overrides: any = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-page-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const on: any = {}, intercept: any = {}, signals: any = {}, notices: string[] = [];
@@ -170,7 +175,7 @@ function rig(t: any) {
   };
   new Function("codexPlus", engineSource + "\n" + pageSource)({ extension: (d: any) => { definition = d; } });
   definition.apply({
-    sessions, config: cfg, onConfigUpdate() {}, setInterval() {}, orchestrator: service(),
+    sessions, config: cfg, onConfigUpdate() {}, setInterval() {}, orchestrator: service(), ...overrides,
     toast: (msg: string) => notices.push(msg), effect(fn: any) { cleanup = fn(); },
     backend: { on: (event: string, fn: any) => { signals[event] = fn; } },
     intercept: (name: string, fn: any) => { intercept[name] = fn; },
@@ -204,8 +209,9 @@ for (const legacy of [false, true]) {
     assert.equal(await gate({ session_id: "ordinary", tool_name: "apply_patch" }, { service: h.service }), null);
     const context = { threadId: legacy ? null : tid, service: h.service };
     const out = await exitTool({ plan: "run checks", ticket }, context);
-    assert.match(out, /orch-receipt/);
-    h.event(tid, "tool/result", { output: out });
+    assert.equal(out, "计划已提交。");
+    h.event(tid, "tool/call", { callId: "p", turn: "first", name: "orchestrator__exit_plan_mode", input: JSON.stringify({ ticket, plan: "run checks" }) });
+    h.event(tid, "tool/result", { callId: "p", turn: "first", output: out });
     await flush();
     assert.equal(h.starts.length, 0);
     assert.equal((await gate({ session_id: tid, tool_name: "apply_patch" }, context)).hookSpecificOutput.permissionDecision, "deny");
@@ -232,7 +238,9 @@ for (const legacy of [false, true]) {
     assert.equal(h.steers.length, 1);
     assert.equal(h.steers[0][2], "next-1");
     const back = await enterTool({ reason: "review progress" }, context);
-    h.event(tid, "tool/result", { output: back });
+    assert.equal(back, "结果已提交复核。");
+    h.event(tid, "tool/call", { callId: "r", turn: "next-1", name: "exec", input: 'text(await tools.mcp__codex_plus_extensions__orchestrator__enter_plan_mode({ reason: "review progress" }))' });
+    h.event(tid, "tool/result", { callId: "r", turn: "next-1", output: back });
     h.status(tid, "idle", "next-1");
     await flush();
     assert.equal(h.starts.length, 2);
@@ -300,4 +308,109 @@ test("损坏的编排账本保持原样", t => {
   fs.writeFileSync(file, "{broken");
   assert.throws(() => backend.createStore(file));
   assert.equal(fs.readFileSync(file, "utf8"), "{broken");
+});
+
+function clockRig(t: any) {
+  let last = { type: "turn/start", data: { turn: "a" } };
+  const timers = new Set<() => Promise<void>>();
+  const query = { async listEvents(id: string, options: any) {
+    assert.equal(id, "mine");
+    assert.deepEqual(options, { types: ["turn/start", "turn/complete", "turn/aborted"], fromEnd: true, limit: 1 });
+    return [last];
+  } };
+  const h = rig(t, { sessionQuery: query, setTimeout(fn: () => Promise<void>, delay: number) {
+    assert.ok(delay > 0 && delay < 1000);
+    timers.add(fn);
+    return () => timers.delete(fn);
+  } });
+  return { ...h, timers,
+    async begin() {
+      await h.select("mine");
+      h.status("mine", "running", "a");
+      await exitTool({ plan: "go" }, { threadId: "mine", service: h.service, sessionQuery: query });
+      await flush();
+      assert.equal(h.api.get("mine").pending.sourceTurn, "a");
+      assert.equal(timers.size, 1);
+    },
+    async tick(type: string, turn = "a") {
+      last = { type, data: { turn } };
+      for (const fn of [...timers]) { timers.delete(fn); await fn(); }
+      await flush();
+    },
+  };
+}
+
+test("全局空闲通知迟到时，仅跟进交接的那一轮，确认结束才启动一次", async t => {
+  const h = clockRig(t);
+  await h.begin();
+  await h.tick("turn/start");
+  assert.equal(h.starts.length, 0);
+  assert.equal(h.timers.size, 1);
+  await h.tick("turn/complete");
+  assert.equal(h.starts.length, 1);
+  assert.equal(h.timers.size, 0);
+  h.status("mine", "idle", "a");
+  await flush();
+  assert.equal(h.starts.length, 1);
+});
+
+for (const action of ["abort", "dispose", "superseded", "idle"]) {
+  test("交接轮次跟踪清理 · " + action, async t => {
+    const h = clockRig(t);
+    await h.begin();
+    if (action === "dispose") h.dispose();
+    if (action === "abort") await h.tick("turn/aborted");
+    if (action === "superseded") await h.tick("turn/complete", "other");
+    if (action === "idle") h.status("mine", "idle", "a");
+    await flush();
+    assert.equal(h.timers.size, 0);
+    assert.equal(h.starts.length, action === "idle" ? 1 : 0);
+    assert.equal(h.api.claim("mine", "other"), null);
+  });
+}
+
+test("旧宿主只有配对的工具调用能认领交接，普通文字或无关会话均无效", async t => {
+  const h = rig(t);
+  const ticket = await h.open("first");
+  const output = await exitTool({ plan: "plan", ticket }, { service: h.service });
+  assert.doesNotMatch(output, /orch-receipt|ticket|[0-9a-f]{8}-/);
+  h.event("foo", "assistant/message", { text: output });
+  h.event("foo", "tool/result", { callId: "a", output });
+  h.event("foo", "tool/call", { callId: "b", name: "orchestrator__exit_plan_mode", input: "wrong ticket" });
+  h.event("foo", "tool/result", { callId: "b", output });
+  await flush();
+  assert.equal(h.api.get("foo"), null);
+  assert.equal(h.api.confirm("bar", "exit", JSON.stringify({ ticket, plan: "plan" }), "turn").ok, true);
+  assert.equal(h.api.confirm("foo", "exit", JSON.stringify({ ticket, plan: "plan" }), "turn").ok, false);
+});
+
+const models = await import("../extensions/orchestrator/backend/models.mjs");
+test("设置只列可用模型和支持的档位，去掉虚拟模型、隐藏项、重复项和私有字段", () => {
+  const rows = models.modelOptions({ models: [
+    { slug: "a", display_name: "A", supported_reasoning_levels: [{ effort: "high" }, { effort: "high" }, { effort: "max" }], default_reasoning_level: "max", base_instructions: "private" },
+    { id: "a" }, { id: "orchestrator" }, { id: "hidden", hidden: true }, { slug: "archived", visibility: "hide" },
+    { id: "b", displayName: "B", supportedReasoningEfforts: [{ reasoningEffort: "low" }] },
+    { id: "c" }, null,
+  ] });
+  assert.deepEqual(rows, [
+    { id: "a", label: "A", efforts: ["high", "max"], preferred: "max" },
+    { id: "b", label: "B", efforts: ["low"], preferred: "" },
+    { id: "c", label: "c", efforts: [], preferred: "" },
+  ]);
+});
+
+test("管理器刷新时重新读取当前 profile 的目录，损坏时不会使用旧供应商", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-catalog-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = (file: string, value: string) => fs.writeFileSync(path.join(dir, file), value);
+  write("models_cache.json", JSON.stringify({ models: ["cached"] }));
+  const methods = backend.default({ dataDir: dir, codexHome: dir, provide() {}, emit() {} });
+  assert.equal(methods.models()[0].id, "cached");
+  write("config.toml", "model_catalog_json = 'root.json'\nprofile = 'my.profile'\n[profiles.\"my.profile\"]\nmodel_catalog_json = \"pick.json\" # comment\n");
+  write("pick.json", JSON.stringify({ models: ["first"] }));
+  assert.equal(methods.models()[0].id, "first");
+  write("pick.json", JSON.stringify({ models: ["second"] }));
+  assert.equal(methods.models()[0].id, "second");
+  write("pick.json", "{");
+  assert.deepEqual(methods.models(), []);
 });

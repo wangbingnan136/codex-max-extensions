@@ -70,7 +70,7 @@ catalog = "\n\n".join(f"### {name}\n\n{markdown_table(keys)}" for name, keys in 
 compat = """
 ## 兼容性、权限与数据
 
-- Orchestrator 为可选实验拓展。先在拓展设置里填写本机可用的规划和执行模型 ID，再选用 Orchestrator 新建对话。允许两项交接工具，并按需信任 PreToolUse 钩子。旧宿主需要在工具结果中保留交接回执。详情见[编排说明](docs/API.md#orchestrator)。
+- Orchestrator 为可选实验拓展。先在拓展设置里选择规划和执行模型，再选用 Orchestrator 新建对话。允许两项交接工具，并按需信任 PreToolUse 钩子。旧宿主需要保留成对的工具调用与结果。详情见[编排说明](docs/API.md#orchestrator)。
 - 会话删除、侧边对话保存、轮次回退及切换会话保留位置使用原生权限。原生接口随宿主版本变化，旧宿主可能拒绝安装。轮次回退为实验性功能。
 - 用量统计需要允许读取本机用量历史。SSH 连接保护与环境筛选使用宿主共享的连接状态接口，可以分别安装。
 - 任务面板与侧边对话保存从 1.1.0 起由各自后台管理数据。兼容宿主首次启动时迁移旧任务和侧聊账本。普通卸载会保留这些数据。部分宿主在清除拓展数据时仍会保留任务文件和侧聊账本，具体以宿主版本为准。
@@ -138,7 +138,26 @@ page = f"""<!doctype html>
 parser = argparse.ArgumentParser()
 parser.add_argument("--check", action="store_true")
 options = parser.parse_args()
-for path, content in ((readme, readme_content), (ROOT / "docs/index.html", page)):
+orch = ROOT / "extensions/orchestrator"
+settings = """<!-- Generated from settings.js by scripts/render_catalog.py -->
+<style>body{margin:0;background:transparent}</style>
+<body><script>
+""" + (orch / "settings.js").read_text(encoding="utf-8") + """
+(async () => {
+  const manager = window.codexPlusManager;
+  const dark = value => value === "dark";
+  const config = await manager.config.get();
+  orchSettings({
+    container: document.body, config, dark: dark(await manager.theme()),
+    load: () => manager.backend.call("models"),
+    save: values => manager.config.set(values),
+    onConfig: handler => manager.config.onChange(handler),
+    onTheme: handler => manager.onTheme(value => handler(dark(value))),
+  });
+})().catch(() => { document.body.textContent = "无法打开模型设置，请重新打开设置页。"; });
+</script></body>
+"""
+for path, content in ((readme, readme_content), (ROOT / "docs/index.html", page), (orch / "settings.html", settings)):
     if options.check:
         if not path.exists() or path.read_text(encoding="utf-8") != content:
             raise SystemExit(f"需重新生成：{path.relative_to(ROOT)}")
