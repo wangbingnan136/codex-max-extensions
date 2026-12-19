@@ -1255,3 +1255,163 @@ test("旧轮次的完成或拒绝事件不会影响正在执行的新轮次", as
   assert.equal(h.startedTurns.length, 1);
   assert.equal(h.startedTurns[0].input[0].text, "当前请求");
 });
+
+const receiptThread = "01a25bb7-1111-7222-8333-444455556666";
+const receiptModel = "openai/gpt-6.3-astra";
+const receiptRequest = { threadId: receiptThread, model: receiptModel, tier: "priority", since: Date.now() - 5000 };
+const receiptRow = {
+  agent: "codex", session: receiptThread, native_session: receiptThread, req: receiptModel,
+  t: new Date().toISOString(), status: 200, tier_asked: "priority", tier_sent: "priority", tier_served: "default",
+};
+
+test("只认当前会话、渠道模型、时间与服务回执，不把请求档当成实际档", async () => {
+  const { readTierReceipt } = await import(new URL("../extensions/relay-fast/backend/main.mjs", import.meta.url).href);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-fast-receipt-"));
+  try {
+    const file = path.join(root, "usage.jsonl");
+    const read = () => readTierReceipt(receiptRequest, file);
+    assert.equal(read(), null);
+    const write = (items: any[]) => fs.writeFileSync(file, items.map(i => JSON.stringify(i)).join("\n") + '\n{"partial":');
+    write([{ ...receiptRow, tier_served: "priority", t: new Date(receiptRequest.since - 1).toISOString() },
+      { ...receiptRow, native_session: "other" }, { ...receiptRow, req: "other/gpt-6.3-astra" },
+      { ...receiptRow, status: 500 }, { ...receiptRow, agent: "other" }]);
+    assert.equal(read(), null);
+    write([{ ...receiptRow, tier_served: "priority" }, { ...receiptRow, tier_served: undefined }]);
+    assert.equal(read(), null);
+    write([{ ...receiptRow, tier_served: "priority" }, { ...receiptRow, tier_asked: "ultrafast" }]);
+    assert.equal(read(), null);
+    for (const [served, expected] of [["default","default"],["priority","priority"],["fast","priority"],["ultrafast","ultrafast"],["unknown",null]]) {
+      write([{ ...receiptRow, tier_served: served, unrelated: "private" }]);
+      assert.equal(read(), expected);
+    }
+    write([receiptRow, { ...receiptRow, tier_served: "priority", t: new Date(receiptRequest.since + 1).toISOString() }]);
+    assert.equal(read(), "default", "晚结束的旧请求不覆盖新轮次");
+    fs.appendFileSync(file, "\n" + "x".repeat(300000));
+    assert.equal(read(), null, "只读有界尾部");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Fast 收到 default 时保留选择，注明无法判断，不误报或重发", async () => {
+  const h = createHarness({catalogModel:receiptModel,buttonLabel:receiptModel});
+  await h.settle();
+  const btn = () => h.primary.container.children[0];
+  btn().handlers.click({preventDefault(){},stopPropagation(){}});
+  assert.match(h.toasts.at(-1)!, /下一轮/);
+  assert.equal(btn().dataset.delivery, "selected");
+  const calls: any[] = [];
+  h.ctx.backend.call = (async (method: string, p: any) => { calls.push([method,p]); return "default"; }) as any;
+  const req=h.runRequest("turn/start",{threadId:receiptThread,model:receiptModel,input:[],serviceTierForTurn:"default"});
+  assert.equal(req.serviceTier, "priority");
+  assert.equal(req.serviceTierForTurn, "priority");
+  assert.equal(btn().dataset.delivery,"pending");
+  h.emitSessionEvent({type:"turn/complete"}, "local:other");
+  assert.equal(calls.length,0);
+  h.emitSessionEvent({type:"turn/complete"}, "local:"+receiptThread);
+  await h.settle();
+  assert.equal(calls.length,1);
+  assert.equal(calls[0][0],"tierReceipt");
+  assert.equal(calls[0][1].threadId,receiptThread);
+  assert.equal(calls[0][1].model,receiptModel);
+  assert.equal(calls[0][1].tier,"priority");
+  assert.equal(btn().dataset.delivery,"default");
+  assert.equal(btn().textContent,"Fast");
+  assert.match(btn().title,/default.*无法判断/);
+  assert.equal(btn().attributes["aria-pressed"],"true");
+  assert.equal(btn().attributes["aria-label"],btn().title);
+  assert.equal(h.toasts.length,1);
+  assert.doesNotMatch(h.toasts[0],/以.*回执为准/);
+  assert.equal(h.runRequest("turn/start",{threadId:receiptThread,model:receiptModel,input:[]}).serviceTier,"priority");
+  assert.equal(h.startedTurns.length,0);
+  assert.equal(h.store.get("tier:"+receiptThread),"fast");
+});
+
+test("回执只影响提示，过期回复和未知回执不能覆盖选择", async () => {
+  const h=createHarness({catalogModel:receiptModel,buttonLabel:receiptModel,config:{defaultTier:"fast"}});
+  await h.settle();
+  const btn=()=>h.primary.container.children[0];
+  const start=()=>h.runRequest("turn/start",{threadId:receiptThread,model:receiptModel,input:[]});
+  const finish=()=>h.emitSessionEvent({type:"turn/complete"}, receiptThread);
+  let resolve: any;
+  h.ctx.backend.call=(()=>new Promise(ok=>{resolve=ok})) as any;
+  start();finish();
+  start();resolve("priority");await h.settle();
+  assert.equal(btn().dataset.delivery,"pending");
+  finish();resolve(null);await h.settle();
+  assert.equal(btn().dataset.delivery,"unknown");
+  start();finish();resolve("priority");await h.settle();
+  assert.equal(btn().dataset.delivery,"priority");
+  assert.equal(btn().textContent,"Fast");
+  assert.match(btn().title,/回执.*priority/);
+  btn().handlers.click({preventDefault(){},stopPropagation(){}});
+  assert.equal(btn().dataset.delivery,"selected");
+});
+
+test("打开旧对话只回查一次，长任务不轮询，切换渠道不沿用回执", async () => {
+  const h = createHarness({ catalogModel:receiptModel, buttonLabel:receiptModel, initialStorage: {
+    ["tier:"+receiptThread]:"fast", ["injected:"+receiptThread]:true,
+    lastRelayState: { isRelay:true, modelProvider:"magpie", model:receiptModel }
+  } });
+  await h.settle();
+  const btn = () => h.primary.container.children[0];
+  const callbacks: Function[] = [];
+  let calls = 0;
+  h.ctx.backend.call = (async () => { calls++; return "priority"; }) as any;
+  (h.ctx as any).setTimeout = (fn:Function) => {callbacks.push(fn); return () => {};};
+  for (let i=0;i<25;i++) h.refreshComposers();
+  assert.equal(calls,0);
+  h.runRequest("turn/start",{threadId:receiptThread,model:receiptModel,input:[]});
+  assert.equal(callbacks.length,0);
+  h.emitSessionEvent({type:"turn/complete"},receiptThread);
+  h.emitSessionEvent({type:"turn/complete"},receiptThread);
+  await h.settle();
+  assert.equal(btn().dataset.delivery,"priority");
+  assert.equal(calls,1);
+  h.modelButton.textContent="another/gpt-6.3-astra";
+  assert.notEqual(btn().dataset.delivery,"priority");
+  assert.doesNotMatch(btn().textContent,/✓/);
+});
+
+test("选择关闭后不再读取回执，延迟到达的旧结果不能覆盖选择", async () => {
+  const h = createHarness({ catalogModel:receiptModel,buttonLabel:receiptModel,config:{defaultTier:"fast"} });
+  await h.settle();
+  const btn = () => h.primary.container.children[0];
+  const click = () => btn().handlers.click({ preventDefault(){},stopPropagation(){} });
+  let calls=0;
+  let resolve:any;
+  h.ctx.backend.call=(()=>{calls++;return new Promise(ok=>{resolve=ok;});}) as any;
+  h.runRequest("turn/start",{threadId:receiptThread,model:receiptModel,input:[]});
+  h.emitSessionEvent({type:"turn/complete"},receiptThread);
+  click();click();
+  resolve("priority");await h.settle();
+  assert.equal(btn().dataset.delivery,"off");
+  assert.equal(h.runRequest("turn/start",{threadId:receiptThread,model:receiptModel,input:[]}).serviceTier,"default");
+  h.emitSessionEvent({type:"turn/complete"},receiptThread);
+  assert.equal(calls,1);
+  assert.equal(h.startedTurns.length,0);
+});
+
+test("Ultra 回执不能触发降级或宣称提速，延迟落盘至多补查一次", async () => {
+  const h = createHarness({catalogModel:receiptModel,buttonLabel:receiptModel,config:{defaultTier:"ultrafast"}});
+  await h.settle();
+  const pending:Function[]=[];
+  (h.ctx as any).setTimeout=(f:Function)=>{pending.push(f);return ()=>{};};
+  let calls=0;
+  h.ctx.backend.call=(async ()=>++calls===1?null:"default") as any;
+  const request=()=>h.runRequest("turn/start",{threadId:receiptThread,model:receiptModel,input:[{type:"text",text:"test"}]});
+  assert.equal(request().serviceTier,"ultrafast");
+  h.emitSessionEvent({type:"turn/complete"},receiptThread);
+  await h.settle();
+  assert.equal(pending.length,1);
+  pending.shift()!();
+  await h.settle();
+  const b=h.primary.container.children[0];
+  assert.equal(b.textContent,"Ultra");
+  assert.match(b.title,/default.*无法判断/);
+  assert.equal(h.toasts.length,0);
+  assert.equal(h.startedTurns.length,0);
+  assert.equal(pending.length,0);
+  assert.equal(calls,2);
+  assert.equal(request().serviceTier,"ultrafast");
+});

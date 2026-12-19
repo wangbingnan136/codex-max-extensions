@@ -120,6 +120,57 @@ codexPlus.extension({
       }
     }
 
+    // 选择、请求和响应是三个不同状态。每个会话只保留最近一次，不把成功状态跨轮沿用。
+    const deliveries = new Map();
+    function forgetDelivery(id) {
+      deliveries.get(id)?.cancel?.();
+      deliveries.delete(id);
+    }
+
+    function rememberDelivery(id, item) {
+      forgetDelivery(id);
+      deliveries.set(id, item);
+      if (deliveries.size > 64) forgetDelivery(deliveries.keys().next().value);
+    }
+
+    // 账号登录时，回执 default 不代表优先路由失败。只记录字段，不推断实际提速。
+    async function checkDelivery(item, allowRetry = false) {
+      if (ctx.disposed || deliveries.get(item.threadId) !== item) return;
+      let served;
+      try {
+        served = await ctx.backend.call("tierReceipt", {
+          threadId: item.threadId, model: item.model, tier: item.tier, since: item.since,
+        });
+      } catch {}
+      if (ctx.disposed || deliveries.get(item.threadId) !== item) return;
+      const known = ["default", "priority", "ultrafast"].includes(served);
+      if (!known && allowRetry && ctx.setTimeout) {
+        // 网关可能晚于 turn/complete 落盘，只补查一次。
+        item.cancel = ctx.setTimeout(() => void checkDelivery(item), 1200);
+        return;
+      }
+      item.delivery = known ? served : "unknown";
+      slotHandle.refresh();
+    }
+
+    function beginDelivery(threadId, model, tier, historical = false) {
+      if (currentProviderName().toLowerCase() !== "magpie") return forgetDelivery(threadId);
+      const item = {
+        threadId, model, tier, finished: historical, delivery: "pending",
+        since: Date.now() - (historical ? 24 * 3600000 : 0),
+      };
+      rememberDelivery(threadId, item);
+      if (historical) void checkDelivery(item);
+      else slotHandle.refresh();
+    }
+
+    function finishDelivery(threadId, turnId) {
+      const item = deliveries.get(bareSessionId(threadId));
+      if (!item?.tier || item.finished || (turnId && item.turnId && turnId !== item.turnId)) return;
+      item.finished = true;
+      void checkDelivery(item, true);
+    }
+
     function clearPendingProbe(threadId) {
       const id = bareSessionId(threadId);
       if (id) pendingProbes.delete(id);
@@ -255,16 +306,28 @@ codexPlus.extension({
         button.dataset.tier = effectiveTier;
         if (downgraded) button.dataset.downgraded = "true";
 
-        const label =
-          effectiveTier === "ultrafast" ? "Ultra" : effectiveTier === "fast" ? "Fast" : "";
-        const title =
-          effectiveTier === "fast" && downgraded
-            ? `闪电加速：当前套餐不支持 Ultrafast，已自动降级为 Fast 优先加速（点击关闭加速）`
-            : effectiveTier === "fast"
-              ? `闪电加速：Fast 优先模式（模型：${uiModel}，点击切换为 Ultrafast）`
-              : effectiveTier === "ultrafast"
-                ? `闪电加速：Ultrafast 极速模式（模型：${uiModel}，点击关闭加速）`
-                : `闪电加速：已关闭（模型：${uiModel}，点击开启 Fast 优先加速）`;
+        const requested = effectiveTier === "ultrafast" ? "ultrafast" : "priority";
+        const wantLabel = effectiveTier === "ultrafast" ? "Ultra" : "Fast";
+        const active = effectiveTier !== "off";
+        const provider = currentProviderName().toLowerCase();
+        if (active && provider === "magpie" && !deliveries.has(threadId)
+            && ctx.storage.get("injected:" + threadId, false) === true && uiModel.includes("/")) {
+          beginDelivery(threadId, uiModel, requested, true);
+        }
+        const item = deliveries.get(threadId);
+        const matches = item?.model === uiModel && item?.tier === requested && provider === "magpie";
+        const delivery = !active ? "off" : matches ? item.delivery : "selected";
+        button.dataset.delivery = delivery;
+        // 按钮始终表示用户选择，回执仅在说明中展示。
+        const label = active ? wantLabel : "";
+        const action = downgraded || effectiveTier === "ultrafast" ? "关闭" : active ? "切换为 Ultrafast" : "开启 Fast";
+        const detail = !active ? "加速已关闭"
+          : delivery === "default" ? "最近回执为 default，无法判断是否提速"
+          : delivery === "priority" || delivery === "ultrafast" ? "最近回执为 " + delivery + "，实际速度取决于本次任务"
+          : delivery === "pending" ? "正在查询回执或等待本轮结束"
+          : delivery === "unknown" ? "暂无匹配的回执"
+          : "下一轮申请优先处理";
+        const title = (active ? "已选 " + wantLabel + "，" : "") + detail + "（" + uiModel + "，点击" + action + "）";
 
         button.title = title;
         button.setAttribute("aria-label", title);
@@ -296,6 +359,8 @@ codexPlus.extension({
           }
           const nextTier = downgraded ? "off" : relayFastNextTier(tierForThread(threadId));
           ctx.storage.set("tier:" + threadId, nextTier);
+          // 手动改档后不再恢复上一轮的回执。
+          rememberDelivery(threadId, { delivery: "selected" });
           clearPendingProbe(threadId);
           const scopes = downgradesForThread(threadId);
           if (nextTier === "ultrafast" && scopes[scopeKey]) {
@@ -305,10 +370,10 @@ codexPlus.extension({
           slotHandle.refresh();
           const notice =
             nextTier === "fast"
-              ? "已开启 Fast（priority）优先加速"
+              ? "已选 Fast，下一轮申请优先处理，不影响正在运行的任务"
               : nextTier === "ultrafast"
-                ? "已切换为 Ultrafast 极速加速（套餐不支持时将自动降级为 Fast）"
-                : "已关闭闪电加速（恢复普通模式）";
+                ? "已选 Ultrafast，下一轮申请极速处理，不影响正在运行的任务"
+                : "已关闭闪电加速，下一轮使用普通模式";
           ctx.toast(notice, { type: "info" });
         });
 
@@ -362,12 +427,14 @@ codexPlus.extension({
       const injectedKey = "injected:" + threadId;
       const wasInjected = ctx.storage.get(injectedKey, false) === true;
       if ([...nativeSpeedContainers.values()].includes(threadId)) {
+        forgetDelivery(threadId);
         clearPendingProbe(threadId);
         if (wasInjected) ctx.storage.remove(injectedKey);
         return next(value);
       }
 
       if (!isGpt) {
+        forgetDelivery(threadId);
         clearPendingProbe(threadId);
         if (!wasInjected) return next(value);
         ctx.storage.remove(injectedKey);
@@ -390,7 +457,12 @@ codexPlus.extension({
         else ctx.storage.remove(injectedKey);
       }
 
-      if (method === "turn/start") clearPendingProbe(threadId);
+      if (method === "turn/start") {
+        clearPendingProbe(threadId);
+        if (applied.injected) {
+          try { beginDelivery(threadId, model, applied.params.serviceTier); } catch {}
+        } else forgetDelivery(threadId);
+      }
       if (method === "turn/start" && effectiveTier === "ultrafast" && Array.isArray(params.input) && params.input.length > 0) {
         const cleanInput = relayFastCleanInputForRetry(params.input);
         if (cleanInput.length > 0) {
@@ -423,6 +495,8 @@ codexPlus.extension({
     }
 
     ctx.on("codex/turn/started", (params) => {
+      const item = deliveries.get(bareSessionId(params?.threadId));
+      if (item?.tier && !item.turnId) item.turnId = params?.turn?.id;
       const probe = matchingProbe(params?.threadId, params?.turn?.id);
       if (probe && !probe.turnId) probe.turnId = params?.turn?.id || "";
     });
@@ -438,13 +512,13 @@ codexPlus.extension({
       slotHandle.refresh();
 
       if (!probe.threadId || !ctx.sessions?.startTurn) {
-        ctx.toast("当前套餐不支持 Ultrafast，已自动降级为 Fast 加速（请重发上一条消息）", { type: "warn" });
+        ctx.toast("当前套餐不支持 Ultrafast，已改为申请 Fast（请重发上一条消息）", { type: "warn" });
         return;
       }
 
       try {
         await ctx.sessions.startTurn(probe.threadId, probe.input, { serviceTier: "priority", ...probe.options });
-        ctx.toast("当前套餐不支持 Ultrafast，已自动降级为 Fast 加速并重发", { type: "info" });
+        ctx.toast("当前套餐不支持 Ultrafast，已改为申请 Fast 并重发", { type: "info" });
       } catch (retryError) {
         ctx.toast(`自动以 Fast 模式重发失败：${String(retryError?.message || retryError)}`, { type: "warn" });
       }
@@ -481,6 +555,7 @@ codexPlus.extension({
     });
 
     ctx.on("codex/turn/completed", (params) => {
+      finishDelivery(params?.threadId, params?.turn?.id);
       const probe = matchingProbe(params?.threadId, params?.turn?.id);
       if (!probe) return;
       if (params?.turn?.status === "failed") {
@@ -490,6 +565,7 @@ codexPlus.extension({
     });
 
     ctx.on("session/event", (event, meta) => {
+      if (event?.type === "turn/complete") finishDelivery(meta?.sessionId || event.sessionId, event.turnId || meta?.turnId);
       if (event?.type !== "assistant/message" && event?.type !== "turn/complete") return;
       const probe = matchingProbe(meta?.sessionId || event.sessionId, event.turnId || meta?.turnId);
       if (probe) pendingProbes.delete(probe.threadId);
