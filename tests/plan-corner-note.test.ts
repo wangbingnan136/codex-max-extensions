@@ -474,7 +474,7 @@ function attachComposer(doc: any, sessionId: string, placement = "thread") {
 
 test("manifest declares plan-corner-note cleanly with zero host privileges", () => {
   assert.equal(manifest.id, "plan-corner-note");
-  assert.equal(manifest.version, "1.1.1");
+  assert.equal(manifest.version, "1.1.3");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.renderer, ["main.js"]);
   assert.deepEqual(manifest.permissions?.routes || [], []);
@@ -573,6 +573,47 @@ test("normalizes plan steps, computes counts/progress and handles dismissal rule
   assert.equal(core.shouldShowPlanSnapshot(doneSnap, { keepAfterComplete: false }, new Set()), false);
   assert.equal(core.shouldShowPlanSnapshot(doneSnap, { keepAfterComplete: true }, new Set()), true);
   assert.equal(core.shouldShowPlanSnapshot(doneSnap, { keepAfterComplete: true }, new Set([doneSnap.dismissKey])), false);
+});
+
+test("计时超过一分钟后，同一秒内多次刷新只写一次文字，跨秒正常更新", () => {
+  const { doc, win } = createFakeDom();
+  const host = createFakeHost(doc);
+  attachNativePlanFixtures(doc, {
+    sessionId: "sess-1",
+    plan: [{ step: "运行测试", status: "in_progress" }],
+  });
+  let now = 10_000;
+  let tick: (() => void) | undefined;
+  const ctx = {
+    ...host.ctx,
+    setInterval(handler: () => void, delay: number) {
+      if (delay === 200) tick = handler;
+      return () => {};
+    },
+  };
+  const controller = loadExtension({ doc, win }).createPlanCornerController(ctx, {
+    document: doc, window: win, now: () => now,
+  });
+  controller.syncNow();
+  const timer = doc.querySelector('[data-cpn-step-timer="running"]');
+  assert.ok(timer && tick);
+  const writes: string[] = [];
+  const text = {
+    nodeType: 3, nextSibling: null as object | null,
+    get data() { return timer._text; },
+    set data(value: string) { writes.push(value); timer._text = value; },
+  };
+  Object.defineProperty(timer, "firstChild", { value: text });
+  for (now = 70_100; now < 71_000; now += 200) tick();
+  assert.deepEqual(writes, ["1m 00s"]);
+  tick();
+  assert.equal(timer.textContent, "1m 01s");
+  text.nextSibling = {};
+  now += 1000;
+  tick();
+  assert.equal(timer.textContent, "1m 02s");
+  assert.deepEqual(writes, ["1m 00s", "1m 01s"]);
+  controller.dispose();
 });
 
 test("mounts directly below the Changes card, hides native pill cleanly, and restores on dispose", () => {

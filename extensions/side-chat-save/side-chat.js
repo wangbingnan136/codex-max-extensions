@@ -446,6 +446,7 @@ display: block;
   function teardownSideChatTreeUi() {
     cancelSideChatNavigation();
     syncSideChatInertRows([], new Set());
+    syncSideChatPrioritySections(false);
     document.getElementById?.(sideChatTreeStyleId)?.remove?.();
     document.querySelectorAll?.(sideChatFoldSelector)?.forEach(node => node.remove());
     document.querySelectorAll?.(sideChatPocketSelector)?.forEach(node => node.remove());
@@ -1234,6 +1235,15 @@ display: block;
 
   // 「优先事项」区块里的行需要即时关注（运行中/待输入/未读），与置顶行一样保留显示且不设 inert。
   const sideChatPrioritySectionSelector = '[role="list"][class*="priority-list"] > :has(> [data-sidebar-sticky-heading="true"] button[aria-haspopup="menu"])';
+  // 隐藏规则只认区块上的这个标记。把上面带 :has() 的选择器写进规则的 :not(... *) 里，
+  // 浏览器会把 html 起的每一层祖先都记成「整棵子树可能失效」，页面任何一处变动都整页重算样式（实测主线程占用 85% → 25%）。
+  const sideChatPrioritySectionAttr = "data-codex-side-chat-priority-section";
+
+  function sideChatIsPrioritySection(section) {
+    const heading = section.querySelector?.(':scope > [data-sidebar-sticky-heading="true"]') || section.firstElementChild || section.children?.[0];
+    return heading?.getAttribute?.("data-sidebar-sticky-heading") === "true"
+      && Boolean(heading.querySelector?.('button[aria-haspopup="menu"]'));
+  }
 
   function sideChatIsPriorityRow(row) {
     if (!row) return false;
@@ -1243,15 +1253,28 @@ display: block;
     for (let cur = row.parentElement; cur; cur = cur.parentElement) {
       const list = cur.parentElement;
       if (list?.getAttribute?.("role") === "list" && String(list.className || "").includes("priority-list")) {
-        const heading = cur.querySelector?.(':scope > [data-sidebar-sticky-heading="true"]') || cur.firstElementChild || cur.children?.[0];
-        return heading?.getAttribute?.("data-sidebar-sticky-heading") === "true"
-          && Boolean(heading.querySelector?.('button[aria-haspopup="menu"]'));
+        return sideChatIsPrioritySection(cur);
       }
     }
     return false;
   }
 
+  /** 有要隐藏的行时给「优先事项」区块打标记，没有时摘掉；只在变化时写 DOM。 */
+  // shortcut: 新建的「优先事项」区块要等下一次扫描（约 200ms）才有标记，期间里面的子侧聊行会短暂隐藏；介意这一下时改为在宿主的页面变更监听里同步打标。
+  function syncSideChatPrioritySections(active) {
+    const wanted = new Set(active
+      ? [...(document.querySelectorAll?.('[role="list"][class*="priority-list"] > *') || [])].filter(sideChatIsPrioritySection)
+      : []);
+    for (const section of document.querySelectorAll?.(`[${sideChatPrioritySectionAttr}]`) || []) {
+      if (!wanted.has(section)) section.removeAttribute?.(sideChatPrioritySectionAttr);
+    }
+    for (const section of wanted) {
+      if (section.getAttribute(sideChatPrioritySectionAttr) === null) section.setAttribute(sideChatPrioritySectionAttr, "");
+    }
+  }
+
   function updateSideChatHiddenRowsStyle(hiddenChildIds) {
+    syncSideChatPrioritySections(hiddenChildIds.size > 0);
     let style = document.getElementById?.(sideChatTreeStyleId);
     if (!hiddenChildIds.size) {
       style?.remove?.();
@@ -1268,8 +1291,8 @@ display: block;
     for (const id of [...hiddenChildIds].sort()) {
       const escaped = sideChatEscapeCss(id);
       const sel = `[data-app-action-sidebar-thread-id$="${escaped}" i]:not([data-app-action-sidebar-thread-pinned="true"])`;
-      rules.push(`${sel}:not(${sideChatPrioritySectionSelector} *){display:none !important}`);
-      rules.push(`div.pb-px:not(${sideChatPrioritySectionSelector} *):has(> .contents > [data-codex-tab-conversation-drop-target] > ${sel}){display:none !important}`);
+      rules.push(`${sel}:not([${sideChatPrioritySectionAttr}] *){display:none !important}`);
+      rules.push(`div.pb-px:not([${sideChatPrioritySectionAttr}] *):has(> .contents > [data-codex-tab-conversation-drop-target] > ${sel}){display:none !important}`);
     }
     const css = rules.join("\n");
     if (style.textContent !== css) style.textContent = css;
@@ -1680,12 +1703,13 @@ display: block;
         pocket.setAttribute("data-codex-plus-ext", "side-chat-pocket");
         parent.host.appendChild(pocket);
       }
-      if (parent.host.dataset.codexSidePocketSig !== sig) {
-        parent.host.dataset.codexSidePocketSig = sig;
+      // 宿主可能只重建子列表，父行仍在。只让当前列表复用自己的渲染结果。
+      if (pocket.dataset.codexSidePocketSig !== sig || pocket.children.length !== children.length) {
         pocket.innerHTML = "";
         for (const child of children) {
           pocket.appendChild(createSideChatChildRowElement(child, child.id === currentId));
         }
+        pocket.dataset.codexSidePocketSig = sig;
       }
     }
 

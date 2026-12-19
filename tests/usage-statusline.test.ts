@@ -1,10 +1,7 @@
 // 输入框下方用量状态栏：口径与取数的行为回归。
 //
 // cdp_bridge.rs 只守「接线还在不在」，这里把分片里的纯计算函数抠出来放进沙箱真跑，
-// 验证三件在真机上不好复现的事：
-//   1. 解码速度按请求日志首 token 后的生成时间做 token 加权平均；输出吞吐按
-//      「同一轮内相邻事件差」求和后相除（不能等权平均各区间速率，#2636），
-//      按真实 turn_id 换轮，过短/过长的间隔不能当样本；
+//   1. 区分本轮文字速度、首 token、首字估计和旧记录的相邻区间吞吐，跨会话切换不串数。
 //   2. 缓存命中与上下文占用是 Codex 自己的口径（cached/input、total/context_window），
 //      窗口缺失时不能瞎算成 0%；
 //   3. 会话 id 只认 composer 上的实时标识，新会话草稿（client-new-thread）没有 rollout，
@@ -42,14 +39,9 @@ const sandboxSource = [
   declaration("codexPlusUsagePercent"),
   declaration("codexPlusUsageLatestTurn"),
   declaration("codexPlusUsageMaxIntervalSeconds"),
-  declaration("codexPlusUsageDecodeSampleLimit"),
-  declaration("codexPlusUsageFirstTokenSampleLimit"),
   declaration("codexPlusUsageMinTimingWindowMs"),
   declaration("codexPlusUsageMaxPlausibleTps"),
   declaration("codexPlusUsageTimingSampleIsPlausible"),
-  declaration("codexPlusUsageDecodeRate"),
-  declaration("codexPlusUsageCallRate"),
-  declaration("codexPlusUsageFirstTokenMs"),
   declaration("codexPlusUsageFormatNumber"),
   declaration("codexPlusUsageFormatMinutes"),
   declaration("codexPlusUsageFormatShortK"),
@@ -70,18 +62,15 @@ const sandboxSource = [
   declaration("codexPlusUsageLegacyThreadId"),
   declaration("codexPlusUsageResolveThread"),
   declaration("codexPlusUsageThreadId"),
-  "return { codexPlusUsagePercent, codexPlusUsageDecodeRate, codexPlusUsageCallRate, codexPlusUsageFirstTokenMs, codexPlusUsageText, codexPlusUsageRate, codexPlusUsageTurnCache, codexPlusUsageFinalTurnUsage, codexPlusUsageSnapshot, codexPlusUsageSpeedDisplay, codexPlusUsageThreadId, codexPlusUsageResolveThread, codexPlusUsageCacheHeat, codexPlusUsageFormatShortK };",
+  "return { codexPlusUsagePercent, codexPlusUsageText, codexPlusUsageRate, codexPlusUsageTurnCache, codexPlusUsageFinalTurnUsage, codexPlusUsageSnapshot, codexPlusUsageSpeedDisplay, codexPlusUsageThreadId, codexPlusUsageResolveThread, codexPlusUsageCacheHeat, codexPlusUsageFormatShortK };",
 ].join("\n");
 
 type Sandbox = {
-  codexPlusUsageSpeedDisplay: (snapshot: unknown) => { value: string; source: "decode" | "throughput" | "none" };
+  codexPlusUsageSpeedDisplay: (snapshot: unknown) => { value: string; source: "text" | "throughput" | "none" };
   codexPlusUsagePercent: (numerator: number, denominator: number) => number | null;
-  codexPlusUsageDecodeRate: (requests: Array<Record<string, any>>, threadId: string) => number | null;
-  codexPlusUsageCallRate: (requests: Array<Record<string, any>>, threadId: string) => number | null;
-  codexPlusUsageFirstTokenMs: (requests: Array<Record<string, any>>, threadId: string) => number | null;
   codexPlusUsageText: () => {
     speedTitle: (value: string) => string;
-    callTitle: (value: string) => string;
+    ttftTitle: (value: string) => string;
     throughputTitle: (value: string) => string;
   };
   codexPlusUsageRate: (events: Array<Record<string, unknown>>) => number | null;
@@ -91,6 +80,8 @@ type Sandbox = {
     speed: number | null;
     decodeSpeed: number | null;
     callTps: number | null;
+    firstTokenMs: number | null;
+    textRate: number | null;
     outputThroughput: number | null;
     cache: number | null;
     context: number | null;
@@ -152,120 +143,23 @@ test("输出吞吐按同一轮内相邻事件差计算，换轮时切段", () =>
   assert.equal(codexPlusUsageRate([event(0, 100)]), null, "只有一条事件时算不出速度");
 });
 
-test("解码速度取最近十次成功请求，并按首 token 后的输出 token 加权", () => {
-  const { codexPlusUsageDecodeRate } = sandbox(Date.UTC(2026, 5, 2, 5, 1, 0));
-  const request = (id: string, outputTokens: number, firstTokenMs: number | null, durationMs: number, extra = {}) => ({
-    id,
-    threadId: "thread-1",
-    success: true,
-    firstTokenMs,
-    durationMs,
-    usage: { outputTokens },
-    ...extra,
-  });
-  const requests = [
-    request("new-1", 800, 2000, 10_000),
-    request("new-2", 400, 1000, 6000),
-    // 短请求单算很高，但加权后只能按 200 token / 1 秒计入。
-    request("short", 200, 500, 1500),
-    // 上游把整段流压缩后，1ms 的“解码窗口”不是有效样本。
-    request("buffered", 10_000, 1000, 1001),
-    // 刚好超过 50ms 但相当于 20 万 tok/s，仍属于整块回放异常。
-    request("impossible-rate", 10_000, 1000, 1050),
-    request("failed", 9999, 100, 900, { success: false }),
-    request("waiting", 9999, null, 9000),
-    request("other-thread", 9999, 100, 900, { threadId: "thread-2" }),
-  ];
-  // (800 + 400 + 200) / (8 + 5 + 1) = 100。
-  assert.equal(codexPlusUsageDecodeRate(requests, "thread-1"), 100);
-  assert.equal(codexPlusUsageDecodeRate([], "thread-1"), null);
-});
-
-test("模型调用吞吐按完整请求耗时聚合，包含首 token 等待但不要求首 token 时间", () => {
-  const { codexPlusUsageCallRate } = sandbox(Date.UTC(2026, 5, 2, 5, 1, 0));
-  const request = (id: string, outputTokens: number, firstTokenMs: number | null, durationMs: number, extra = {}) => ({
-    id,
-    threadId: "thread-1",
-    success: true,
-    firstTokenMs,
-    durationMs,
-    usage: { outputTokens },
-    ...extra,
-  });
-  const requests = [
-    request("long", 800, 2000, 10_000),
-    request("short", 200, null, 5000),
-    request("too-short", 9999, 0, 20),
-    request("failed", 9999, 100, 900, { success: false }),
-    request("other-thread", 9999, 100, 900, { threadId: "thread-2" }),
-  ];
-  // (800 + 200) / (10 + 5) = 66.67 tok/s；首 token 缺失不影响完整调用耗时的口径。
-  assert.ok(Math.abs(codexPlusUsageCallRate(requests, "thread-1")! - 200 / 3) < 1e-9);
-  assert.equal(codexPlusUsageCallRate([], "thread-1"), null);
-});
-
-test("调用吞吐最多使用最近十次成功请求，异常高速样本不参与聚合", () => {
-  const { codexPlusUsageCallRate } = sandbox(Date.UTC(2026, 5, 2, 5, 1, 0));
-  const request = (id: string, outputTokens: number, durationMs: number) => ({
-    id,
-    threadId: "thread-1",
-    success: true,
-    firstTokenMs: null,
-    durationMs,
-    usage: { outputTokens },
-  });
-  const recent = Array.from({ length: 10 }, (_, index) => request(`recent-${index}`, 100, 1000));
-  const older = request("older", 10_000, 1000);
-  const impossible = request("impossible", 10_000, 50);
-  // 只取最近 10 条成功请求，再排除 20 万 tok/s 的异常样本。
-  assert.equal(codexPlusUsageCallRate([impossible, ...recent, older], "thread-1"), 100);
-});
-
-test("状态栏文案明确区分 decode_tps、call_tps 与近似整轮吞吐", () => {
-  const { codexPlusUsageText } = sandbox(Date.UTC(2026, 5, 2, 5, 1, 0));
+test("本轮文字速度优先，缺失时明确区分吞吐，缺时间不猜测", () => {
+  const { codexPlusUsageSpeedDisplay: display, codexPlusUsageText } = sandbox(1);
+  assert.deepEqual(display({textRate: 199.6, outputThroughput: 40}), {value:"200",source:"text"});
+  assert.deepEqual(display({textRate: Number.NaN, outputThroughput: 32.8}), {value:"33",source:"throughput"});
+  assert.deepEqual(display(null), {value:"--",source:"none"});
   const text = codexPlusUsageText();
-  assert.match(text.speedTitle("100"), /decode_tps/);
-  assert.match(text.speedTitle("100"), /50ms/);
-  assert.match(text.speedTitle("100"), /5000 tok\/s/);
-  assert.match(text.callTitle("80"), /call_tps/);
-  assert.match(text.callTitle("80"), /不含工具执行/);
-  assert.match(text.throughputTitle("60"), /近似/);
-  assert.match(text.throughputTitle("60"), /不是精确的 e2e_tps/);
+  assert.match(text.speedTitle("100"), /文字速度/);
+  assert.match(text.ttftTitle("1.5s"), /本轮/);
+  assert.match(text.throughputTitle("60"), /等待和工具/);
 });
 
-test("请求日志没有样本时主速度位退回整轮近似吞吐，不永久显示 --", () => {
-  const { codexPlusUsageSpeedDisplay } = sandbox(Date.UTC(2026, 5, 2, 5, 1, 0));
-  // 有 decode 样本：照常显示 decode_tps。
-  assert.deepEqual(codexPlusUsageSpeedDisplay({ decodeSpeed: 199.6, outputThroughput: 40 }), { value: "200", source: "decode" });
-  // 直连上游 / 不走本地代理时没有 request-log 样本：退回 rollout 推算的近似吞吐。
-  assert.deepEqual(codexPlusUsageSpeedDisplay({ decodeSpeed: null, outputThroughput: 32.8 }), { value: "33", source: "throughput" });
-  assert.deepEqual(codexPlusUsageSpeedDisplay({ decodeSpeed: Number.NaN, outputThroughput: 12 }), { value: "12", source: "throughput" });
-  // 两者都没有才是占位符。
-  assert.deepEqual(codexPlusUsageSpeedDisplay({ decodeSpeed: null, outputThroughput: null }), { value: "--", source: "none" });
-  assert.deepEqual(codexPlusUsageSpeedDisplay(null), { value: "--", source: "none" });
-});
-
-test("首 token 延迟与解码速度使用同一成功请求窗口，并按输出 token 加权", () => {
-  const { codexPlusUsageFirstTokenMs } = sandbox(Date.UTC(2026, 5, 2, 5, 1, 0));
-  const request = (id: string, outputTokens: number, firstTokenMs: number | null, extra = {}) => ({
-    id,
-    threadId: "thread-1",
-    success: true,
-    firstTokenMs,
-    durationMs: 10_000,
-    usage: { outputTokens },
-    ...extra,
-  });
-  const requests = [
-    request("long", 800, 4000),
-    request("short", 200, 500),
-    request("failed", 9999, 100, { success: false }),
-    request("missing", 9999, null),
-    request("other-thread", 9999, 100, { threadId: "thread-2" }),
-  ];
-  // (4000 × 800 + 500 × 200) / 1000 = 3300 ms。不能用 2250 ms 等权平均。
-  assert.equal(codexPlusUsageFirstTokenMs(requests, "thread-1"), 3300);
-  assert.equal(codexPlusUsageFirstTokenMs([], "thread-1"), null);
+test("同一累计值的重复事件不给缓存命中加权，也不影响区间时长", () => {
+  const {codexPlusUsageTurnCache: cache, codexPlusUsageRate: rate}=sandbox(1);
+  const repeated = [event(0, 20),event(9,20),event(10,120,{cached_input_tokens:800})];
+  assert.equal(cache(repeated),40);
+  assert.equal(rate(repeated),10);
+  assert.equal(cache([event(1,2,{cached_input_tokens:undefined})]),null);
 });
 
 test("已完成消息只取该 turn 的最后一条 usage，并忽略没有 turn_id 的记录", () => {
@@ -332,7 +226,7 @@ test("输出吞吐按总输出 ÷ 总时长加权，不对各区间速率等权�
   ];
   assert.equal(
     Number(codexPlusUsageRate(withDuplicate)!.toFixed(4)),
-    Number(((221 + 307) / (21.132 + (21_132 + 21_752 - 22_000) / 1000)).toFixed(4)),
+    Number(((221 + 307) / (21.132 + 21.752)).toFixed(4)),
   );
 });
 
@@ -361,17 +255,15 @@ test("缓存命中与上下文占用按 Codex 的口径取值", () => {
   assert.equal(snapshot.modelContextWindow, 1000000);
   assert.equal(snapshot.stale, false, "刚写入的事件不算过期");
 
-  const withDecode = codexPlusUsageSnapshot({
-    threadId: "thread-1",
-    events: [event(0, 500)],
-    requests: [{
-      threadId: "thread-1", success: true, firstTokenMs: 1000, durationMs: 3000,
-      usage: { outputTokens: 400 },
-    }],
+  const native = codexPlusUsageSnapshot({
+    threadId: "thread-1", events: [event(0,500)],
+    summary: {threadId:"thread-1",turnId:"turn-1",textRate:37,output:400,elapsedMs:2000,firstTokenMs:1800},
   });
-  assert.equal(withDecode?.decodeSpeed, 200);
-  assert.ok(Math.abs(withDecode?.callTps! - 400 / 3) < 1e-9);
-  assert.equal(withDecode?.speed, null, "旧 speed 字段仍保留输出吞吐口径");
+  assert.equal(native?.textRate,37);
+  assert.equal(native?.firstTokenMs,1800);
+  assert.equal(native?.outputThroughput,200);
+  assert.equal(native?.decodeSpeed,null);
+  assert.equal(native?.callTps,null);
 
   // 窗口缺失时上下文占用必须是 null，不能算成 0% 骗人。
   const noWindow = codexPlusUsageSnapshot([event(0, 1, { context_window: 0 })]);
@@ -639,7 +531,7 @@ test("消息 token 角标只挂在真实 turn 的最后一个 assistant 动作�
   };
   const source = [
     ...["codexPlusUsageOwner", "codexPlusUsageState", "codexPlusUsageText",
-      "codexPlusUsageFormatNumber", "codexPlusUsageRenderTurnUsage"].map(declaration),
+      "codexPlusUsageFormatNumber", "codexPlusUsageSetText", "codexPlusUsageRenderTurnUsage"].map(declaration),
     "return { state: codexPlusUsageState, render: codexPlusUsageRenderTurnUsage };",
   ].join("\n");
   const runtime = new Function("document", "navigator", source)(
@@ -688,7 +580,7 @@ test("新版 Codex 回复没有时间戳节点时，最终回复操作栏按 dat
   };
   const source = [
     ...["codexPlusUsageOwner", "codexPlusUsageState", "codexPlusUsageText",
-      "codexPlusUsageFormatNumber", "codexPlusUsageRenderTurnUsage"].map(declaration),
+      "codexPlusUsageFormatNumber", "codexPlusUsageSetText", "codexPlusUsageRenderTurnUsage"].map(declaration),
     "return { state: codexPlusUsageState, render: codexPlusUsageRenderTurnUsage };",
   ].join("\n");
   const runtime = new Function("document", "navigator", source)(
@@ -784,7 +676,7 @@ test("完成轮次只补轻量尾部：最后一条 turn 记录生效且不延�
   const source = [
     ...["codexPlusUsageState", "codexPlusUsageValidThreadId", "codexPlusUsageMessageUsage",
       "codexPlusUsageLiveTurnUsage", "codexPlusUsageRememberTurnUsage", "codexPlusUsageMergeLiveTurnUsage",
-      "codexPlusUsageRenderTurnUsage", "codexPlusUsageRefreshLiveTurnUsage"].map(declaration),
+      "codexPlusUsageSetText", "codexPlusUsageRenderTurnUsage", "codexPlusUsageRefreshLiveTurnUsage"].map(declaration),
     "return { state: codexPlusUsageState, refresh: codexPlusUsageRefreshLiveTurnUsage };",
   ].join("\n");
   const calls: string[] = [];
@@ -848,49 +740,48 @@ function lifecycle() {
   const renders: any[] = [];
   let resolveRequest: (value: unknown) => void = () => {};
   let rejectRequest: (error: Error) => void = () => {};
-  let nextRequestLog: unknown = { status: "ok", entries: [] };
+  let summary: unknown = null;
   const source = [
     ...["codexPlusUsageState", "codexPlusUsageStaleMs", "codexPlusUsageIdleIntervalMs",
       "codexPlusUsageActiveIntervalMs", "codexPlusUsageWarmupIntervalMs", "codexPlusUsageFailureLimit",
       "codexPlusUsagePercent", "codexPlusUsageLatestTurn", "codexPlusUsageMaxIntervalSeconds",
-      "codexPlusUsageDecodeSampleLimit", "codexPlusUsageFirstTokenSampleLimit", "codexPlusUsageMinTimingWindowMs",
+      "codexPlusUsageMinTimingWindowMs",
       "codexPlusUsageMaxPlausibleTps", "codexPlusUsageTimingSampleIsPlausible",
-      "codexPlusUsageDecodeRate", "codexPlusUsageCallRate",
-      "codexPlusUsageFirstTokenMs", "codexPlusUsageRate", "codexPlusUsageTurnCache", "codexPlusUsageSnapshot",
+      "codexPlusUsageRate", "codexPlusUsageTurnCache", "codexPlusUsageSnapshot",
       "codexPlusUsageHide", "codexPlusUsageShow", "codexPlusUsageSyncPlacement", "codexPlusUsageSlotHost", "codexPlusUsageNodePlaced",
       "codexPlusUsageDiagnosticLimit", "codexPlusUsageDiagnoseOnce", "codexPlusUsageNoteDataGaps",
       "codexPlusUsageRemember", "codexPlusUsageValidThreadId", "codexPlusUsageMessageUsage",
       "codexPlusUsageLiveTurnUsage", "codexPlusUsageRememberTurnUsage",
       "codexPlusUsageMergeLiveTurnUsage", "codexPlusUsageRefresh", "codexPlusUsageMaybeCompact", "codexPlusUsageTick", "codexPlusUsageHost"].map(declaration),
     // main.js 装上时做的事：接上后端调用与诊断，标记为运行中。
-    "codexPlusUsageHost.call = hostCall; codexPlusUsageHost.diagnose = hostDiagnose; codexPlusUsageState.running = true;",
+    "codexPlusUsageHost.summary = getSummary; codexPlusUsageHost.call = hostCall; codexPlusUsageHost.diagnose = hostDiagnose; codexPlusUsageState.running = true;",
     "return { state: codexPlusUsageState, sync: codexPlusUsageSyncPlacement, tick: codexPlusUsageTick, remember: codexPlusUsageRemember };",
   ].join("\n");
   const diagnostics: Array<{ event: string; detail: any }> = [];
   const runtime = new Function("document", "codexPlusUsageEnabled", "codexPlusUsageComposerCard",
     "codexPlusUsageResolveThread", "codexPlusUsageReportPlacement", "codexPlusUsageEnsureNode", "codexPlusUsageRender",
     "codexPlusUsageSchedule", "codexPlusUsageRenderTurnUsage", "codexPlusUsageRefreshTurnUsage",
-    "hostCall", "hostDiagnose", source)(
+    "getSummary", "hostCall", "hostDiagnose", source)(
     { hidden: false }, () => true, () => ({ card: current.card, source: "surface-variant" }),
     () => ({ id: current.id, source: current.id ? "composer" : "", reason: current.id ? "" : "home", placement: "" }),
     () => {},
     (card: unknown) => { node.previousElementSibling = card; return node; },
     (value: unknown) => renders.push(value), () => {}, () => {}, () => Promise.resolve(null),
-    (route: string) => route === "/request-log/recent"
-      ? nextRequestLog instanceof Error
-        ? Promise.reject(nextRequestLog)
-        : Promise.resolve(nextRequestLog)
-      : new Promise((resolve, reject) => { resolveRequest = resolve; rejectRequest = reject; }),
+    async () => { if (summary instanceof Error) throw summary; return summary; },
+    (route: string) => {
+      assert.equal(route, "/thread-usage-live");
+      return new Promise((resolve, reject) => { resolveRequest = resolve; rejectRequest = reject; });
+    },
     (event: string, detail: unknown) => diagnostics.push({ event, detail }),
   );
   runtime.state.node = node;
   return {
     ...runtime, node, renders, diagnostics,
     switchTo(id: string) { current = { id, card: {} }; },
-    respond(events: unknown[]) { resolveRequest({ status: "ok", events }); },
+    respond(events: unknown[], session_id?: string) { resolveRequest({ status: "ok", events, session_id, rollout_path: "sample" }); },
     respondStatus(status: string, message: string) { resolveRequest({ status, message, events: [] }); },
     fail() { rejectRequest(new Error("bridge unavailable")); },
-    setRequestLog(value: unknown) { nextRequestLog = value; },
+    setSummary(value: unknown) { summary = value; },
   };
 }
 
@@ -948,54 +839,31 @@ test("空数据及连续失败仍保留已有会话栏位，缓存有界", async
   assert.equal(ui.state.cache.has("thread-0"), false);
 });
 
-test("TPS 按会话隔离，并在请求日志失败或暂时为空时保留最近有效值", async () => {
+test("真实用量和计时按会话隔离，后台不可用时不沿用旧轮的速度和首 token", async () => {
   const ui = lifecycle();
-  const request = (threadId: string, outputTokens: number) => ({
-    threadId,
-    success: true,
-    firstTokenMs: 1000,
-    durationMs: 3000,
-    usage: { outputTokens },
-  });
-
-  ui.setRequestLog({ status: "ok", entries: [request("thread-a-123", 400)] });
-  const threadA = ui.tick();
-  ui.respond([event(0, 500, { total_tokens: 27000 })]);
-  await threadA;
-  assert.equal(ui.renders.at(-1).decodeSpeed, 200);
-
-  // 轮次完成时 request-log 可能还没落盘；空结果和失败都不能把上一拍的有效 TPS 抹掉。
-  ui.setRequestLog({ status: "ok", entries: [] });
-  const completedEmpty = ui.tick();
-  ui.respond([event(5, 700, { total_tokens: 27500 })]);
-  await completedEmpty;
-  assert.equal(ui.renders.at(-1).decodeSpeed, 200);
-
-  ui.setRequestLog(new Error("temporary request-log failure"));
-  const completedFailed = ui.tick();
-  ui.respond([event(10, 900, { total_tokens: 28000 })]);
-  await completedFailed;
-  assert.equal(ui.renders.at(-1).decodeSpeed, 200);
-
-  // 新请求落盘后必须替换旧样本，不能把保留值永久冻住。
-  ui.setRequestLog({ status: "ok", entries: [request("thread-a-123", 800)] });
-  const refreshed = ui.tick();
-  ui.respond([event(15, 1300, { total_tokens: 28500 })]);
-  await refreshed;
-  assert.equal(ui.renders.at(-1).decodeSpeed, 400);
-
+  const id = "thread-a-123";
+  ui.setSummary({threadId:id, turnId:"turn-1", input:1000,cached:690,output:25,firstTokenMs:1190,textRate:32});
+  let pending = ui.tick();
+  ui.respond([event(1,100)],id);
+  await pending;
+  const a = ui.renders.at(-1);
+  assert.deepEqual([a.textRate,a.cache,a.firstTokenMs,a.partial],[32,69,1190,false]);
   ui.switchTo("thread-b-123");
   ui.sync();
-  assert.equal(ui.renders.at(-1), null, "新会话不能继承线程 A 的 TPS");
-  ui.setRequestLog({ status: "ok", entries: [request("thread-b-123", 100)] });
-  const threadB = ui.tick();
-  ui.respond([event(0, 300, { total_tokens: 12000 })]);
-  await threadB;
-  assert.equal(ui.renders.at(-1).decodeSpeed, 50);
-
-  ui.switchTo("thread-a-123");
+  assert.equal(ui.renders.at(-1),null);
+  pending = ui.tick();
+  ui.respond([event(2,200)],"thread-b-123");
+  await pending;
+  assert.equal(ui.renders.at(-1).firstTokenMs,null);
+  ui.switchTo(id);
   ui.sync();
-  assert.equal(ui.renders.at(-1).decodeSpeed, 400, "切回线程 A 恢复它自己的 TPS");
+  assert.equal(ui.renders.at(-1).textRate,32);
+  ui.setSummary(new Error("unavailable"));
+  pending = ui.tick();
+  ui.respond([event(2,200,{turn_id:"turn-2"})],id);
+  await pending;
+  const b = ui.renders.at(-1);
+  assert.deepEqual([b.firstTokenMs,b.textRate,b.partial],[null,null,true]);
 });
 
 test("宿主没有数据或记录缺字段时照样显示，只各记一次诊断（#2753）", async () => {
@@ -1319,4 +1187,17 @@ test("阈值设置拒绝非法值，保存到打开设置的聊天，填 0 关�
   await pending;
   assert.equal(errors, 5);
   assert.deepEqual(saved, [["thread-a", { threshold: 120000, triggered: false }], ["thread-a", null]]);
+});
+
+test("改文字时原地改已有的文字节点，结构不符时才整体替换", () => {
+  const setText = new Function(`${declaration("codexPlusUsageSetText")}\nreturn codexPlusUsageSetText;`)() as (node: any, text: string) => void;
+  const textNode = { nodeType: 3, nextSibling: null, data: "12%" };
+  let replaced = 0;
+  const single = { firstChild: textNode, set textContent(_value: string) { replaced += 1; } };
+  setText(single, "13%");
+  assert.equal(textNode.data, "13%");
+  assert.equal(replaced, 0, "已有单个文字节点时不能换节点：换节点会让 Codex 重算上百个元素的样式");
+  const empty = { firstChild: null, value: "", set textContent(value: string) { this.value = value; } };
+  setText(empty, "--");
+  assert.equal(empty.value, "--");
 });

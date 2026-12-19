@@ -22,10 +22,159 @@ function loadCore() {
   return sandbox.__codexPlusImageCapsuleCore;
 }
 
+function requestHarness() {
+  let request!: Function;
+  let scan!: Function;
+  const roots: any[] = [];
+  const ctx = {
+    listen() {}, effect(fn: Function) { fn(); },
+    onScan(fn: Function) { scan = fn; return { run: fn }; },
+    intercept(name: string, fn: Function) { if (name === "codex/request") request = fn; },
+  };
+  const document = {
+    documentElement: { lang: "zh" }, head: { append() {} },
+    createElement: () => ({ setAttribute() {}, remove() {} }),
+    querySelectorAll: (s: string) => s === "[data-codex-composer-root]" ? roots : [],
+  };
+  vm.runInNewContext(source, { document, codexPlus: { extension: (apply: Function) => apply(ctx) } });
+  return {
+    send(threadId: string, input: any[], method = "turn/start", clientUserMessageId?: string) {
+      return request({ method, params: { threadId, input, clientUserMessageId } }, (v: any) => v.params.input);
+    },
+    attach(threadId: string, file: string) {
+      const chips: any[] = [];
+      const editor: any = { textContent: "" };
+      const view = { dom: editor, editable: true, state: {
+        schema: { nodes: { attachmentReference: {} } },
+        doc: { descendants(fn: Function) { chips.forEach((c, i) => fn(c, i)); } },
+      } };
+      editor.__reactFiber$test = { memoizedProps: { composerController: {
+        view, insertAttachmentReference(key: string, filename: string) {
+          chips.push({ type: { name: "attachmentReference" }, attrs: { key, filename } });
+          return true;
+        },
+      } } };
+      const attrs: Record<string, string> = { "data-local-path": "/tmp/" + file, "aria-label": file };
+      const tile: any = {
+        querySelector: (s: string) => s.endsWith("img") ? { currentSrc: "blob:test" } : null,
+        closest: (s: string) => s === "[data-codex-composer-root]" ? root : null,
+        getAttribute: (key: string) => attrs[key],
+        setAttribute(key: string, value: string) { attrs[key] = value; },
+        removeAttribute(key: string) { delete attrs[key]; },
+      };
+      const lane = { setAttribute() {}, querySelector: () => ({ children: [tile], querySelectorAll: () => [tile] }) };
+      const root = {
+        isConnected: true, getAttribute: () => null,
+        querySelector: (s: string) => s.includes("conversation-id") ? { getAttribute: () => threadId }
+          : s.startsWith(".ProseMirror") ? editor : s === "[data-composer-attachments]" ? lane : null,
+      };
+      roots.push(root);
+      scan();
+      assert.equal(chips.length, 1);
+      return () => { root.isConnected = false; roots.splice(roots.indexOf(root), 1); scan(); };
+    },
+  };
+}
+
+const message = (text: string, name?: string) => [
+  { type: "text", text }, ...(name ? [{ type: "localImage", path: "/tmp/" + name }] : []),
+];
+
+test("活动和刚关闭的输入框都不能给其他会话提供图片名或删除依据", () => {
+  const { send, attach } = requestHarness();
+  const close = attach("A", "private.png");
+  for (const thread of ["B", "", "home", "C"]) {
+    if (thread === "C") close();
+    const input = message("查看附件", "private.png");
+    assert.equal(send(thread, input)[1], input[1]);
+    const mapped = send(thread, message("看 [Image #1]", "other.png")).at(-1).text;
+    assert.match(mapped, /other\.png/);
+    assert.doesNotMatch(mapped, /private\.png/);
+  }
+  assert.equal(send("A", message("查看附件", "private.png")).length, 2, "过期草稿不能删新附件");
+  assert.equal(send("", message("看 [Image #1]")).length, 1, "无会话标识不共享历史");
+});
+
+test("同一消息的启动、插话和重复请求保持当前附件，换图后不带出旧文件名", () => {
+  const { send } = requestHarness();
+  const input = message("看 [Image #7]", "a.png");
+  const first = send("t", input, "turn/start", "m");
+  for (const next of [send("t", input, "turn/steer", "m"), send("t", first, "turn/start", "m")]) {
+    assert.deepEqual(next, first);
+  }
+  const edit = send("t", [...message("看 [Image #7]", "b.png"), first.at(-1)]);
+  assert.match(edit.at(-1).text, /Attached image 1 .*#7\] \(b\.png\)/);
+  assert.doesNotMatch(edit.at(-1).text, /a\.png/);
+  const mixed = send("t", message("比较 [Image #7] 和 [Image #8]", "c.png"), "turn/start", "m3");
+  assert.match(mixed.at(-1).text, /Attached image 1 .*#8\] \(c\.png\)/);
+  assert.match(mixed.at(-1).text, /\[Image #7\] = b\.png/);
+  assert.deepEqual(send("t", mixed), mixed, "无消息 ID 也能重放已生成的混合映射");
+  assert.deepEqual(send("t", mixed, "turn/steer", "m3"), mixed, "再次处理混合引用不应把本轮图解释成历史图");
+});
+
+test("先筛选明确引用的历史图片，早期编号不会被最近的无关图片挤掉", () => {
+  const { send } = requestHarness();
+  for (let n = 1; n <= 26; n++) send("t", message(`[Image #${n}]`, `photo-${n}.png`));
+  const map = send("t", message("只讲 [Image #1]")).at(-1).text;
+  assert.match(map, /\[Image #1\] = photo-1.png/);
+  assert.equal(map.split("\n").filter((line: string) => line.startsWith("- ")).length, 1);
+});
+
 test("manifest declares image-capsule renderer cleanly", () => {
   assert.equal(manifest.id, "image-capsule");
-  assert.equal(manifest.version, "2.0.1");
+  assert.equal(manifest.version, "2.0.4");
   assert.deepEqual(manifest.renderer, ["main.js"]);
+});
+
+test("停用会撤销粘贴和拖入的延迟刷新，排队的输入事件不再扫描文档", () => {
+  const listeners = new Map<string, Function>();
+  const disposers: Function[] = [];
+  const tasks = new Map<number, Function>();
+  const microtasks: Function[] = [];
+  let id = 0;
+  let scans = 0;
+  const schedule = (callback: Function) => {
+    tasks.set(++id, callback);
+    return id;
+  };
+  const ctx = {
+    disposed: false,
+    listen(_target: any, name: string, fn: Function) { listeners.set(name, fn); },
+    intercept() {},
+    effect(setup: Function) { disposers.push(setup()); },
+    onScan(run: Function) { return { run }; },
+    setTimeout(fn: Function) {
+      const task = schedule(fn);
+      disposers.push(() => tasks.delete(task));
+    },
+  };
+  const document = {
+    documentElement: { lang: "zh" }, head: { append() {} },
+    createElement: () => ({ setAttribute() {}, remove() {} }),
+    querySelectorAll(selector: string) {
+      if (selector === "[data-user-message-bubble]") scans++;
+      return [];
+    },
+  };
+  vm.runInNewContext(source, {
+    codexPlus: { extension: (apply: Function) => apply(ctx) }, document,
+    setTimeout: schedule, clearTimeout: (key: number) => tasks.delete(key),
+    requestAnimationFrame: schedule, cancelAnimationFrame: (key: number) => tasks.delete(key),
+    queueMicrotask: (fn: Function) => microtasks.push(fn),
+  });
+  listeners.get("paste")!();
+  listeners.get("drop")!();
+  listeners.get("input")!();
+  listeners.get("keyup")!({ key: "Delete" });
+  assert.ok(tasks.size > 0);
+  assert.ok(scans > 0);
+  ctx.disposed = true;
+  disposers.reverse().forEach(fn => fn());
+  const before = scans;
+  microtasks.forEach(fn => fn());
+  tasks.forEach(fn => fn());
+  assert.equal(scans, before, "停用后不再改动气泡或编辑器");
+  assert.equal(tasks.size, 0, "未执行的帧和定时器应被取消");
 });
 
 test("normalizes @Image #N to [Image #N] and shifts UTF-8 text_elements byteRange accurately", () => {
@@ -211,6 +360,78 @@ test("does not touch structured Codex control envelopes", () => {
   assert.equal(next, params);
 });
 
+test("CommonMark 把结束语并入最后一个列表项时仍能识别完整映射，保留混合正文", () => {
+  const core = loadCore();
+  const mock = (textContent: string) => ({
+    textContent, closest: () => null, querySelector: () => null, matches: () => false,
+    nextElementSibling: null as any,
+  });
+  for (const kind of ["currentImages", "historyImages"]) {
+    const lines = core.codexPlusImageCapsuleBuildMapBlock({
+      [kind]: [{ number: 7, filename: "图.png" }, { number: 12, filename: "对照.png" }],
+    }).replaceAll("`", "").split("\n");
+    const start = mock(lines.slice(0, 2).join("\n"));
+    const entries = lines.slice(2, -1).map((s: string) => ({ ...mock(s.slice(2)), tagName: "LI" }));
+    const list = { ...mock(""), tagName: "UL", children: entries };
+    Object.defineProperty(list, "textContent", { get: () => entries.map((li: any) => li.textContent).join("\n") });
+    start.nextElementSibling = list;
+    list.nextElementSibling = mock("映射后的用户正文");
+    const bubble = { querySelectorAll: () => [start, ...entries, list.nextElementSibling] };
+    entries.at(-1).textContent += "\n" + lines.at(-1);
+    const result = core.codexPlusImageCapsuleFindRenderedMap(bubble);
+    assert.deepEqual(Array.from(result.blocks), [start, list]);
+    if (kind === "currentImages") assert.deepEqual(Array.from(core.codexPlusImageCapsuleMappedNumbers(result.text)), [7, 12]);
+    entries.at(-1).textContent += " 后文";
+    assert.equal(core.codexPlusImageCapsuleFindRenderedMap(bubble).blocks.length, 0);
+    entries.at(-1).textContent = entries.at(-1).textContent.slice(0, -3);
+    entries.unshift({ ...mock("用户自己的列表项"), tagName: "LI" });
+    assert.equal(core.codexPlusImageCapsuleFindRenderedMap(bubble).blocks.length, 0);
+  }
+});
+
+test("混合映射的历史标题和结尾都并入列表时可读出本轮编号", () => {
+  const core = loadCore();
+  const map = core.codexPlusImageCapsuleBuildMapBlock({ currentImages: [{ number: 3 }], historyImages: [{ number: 1, filename: "a.png" }] });
+  const [open, title, current, heading, history, closing] = map.replaceAll(String.fromCharCode(96), "").split("\n");
+  const list = { tagName: "UL", children: [
+    { tagName: "LI", textContent: current.slice(2) + heading },
+    { tagName: "LI", textContent: history.slice(2) + closing },
+  ], textContent: map };
+  const header = { textContent: open + title, nextElementSibling: list, closest: () => null, querySelector: () => null };
+  const found = core.codexPlusImageCapsuleFindRenderedMap({ querySelectorAll: () => [header] });
+  assert.deepEqual(Array.from(found.blocks), [header, list]);
+});
+
+test("带图的桥接、结构化提问和输出约束保持原样，兼容两种文本标注字段", () => {
+  const core = loadCore();
+  const run = (params: any) => core.codexPlusImageCapsuleSyncTurnParams(params).params;
+  for (const body of [
+    "[DOT_BRIDGE mode=full]\n看 @Image #1\n## My request:\n数据",
+    "## My request for Codex:\n[DOT_BRIDGE mode=delta]\n看 @Image #1",
+    "<codex_multi_user_message><body>[DOT_BRIDGE mode=full]\n看 @Image #1</body></codex_multi_user_message>",
+  ]) {
+    const params = { input: message(body, "x.png") };
+    assert.equal(run(params), params);
+  }
+  for (const field of ["outputSchema", "output_schema"]) {
+    const params = { [field]: {}, input: message("@Image #2", "x.png") };
+    assert.equal(run(params), params);
+  }
+  for (const field of ["text_elements", "textElements"]) {
+    const params = { input: [{ type: "text", text: "@Image #1", [field]: [{ placeholder: "codex-question-reply:123" }] }] };
+    assert.equal(run(params), params);
+    const prefix = "图 @Image #1 后面 ";
+    const start = Buffer.byteLength(prefix);
+    const elem = { byteRange: { start, end: start + 6 }, placeholder: "@my.js" };
+    const [text, image] = message(prefix + "@my.js", "x.png");
+    const out = run({ input: [{ ...text, [field]: [elem] }, image] }).input[0];
+    const range = out[field][0].byteRange;
+    assert.equal(Buffer.from(out.text).subarray(range.start, range.end).toString(), "@my.js");
+    assert.equal(elem.byteRange.start, start);
+    assert.equal("text_elements" in out, field === "text_elements");
+  }
+});
+
 test("finds the complete rendered map across Markdown siblings without hiding adjacent user text", () => {
   const core = loadCore();
   const nodes = [
@@ -236,6 +457,39 @@ test("finds the complete rendered map across Markdown siblings without hiding ad
   nodes[1].closest = () => null;
   nodes[2].nextElementSibling = null;
   assert.equal(core.codexPlusImageCapsuleFindRenderedMap(bubble).blocks.length, 0);
+});
+
+test("marks the element before each hidden map block instead of selecting it with :has()", () => {
+  const core = loadCore();
+  const el = () => {
+    const attrs = new Map<string, string>();
+    return {
+      attrs,
+      previousElementSibling: null as any,
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      setAttribute: (name: string, value: string) => { attrs.set(name, value); writes++; },
+      removeAttribute: (name: string) => { attrs.delete(name); writes++; },
+    };
+  };
+  let writes = 0;
+  const attr = "data-codex-plus-image-map-before-hidden";
+  const [text, spacer, mapStart, mapEnd, stale] = [el(), el(), el(), el(), el()];
+  spacer.previousElementSibling = text;
+  mapStart.previousElementSibling = spacer;
+  mapEnd.previousElementSibling = mapStart;
+  stale.attrs.set(attr, "true");
+  const root = { querySelectorAll: () => [text, spacer, mapStart, mapEnd, stale].filter(node => node.attrs.has(attr)) };
+  core.codexPlusImageCapsuleSyncBeforeHidden(root, [spacer, mapStart, mapEnd]);
+  assert.equal(text.attrs.get(attr), "true", "the user's last paragraph loses its bottom margin, as with the old sibling rule");
+  assert.equal(mapEnd.attrs.has(attr), false);
+  assert.equal(stale.attrs.has(attr), false, "a marker whose next block is no longer hidden is removed");
+  const settled = writes;
+  core.codexPlusImageCapsuleSyncBeforeHidden(root, [spacer, mapStart, mapEnd]);
+  assert.equal(writes, settled, "an unchanged page gets no DOM writes");
+  core.codexPlusImageCapsuleSyncBeforeHidden(root, []);
+  assert.equal(root.querySelectorAll().length, 0, "disabling the extension leaves no marker behind");
+  assert.match(source, /\.rich-text-user-turn > \[\$\{codexPlusImageCapsuleBeforeHiddenAttr\}="true"\] \{\s*margin-bottom: 0 !important;/);
+  assert.doesNotMatch(source, /:has\(\+/, "a universal :has(+ …) subject makes every DOM insertion restyle hundreds of elements");
 });
 
 test("takes current attachment ordinal from rendered rows even when filenames and history contain references", () => {

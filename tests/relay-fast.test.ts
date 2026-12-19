@@ -1,5 +1,5 @@
 // 闪电加速官方拓展包（extensions/relay-fast）单元测试：
-// 验证所有 GPT 系列模型默认开启 Fast、排除带 gpt 渠道名的非 GPT 模型、对话中途中断切到非 GPT 模型时
+// 验证GPT 系列模型可配置默认 Fast、排除带 gpt 渠道名的非 GPT 模型、对话中途中断切到非 GPT 模型时
 // 闪电按钮 0ms 立即隐藏并主动清掉会话粘性 serviceTier，以及套餐不支持 Ultrafast 时自动降级为 Fast。
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -108,12 +108,39 @@ function createHarness({
   const startedTurns: Array<{ id: string; input: any[]; options: Record<string, unknown> }> = [];
   let sessionId = "local:01a25bb7-1111-7222-8333-444455556666";
 
-  const modelButton = fakeNode("button");
-  modelButton.textContent = buttonLabel;
-  modelButton.getBoundingClientRect = () => ({ width: 220, height: 28 });
-  const composerRow = fakeNode("div");
-  composerRow.querySelector = (sel: string) =>
-    sel === '[data-composer-navigation-target="reasoning"]' ? modelButton : null;
+  const modelButtons: any[] = [];
+  const composerRoots: any[] = [];
+  const composerEntries: Array<{ render: Function; container: any; cleanup?: (() => void) | void }> = [];
+  const makeComposer = (id: string, label: string) => {
+    const modelButton = fakeNode("button");
+    modelButton.textContent = label;
+    modelButton.getBoundingClientRect = () => ({ width: 220, height: 28 });
+    modelButtons.push(modelButton);
+    const root = fakeNode("main");
+    root.setAttribute("data-codex-composer-root", "true");
+    root.setAttribute("data-composer-placement", "thread");
+    const identity = fakeNode("div");
+    identity.setAttribute("data-above-composer-conversation-id", id);
+    root.appendChild(identity);
+    root.querySelector = (sel: string) => sel === "[data-above-composer-conversation-id]" ? identity
+      : sel === '[data-composer-navigation-target="reasoning"]' ? modelButton : null;
+    root.querySelectorAll = (sel: string) => sel === "[data-codex-composer-root]" ? [root] : [];
+    composerRoots.push(root);
+    const composerRow = fakeNode("div");
+    composerRow.parentElement = root;
+    composerRow.querySelector = (sel: string) =>
+      sel === '[data-composer-navigation-target="reasoning"]' ? modelButton : null;
+    composerRow.querySelectorAll = () => [];
+    composerRow.closest = (sel: string) => sel === "div.flex" ? composerRow : root;
+    modelButton.parentElement = composerRow;
+    const container = fakeNode("div");
+    container.parentElement = composerRow;
+    container.closest = (sel: string) => sel === "[data-codex-composer-root]" ? root : composerRow.closest(sel);
+    return { root, modelButton, composerRow, container };
+  };
+  const primary = makeComposer("local:01a25bb7-1111-7222-8333-444455556666", buttonLabel);
+  const modelButton = primary.modelButton;
+  const composerRow = primary.composerRow;
 
   class FakeMutationObserver {
     cb: () => void;
@@ -137,7 +164,8 @@ function createHarness({
     head: { appendChild: () => {} },
     getElementById: () => null,
     createElement: (tag: string) => fakeNode(tag),
-    querySelectorAll: (sel: string) => (sel === '[data-composer-navigation-target="reasoning"]' ? [modelButton] : []),
+    querySelectorAll: (sel: string) => sel === '[data-composer-navigation-target="reasoning"]'
+      ? modelButtons : sel === "[data-codex-composer-root]" ? composerRoots : [],
   };
 
   const ctx = {
@@ -200,16 +228,16 @@ function createHarness({
     },
     listen: () => () => {},
     registerSlot: (def: any) => {
-      const container = fakeNode("div");
-      container.parentElement = composerRow;
-      composerRow.closest = () => composerRow;
+      const container = primary.container;
       const entry: { render: Function; container: any; cleanup?: (() => void) | void } = { render: def.render, container };
       slots.set(def.slot, entry);
-      const refresh = () => {
-        if (typeof entry.cleanup === "function") entry.cleanup();
-        entry.cleanup = def.render({ container, slot: def.slot });
-      };
-      refresh();
+      if (def.slot === "composer.model") composerEntries.push(entry);
+      const refresh = () => composerEntries.forEach(item => {
+        if (typeof item.cleanup === "function") item.cleanup();
+        item.cleanup = item.render({ container: item.container, slot: def.slot });
+      });
+      if (def.slot !== "composer.model") entry.cleanup = def.render({ container, slot: def.slot });
+      else { entry.render = def.render; refresh(); }
       return Object.assign(() => {
         if (typeof entry.cleanup === "function") entry.cleanup();
       }, { refresh });
@@ -251,6 +279,18 @@ function createHarness({
     startedTurns,
     modelButton,
     composerRow,
+    primary,
+    addComposer(id: string, label = "GPT-6.2 Sol 高") {
+      const composer = makeComposer(id, label);
+      const entry = { render: slots.get("composer.model")!.render, container: composer.container, cleanup: undefined as any };
+      composerEntries.push(entry);
+      entry.cleanup = entry.render({ container: entry.container, slot: "composer.model" });
+      return { ...composer, entry };
+    },
+    refreshComposers() { composerEntries.forEach(item => {
+      if (typeof item.cleanup === "function") item.cleanup();
+      item.cleanup = item.render({ container: item.container, slot: "composer.model" });
+    }); },
     setSessionId(id: string) {
       sessionId = id;
     },
@@ -320,6 +360,114 @@ test("闪电加速目录同步：只给真正的 GPT 系列模型补齐加速档
   assert.equal(second.changed, false);
 });
 
+test("旧的全局点击不再开遍所有对话，主聊、侧聊和切换后的按钮跟随各自 ID", async () => {
+  const h = createHarness({ initialStorage: { manualOverride: true, desiredTier: "ultrafast" } });
+  await h.settle();
+  const a = h.primary;
+  const b = h.addComposer("local:thread-b", "6.3 Astra · 鹊桥 极高");
+  const id = h.ctx.currentSessionId().slice(6);
+  const click = (button: any) => button.handlers.click({ preventDefault() {}, stopPropagation() {} });
+  const tier = (threadId: string) => h.runRequest("turn/start", { threadId, input: [] }).serviceTier;
+  assert.equal(a.container.children[0].dataset.tier, "off");
+  assert.equal(b.container.children[0].dataset.tier, "off");
+  click(a.container.children[0]);
+  assert.equal(tier(id), "priority");
+  assert.equal(tier("thread-b"), undefined);
+  assert.equal(b.container.children[0].dataset.tier, "off");
+  for (const method of ["thread/start", "turn/start"]) {
+    assert.equal(h.runRequest(method, { model: "gpt-6.3-astra", input: [] }).serviceTier, undefined);
+  }
+  const stale = a.container.children[0];
+  a.root.children[0].setAttribute("data-above-composer-conversation-id", "thread-c");
+  click(stale);
+  h.refreshComposers();
+  assert.equal(a.container.children[0].dataset.tier, "off");
+  assert.equal(tier(id), "priority");
+  assert.equal(tier("thread-c"), undefined);
+  assert.equal(h.addComposer("").container.children.length, 0);
+  assert.equal(h.addComposer("local:client-new-thread:temp").container.children.length, 0);
+  assert.equal(h.store.get("desiredTier"), "ultrafast", "不改写旧值");
+});
+
+test("关闭当前会话后即使热重载也清掉原有加速，未操作的会话保持原样", () => {
+  const h = createHarness();
+  const threadId = h.ctx.currentSessionId().slice(6);
+  const click = () => h.primary.container.children[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
+  click();
+  assert.equal(h.runRequest("turn/start", { threadId, input: [] }).serviceTier, "priority");
+  click();
+  click();
+  const reload = createHarness({ initialStorage: Object.fromEntries(h.store) });
+  const params = { conversationId: "local:" + threadId, model: "gpt-6.3-astra", input: [] };
+  assert.equal(reload.runRequest("turn/start", params).serviceTier, "default");
+  const other = { ...params, conversationId: "other" };
+  assert.equal(reload.runRequest("turn/start", other), other);
+});
+
+test("并排对话拒绝无归属的错误，只重发标明会话的那一轮", async () => {
+  const h = createHarness({ config: { defaultTier: "ultrafast" } });
+  const id = h.ctx.currentSessionId().slice(6);
+  h.addComposer("B");
+  for (const threadId of [id, "B"]) {
+    h.runRequest("turn/start", { threadId, model: "gpt-6.3-astra", input: [{ type: "text", text: threadId }] });
+  }
+  const text = "service_tier ultrafast is not supported on your ChatGPT Pro plan";
+  h.emitActivityError(text);
+  assert.equal(h.startedTurns.length, 0);
+  const owner = fakeNode();
+  owner.setAttribute("data-response-annotation-conversation", "local:B");
+  const container = { closest: (sel: string) => sel.includes("annotation-conversation") ? owner : null };
+  h.slots.get("activity.after")!.render({ container, kind: "error", text, itemIds: ["turn-error-B"] });
+  await h.settle();
+  assert.deepEqual(h.startedTurns.map(t => [t.id, t.input[0].text]), [["B", "B"]]);
+});
+
+test("同一渠道下 A 的 Ultra 被拒或出现原生速度控件不会改变 B", async () => {
+  const h = createHarness({ config: { defaultTier: "ultrafast" } });
+  await h.settle();
+  const a = h.primary;
+  const b = h.addComposer("B");
+  const id = h.ctx.currentSessionId().slice(6);
+  const send = (threadId: string) => h.runRequest("turn/start", { threadId, model: "codex-aeon/gpt-6.2-sol", input: [{ type: "text", text: threadId }] });
+  send(id);
+  h.emitCodexError("service_tier ultrafast is not supported on your ChatGPT Pro plan", id);
+  await h.settle();
+  assert.equal(a.container.children[0].dataset.tier, "fast");
+  assert.equal(b.container.children[0].dataset.tier, "ultrafast");
+  assert.equal(send("B").serviceTier, "ultrafast");
+  a.composerRow.querySelectorAll = () => [{ getAttribute: (k: string) => k === "data-composer-navigation-target" ? "speed" : null }];
+  h.refreshComposers();
+  assert.equal(send(id).serviceTier, undefined);
+  assert.equal(send("B").serviceTier, "ultrafast");
+});
+
+test("每个输入框的 Fast 档位独立保存，只修改对应会话的按钮和请求", () => {
+  const h = createHarness({ config: { defaultTier: "fast" } });
+  const threadA = "01a25bb7-1111-7222-8333-444455556666";
+  const threadB = "0b000000-2222-7333-8444-555566667777";
+  const a = h.slots.get("composer.model")!;
+  const b = h.addComposer("local:" + threadB);
+  assert.equal(a.container.children[0].dataset.tier, "fast");
+  assert.equal(b.container.children[0].dataset.tier, "fast");
+
+  a.container.children[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(a.container.children[0].dataset.tier, "ultrafast");
+  assert.equal(b.container.children[0].dataset.tier, "fast", "会话 B 的 Fast 状态不随 A 改变");
+  assert.equal(h.runRequest("turn/start", { threadId: threadA, model: "codex-aeon/gpt-6.2-sol", input: [] }).serviceTier, "ultrafast");
+  assert.equal(h.runRequest("turn/start", { threadId: threadB, model: "codex-aeon/gpt-6.2-sol", input: [] }).serviceTier, "priority");
+
+  b.container.children[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(b.container.children[0].dataset.tier, "ultrafast");
+  assert.equal(a.container.children[0].dataset.tier, "ultrafast");
+  b.container.children[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(b.container.children[0].dataset.tier, "off");
+  assert.equal(a.container.children[0].dataset.tier, "ultrafast");
+  assert.equal(h.runRequest("turn/start", { threadId: threadB, model: "codex-aeon/gpt-6.2-sol", input: [] }).serviceTier, "default");
+  const reload = createHarness({ initialStorage: Object.fromEntries(h.store) });
+  assert.equal(reload.slots.get("composer.model")!.container.children[0].dataset.tier, "ultrafast");
+  assert.equal(reload.addComposer(threadB).container.children[0].dataset.tier, "off");
+});
+
 test("闪电加速目录同步：无目录配置的纯官方登录不改文件，配置了目录的反代模式原地补齐", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "relay-fast-test-"));
   try {
@@ -358,12 +506,12 @@ test("闪电加速目录同步：无目录配置的纯官方登录不改文件�
 });
 
 test("GPT 对话开 Fast 到一半断开后切换非 GPT 模型：UI 闪电按钮 0ms 立即消失，且下一轮主动清除会话粘性 serviceTier", async () => {
-  const h = createHarness();
+  const h = createHarness({ config: { defaultTier: "fast" } });
   await h.settle();
 
   const modelSlot = h.slots.get("composer.model")!;
   assert.equal(modelSlot.container.children.length, 1);
-  assert.equal(modelSlot.container.children[0].dataset.tier, "fast", "所有 GPT 系列模型默认开启 Fast");
+  assert.equal(modelSlot.container.children[0].dataset.tier, "fast", "GPT 系列模型可配置默认 Fast");
 
   // 1. 第一轮用 GPT 发送（注入 serviceTier="priority"，threadModels 记录了当前会话为 GPT）
   const gptTurn = h.runRequest("turn/start", {
@@ -405,7 +553,7 @@ test("GPT 对话开 Fast 到一半断开后切换非 GPT 模型：UI 闪电按�
 });
 
 test("点击切换到 Ultrafast 后遇到套餐不支持报错，自动降级为 Fast（serviceTier=priority）重发，绝不退回普通模式", async () => {
-  const h = createHarness();
+  const h = createHarness({ config: { defaultTier: "fast" } });
   await h.settle();
 
   const slot = h.slots.get("composer.model")!;
@@ -447,10 +595,9 @@ test("点击切换到 Ultrafast 后遇到套餐不支持报错，自动降级为
 
 test("Ultrafast 被拒后永久记住降级，过多久都不再自动试 Ultra", async () => {
   const h = createHarness({
+    config: { defaultTier: "ultrafast" },
     initialStorage: {
-      manualOverride: true,
-      desiredTier: "ultrafast",
-      downgradedScopes: { "codex-aeon": Date.now() - 30 * 24 * 60 * 60 * 1000 },
+      "downgradedScopes:01a25bb7-1111-7222-8333-444455557777": { "codex-aeon": Date.now() - 30 * 24 * 60 * 60 * 1000 },
     },
   });
   await h.settle();
@@ -463,7 +610,7 @@ test("Ultrafast 被拒后永久记住降级，过多久都不再自动试 Ultra"
 });
 
 test("别的对话里出现的套餐报错不会把这一轮的输入重发进当前对话", async () => {
-  const h = createHarness();
+  const h = createHarness({ config: { defaultTier: "fast" } });
   await h.settle();
   const slot = h.slots.get("composer.model")!;
   slot.container.children[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
@@ -486,7 +633,7 @@ test("别的对话里出现的套餐报错不会把这一轮的输入重发进�
 });
 
 test("无关的 HTTP 400（如 invalid output schema）不会触发降级重发", async () => {
-  const h = createHarness();
+  const h = createHarness({ config: { defaultTier: "fast" } });
   await h.settle();
   const slot = h.slots.get("composer.model")!;
   slot.container.children[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
@@ -508,7 +655,7 @@ test("无关的 HTTP 400（如 invalid output schema）不会触发降级重发"
 });
 
 test("套餐明确拒绝 Ultra 时重发保留 outputSchema、effort 与 collaborationMode", async () => {
-  const h = createHarness();
+  const h = createHarness({ config: { defaultTier: "fast" } });
   await h.settle();
   h.slots.get("composer.model")!.container.children[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
   const outputSchema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] };
@@ -574,7 +721,7 @@ test("session/event 必须带匹配的会话元数据，缺少元数据时不清
 });
 
 test("Codex 自带速度控件出现时，GPT 请求的档位以原生菜单的选择为准", async () => {
-  const h = createHarness();
+  const h = createHarness({ config: { defaultTier: "fast" } });
   await h.settle();
   const native = { classList: { contains: () => false }, getAttribute: (name: string) => (name === "data-composer-navigation-target" ? "speed" : null) };
   h.composerRow.querySelectorAll = (sel: string) => (sel === "button" ? [native] : []);
@@ -607,7 +754,7 @@ test("首帧零延迟渲染：任意 GPT 系列显示名（含空格、中圆点
   });
   const slot = prewarmed.slots.get("composer.model")!;
   assert.equal(slot.container.children.length, 1);
-  assert.equal(slot.container.children[0].dataset.tier, "fast");
+  assert.equal(slot.container.children[0].dataset.tier, "off");
 
   // Codex 原生 stripGptPrefix 会把 "GPT-6.2 Sol · routing group" 渲染成 "6.2 Sol · routing group 极高"
   const stripped = createHarness({
