@@ -141,6 +141,11 @@
     return entries.filter((r) => (period === "all" || r.timestampMs >= start.getTime()) && r.timestampMs <= now.getTime() && (!provider || r.relayId === provider) && (!model || r.model === model || r.upstreamModel === model));
   }
 
+  // 每个时间范围上一次读完的结果。后端闲置后会丢掉内存里的索引，再打开要几秒重建，
+  // 重建期间返回的是空的或只读了一部分的结果——有上次的就先显示上次的，读完再换。
+  // 只放内存里：页面关掉再开还在，Codex 窗口重载后清空。
+  const codexMaxUsageSettled = new Map();
+
   function codexMaxRenderUsage(container, ctx) {
     codexMaxUi.style();
     const { escape: e, number: n, text: t } = codexMaxUi;
@@ -541,13 +546,19 @@
 
     async function refresh() {
       clearTimeout(timer); const id = ++seq; root.querySelector("[data-refresh]").disabled = true;
+      const period = periodInput.value;
       if (!data) { status.className = "cm-muted"; status.textContent = t("正在读取本机用量…", "Reading local usage…"); }
       try {
-        const [usage, log] = await Promise.allSettled([ctx.call("/usage/history", { period: periodInput.value, tokenSnapshot: true }), ctx.call("/request-log/recent", { limit: 100 })]);
+        const [usage, log] = await Promise.allSettled([ctx.call("/usage/history", { period, tokenSnapshot: true }), ctx.call("/request-log/recent", { limit: 100 })]);
         if (disposed || id !== seq) return;
         if (usage.status !== "fulfilled") throw usage.reason;
-        data = usage.value;
-        if (data.status === "failed" || data.status === "unavailable") throw Error(data.message || t("请先在 codex-max 设置的拓展权限中开启「本机用量历史」", "Enable local usage history in codex-max extension permissions"));
+        const fresh = usage.value;
+        if (fresh.status === "failed" || fresh.status === "unavailable") { data = fresh; throw Error(fresh.message || t("请先在 codex-max 设置的拓展权限中开启「本机用量历史」", "Enable local usage history in codex-max extension permissions")); }
+        const scan = fresh.scan || {};
+        const busy = Boolean(scan.processing || scan.pendingFiles > 0);
+        if (!busy) codexMaxUsageSettled.set(period, fresh);
+        const held = busy ? codexMaxUsageSettled.get(period) : null;
+        data = held || fresh;
         requests = log.status === "fulfilled" ? (log.value.entries || []) : [];
         requestError = log.status === "rejected" ? String(log.reason?.message || log.reason) : "";
         const all = codexMaxUsageSummary(data.days);
@@ -557,23 +568,37 @@
         if (!models.includes(model)) model = "";
         optionList(providerSel, providers.map((k) => [k, data.providerNames?.[k] || k]), provider, t("全部供应商", "All providers"));
         optionList(modelSel, models.map((k) => [k, k]), model, t("全部模型", "All models"));
-        const indexed = data.scan?.indexedFiles ?? 0, discovered = data.scan?.discoveredFiles ?? 0;
+        const indexed = scan.indexedFiles ?? 0, discovered = scan.discoveredFiles ?? 0;
         const pct = discovered > 0 ? Math.max(4, Math.min(100, Math.round(indexed / discovered * 100))) : 10;
+        // 索引读完但 complete 仍为 false：有记录没法核验而没计入。这时不该再显示成「还没读完」。
+        const leftOut = [
+          scan.uncertainCountEvents > 0 && `${scan.uncertainCountEvents} ${t("条未计入", "records left out")}`,
+          scan.errors > 0 && `${scan.errors} ${t("个文件未读完", "files unread")}`,
+          scan.malformedRecords > 0 && `${scan.malformedRecords} ${t("条记录损坏", "malformed records")}`,
+        ].filter(Boolean).join(" · ");
+        const progress = discovered ? ` ${indexed}/${discovered}` : "…";
+        const [pillLabel, pillTitle] = busy
+          ? held
+            ? [`${t("更新中", "Updating")}${progress}`, t("正在更新，先显示上次读完的结果", "Updating; showing the last finished result")]
+            : [`${t("索引中", "Indexing")}${progress}`, `${t("部分数据，索引进度", "Partial data, indexing")} ${indexed}/${discovered} · ${t("不代表全部消费", "not all usage")}`]
+          : fresh.complete
+            ? [`${t("索引完整", "Indexed")}${discovered ? ` (${indexed}/${discovered})` : ""}`, t("本机用量已更新", "Local usage updated")]
+            : leftOut
+              ? [`${t("已完成", "Done")} · ${leftOut}`, `${t("索引已读完", "Indexing finished")} (${indexed}/${discovered})${t("；全部历史里无法核验的记录没有计入合计", "; records that could not be verified are left out of the totals")}`]
+              : [t("部分数据", "Partial"), t("索引已读完，但结果不完整，不代表全部消费", "Indexing finished but the result is incomplete")];
         if (indexPill?.style) {
           indexPill.style.display = "inline-flex";
-          indexPill.className = `cmu-pill ${data.complete ? "cmu-pill-ok" : "cmu-pill-warn"}`;
-          indexPill.innerHTML = data.complete
-            ? `<span class="cmu-dot"></span>${t("索引完整", "Indexed")}${discovered ? ` (${indexed}/${discovered})` : ""}`
-            : `<span class="cmu-dot"></span>${t("部分数据", "Partial")} ${indexed}/${discovered} <span class="cmu-mini-prog"><i style="width:${pct}%"></i></span>`;
-          indexPill.title = data.complete ? t("本机用量已更新", "Local usage updated") : `${t("部分数据，索引进度", "Partial data, indexing")} ${indexed}/${discovered} · ${t("不代表全部消费", "not all usage")}`;
+          indexPill.className = `cmu-pill ${!busy && fresh.complete ? "cmu-pill-ok" : "cmu-pill-warn"}`;
+          indexPill.innerHTML = `<span class="cmu-dot"></span>${pillLabel}${busy ? ` <span class="cmu-mini-prog"><i style="width:${pct}%"></i></span>` : ""}`;
+          indexPill.title = pillTitle;
         }
         status.className = "cmu-sr";
-        status.textContent = data.complete ? t("本机用量已更新", "Local usage updated") : `${t("部分数据，索引进度", "Partial data, indexing")} ${indexed}/${discovered} · ${t("不代表全部消费", "not all usage")}`;
+        status.textContent = pillTitle;
         draw();
         // processing 只表示当前批次在运行，批次间立即续扫未完成文件，停滞异常时退回慢轮询。
-        if ((data.scan?.processing || data.scan?.pendingFiles > 0) && !disposed) {
-          const stalled = !data.scan?.processing && data.scan?.bytesRead === 0 && data.scan?.errors > 0;
-          timer = setTimeout(refresh, stalled ? 5000 : data.scan?.processing ? 750 : 180);
+        if (busy && !disposed) {
+          const stalled = !scan.processing && scan.bytesRead === 0 && scan.errors > 0;
+          timer = setTimeout(refresh, stalled ? 5000 : scan.processing ? 750 : 180);
         }
       } catch (error) {
         if (!disposed && id === seq) {

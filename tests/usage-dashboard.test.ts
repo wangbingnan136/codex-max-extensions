@@ -242,3 +242,88 @@ test("usage page keeps reading between index batches until pending files are exh
   assert.equal(timers.size, 0, "complete history should stop background reads");
   dispose();
 });
+
+// 假页面：每个选择器对应一个节点，只记属性；返回可逐个放行的 /usage/history 回复。
+function usagePage(context: any, replies: any[]) {
+  const nodes = new Map<string, any>();
+  const node = (selector: string): any => {
+    if (!nodes.has(selector)) nodes.set(selector, {
+      value: selector === "[data-period]" ? "week" : "",
+      style: {}, querySelector: node, querySelectorAll: () => [],
+      addEventListener() {}, appendChild() {}, remove() {}, setAttribute() {},
+    });
+    return nodes.get(selector);
+  };
+  context.document = { createElement: () => node("root") };
+  const dispose = context.codexMaxRenderUsage(node("container"), {
+    storage: { get: () => ({}) },
+    call: async (route: string) => route === "/usage/history" ? { status: "partial", ...replies.shift() } : { entries: [] },
+  });
+  return { dispose, body: node("[data-body]"), pill: node("[data-index-pill]") };
+}
+
+function usageContext() {
+  const timers = new Map<number, () => Promise<void>>();
+  let timerId = 0;
+  const context = vm.createContext({
+    codexMaxUi: { style() {}, text: (zh: string) => zh, escape: String, number: String, native: async () => ({}) },
+    setTimeout: (fn: () => Promise<void>) => { timers.set(++timerId, fn); return timerId; },
+    clearTimeout: (id: number) => timers.delete(id),
+  });
+  vm.runInContext(source, context);
+  const tick = async () => { const next = [...timers.values()]; timers.clear(); for (const fn of next) await fn(); };
+  return { context, tick, settle: () => new Promise(resolve => setImmediate(resolve)) };
+}
+
+const usageDay = (input: number) => ({ date: "2026-12-18", breakdowns: [row("magpie", "gpt", usage(input, 0, 10))] });
+
+test("reopening the page shows the last finished result while the index is rebuilt", async () => {
+  const { context, tick, settle } = usageContext();
+  const finished = { complete: true, days: [usageDay(4321)], scan: { processing: false, pendingFiles: 0, indexedFiles: 9, discoveredFiles: 9 } };
+  const first = usagePage(context, [finished]);
+  await settle();
+  assert.match(first.body.innerHTML, /输入 4321 /);
+  first.dispose();
+
+  // 后端闲置后丢了内存索引：先回空结果，再回只读了一部分的结果，最后才读完。
+  const second = usagePage(context, [
+    { complete: false, days: [], scan: { processing: true, ready: false, pendingFiles: 0, indexedFiles: 0, discoveredFiles: 0 } },
+    { complete: false, days: [usageDay(1000)], scan: { processing: false, pendingFiles: 6, indexedFiles: 3, discoveredFiles: 9 } },
+    { complete: true, days: [usageDay(5000)], scan: { processing: false, pendingFiles: 0, indexedFiles: 9, discoveredFiles: 9 } },
+  ]);
+  await settle();
+  assert.match(second.body.innerHTML, /输入 4321 /, "空结果不该盖掉上次读完的数字");
+  assert.match(second.pill.innerHTML, /更新中…/);
+  await tick();
+  assert.match(second.body.innerHTML, /输入 4321 /, "读了一部分的结果也不该盖掉");
+  assert.match(second.pill.innerHTML, /更新中 3\/9 <span class="cmu-mini-prog">/);
+  await tick();
+  assert.match(second.body.innerHTML, /输入 5000 /, "读完后换成新结果");
+  assert.match(second.pill.innerHTML, /索引完整 \(9\/9\)/);
+  second.dispose();
+
+  // 没有上次结果的时间范围照旧显示读到的部分。
+  const { context: empty, settle: settleEmpty } = usageContext();
+  const cold = usagePage(empty, [{ complete: false, days: [usageDay(1000)], scan: { processing: false, pendingFiles: 6, indexedFiles: 3, discoveredFiles: 9 } }]);
+  await settleEmpty();
+  assert.match(cold.body.innerHTML, /输入 1000 /);
+  assert.match(cold.pill.innerHTML, /索引中 3\/9 <span class="cmu-mini-prog">/);
+  cold.dispose();
+});
+
+test("a finished index with unverifiable records is not shown as still partial", async () => {
+  const { context, settle } = usageContext();
+  const done = { processing: false, pendingFiles: 0, indexedFiles: 2807, discoveredFiles: 2807 };
+  const page = usagePage(context, [{ complete: false, days: [usageDay(1)], scan: { ...done, uncertainCountEvents: 23 } }]);
+  await settle();
+  assert.match(page.pill.innerHTML, /已完成 · 23 条未计入/);
+  assert.doesNotMatch(page.pill.innerHTML, /部分数据|cmu-mini-prog/);
+  assert.match(page.pill.className, /cmu-pill-warn/);
+  assert.match(page.pill.title, /索引已读完 \(2807\/2807\)/);
+  page.dispose();
+
+  const failed = usagePage(usageContext().context, [{ complete: false, days: [], scan: { ...done, errors: 2, malformedRecords: 1 } }]);
+  await settle();
+  assert.match(failed.pill.innerHTML, /已完成 · 2 个文件未读完 · 1 条记录损坏/);
+  failed.dispose();
+});
