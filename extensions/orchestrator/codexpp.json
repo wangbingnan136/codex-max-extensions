@@ -2,7 +2,7 @@
   "id": "orchestrator",
   "name": "Orchestrator 双模型编排",
   "version": "0.1.0",
-  "description": "仿 Antigravity Orchestrator：Codex 模型下拉框多一项 Orchestrator，强模型只读规划、调 exit_plan_mode 交棒，便宜模型在同一对话里执行，连错、每 30 次调用复核或用户插话时交回规划模型。编排会话的阶段存在拓展数据目录；只对编排会话打开 code_mode 与交棒工具，不改 Codex 全局配置。需要能把会话 id 交给拓展工具的 codex-max。",
+  "description": "在模型列表中选择 Orchestrator，让两个模型在同一对话中分工规划与执行。每 30 次工具调用或用户插话时提示复核。需要配置可用的模型，并启用交接工具。旧宿主通过会话工具回执确认交接。",
   "engines": { "codexpp": 1 },
   "renderer": ["engine.js", "main.js"],
   "backend": { "script": "backend/main.mjs", "provides": ["orchestrator"] },
@@ -11,14 +11,14 @@
     {
       "name": "exit_plan_mode",
       "description": "Turn plan mode off and hand the plan to the execution model. This turn ends and the next one runs on a faster, cheaper model in this same conversation, which sees everything so far, including the plan given here. Call it once the plan is complete.",
-      "inputSchema": { "type": "object", "properties": { "plan": { "type": "string" } }, "required": ["plan"] },
+      "inputSchema": { "type": "object", "properties": { "plan": { "type": "string", "minLength": 1 }, "ticket": { "type": "string", "description": "For a new conversation copy the opening ticket from its Orchestrator instructions." } }, "required": ["plan"] },
       "script": "tools/exit.mjs",
       "timeout": 20
     },
     {
       "name": "enter_plan_mode",
       "description": "Turn plan mode back on and hand back to the planning model. This turn ends and the next one runs on the planning model in this same conversation, which sees everything so far. Use it when carrying out the plan needs a design decision the plan did not make, and whenever a hidden \"[plan review due]\" message asks you to, with a status report as the reason. A new user message starts in plan mode on its own.",
-      "inputSchema": { "type": "object", "properties": { "reason": { "type": "string" } }, "required": ["reason"] },
+      "inputSchema": { "type": "object", "properties": { "reason": { "type": "string", "minLength": 1 } }, "required": ["reason"] },
       "script": "tools/enter.mjs",
       "timeout": 20
     }

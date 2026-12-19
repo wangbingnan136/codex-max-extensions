@@ -1,7 +1,7 @@
-// 规划模型交棒：登记计划，页面等这一轮结束后用执行模型开下一轮。threadId 由宿主从 MCP _meta 取出。
-export default async ({ plan }, { threadId, service }) => {
-  if (!threadId) return "This Codex build does not tell tools which conversation called them, so nothing was handed off. Update codex-max, then carry on with the task yourself.";
-  const result = await service("orchestrator").handoff({ threadId, kind: "exit", text: String(plan ?? "") });
+// 会话 ID 只来自宿主。新会话的首次交接还可携带由页面签发的 ticket。
+export default async ({ plan, ticket }, { threadId, service }) => {
+  const result = await service("orchestrator").handoff({ threadId, kind: "exit", text: String(plan ?? ""), ticket });
   if (!result?.ok) return result?.reason || "Nothing was handed off.";
-  return "Plan handed off. The execution model takes over in the next turn of this conversation. End your turn now with no further tool calls or text.";
+  const receipt = result.receipt ? "[orch-receipt:" + result.receipt + "] " : "";
+  return receipt + "Plan submitted. End this turn now. The executor starts after the hand-off is confirmed.";
 };

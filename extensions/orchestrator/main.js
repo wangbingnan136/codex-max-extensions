@@ -14,16 +14,28 @@ codexPlus.extension({
     const running = new Set();
     const advancing = new Set();
     const steps = new Map();
-    let newThreadAt = 0;
-
-    const setPhase = (tid, phase, extra = {}) => {
-      phases.set(tid, phase);
-      return ctx.orchestrator.set(tid, { phase, ...extra }).catch((error) => ctx.toast(`Orchestrator 状态保存失败：${error?.message || error}`, { type: "error" }));
+    const receipts = new Map();
+    const openingMessages = new Map();
+    const turns = new Map();
+    const stopped = new Set();
+    let disposed = false;
+    const report = error => ctx.toast("Orchestrator：" + (error?.message || error), { type: "error" });
+    const ready = ctx.orchestrator.list().then(all => {
+      for (const [id, state] of Object.entries(all || {})) {
+        if (!phases.has(id)) phases.set(id, state.phase);
+      }
+    }).catch(report);
+    const setPhase = async (id, phase, extra = {}) => {
+      await ctx.orchestrator.set(id, { phase, ...extra });
+      phases.set(id, phase);
     };
-    const forget = (tid) => {
-      phases.delete(tid);
-      steps.delete(tid);
-      void ctx.orchestrator.drop(tid).catch(() => {});
+    const forget = async id => {
+      await ctx.orchestrator.drop(id);
+      phases.delete(id);
+      steps.delete(id);
+      turns.delete(id);
+      stopped.delete(id);
+      running.delete(id);
     };
 
     // ---------- 下拉框里的 Orchestrator ----------
@@ -59,110 +71,144 @@ codexPlus.extension({
       } catch {}
     }, 1500);
 
-    // ---------- 每条用户消息：选了 Orchestrator 就交给规划模型 ----------
     ctx.on("agent/request", async (params, next) => {
       const config = await next();
       const tid = String(params?.conversationId || "");
-      if (tid && running.has(tid)) return config; // 正在跑时是插话，由 codex/request 处理
+      // 新对话先选模型，后过 codex/request。用本条消息的 ID 传递选择，避免先换模型后丢失协议。
+      if (!tid && config?.model !== ORCH_VIRTUAL_MODEL) return config;
+      await ready;
+      if (disposed || (tid && (running.has(tid) || advancing.has(tid)))) return config;
       const c = cfg();
       const model = String(config?.model || "");
-      const known = Boolean(tid) && phases.has(tid);
-      const orchestrate = model === ORCH_VIRTUAL_MODEL || (known && (model === c.planner || model === c.executor));
-      if (!orchestrate) {
-        if (known) forget(tid); // 用户换了别的模型：退出编排
+      const known = phases.has(tid);
+      if (model !== ORCH_VIRTUAL_MODEL && !(known && [c.planner, c.executor].includes(model))) {
+        if (known && model) await forget(tid);
         return config;
       }
-      if (!c.planner || !c.executor) {
-        ctx.toast("Orchestrator 还没配置规划模型和执行模型（拓展设置里填）", { type: "error" });
+      if (!c.planner || !c.executor || [c.planner, c.executor].includes(ORCH_VIRTUAL_MODEL)) {
+        report("请在拓展设置中填写可用的规划模型和执行模型");
         return config;
       }
       if (tid) {
-        if (!known) {
-          // 已有会话中途切进来：会话级指令要等下次打开才生效，先补一条隐藏的协议消息。
-          await ctx.sessions.append(tid, { role: "developer", text: orchDeveloperInstructions() }).catch(() => {});
-          ctx.toast("已切到 Orchestrator。交棒工具在新对话里最稳定；这个对话重新打开后完整生效。", { type: "info" });
-        }
+        if (!known) await ctx.sessions.append(tid, { role: "developer", text: orchDeveloperInstructions() });
         steps.delete(tid);
+        stopped.delete(tid);
         await setPhase(tid, "planning", { pending: null, steps: 0 });
       } else {
-        newThreadAt = Date.now();
+        const message = String(params?.agent?.id || "");
+        if (!message) return config;
+        if (openingMessages.size >= 64) openingMessages.delete(openingMessages.keys().next().value);
+        openingMessages.set(message, await ctx.orchestrator.prepare());
       }
       return { ...config, model: c.planner, ...(c.plannerEffort ? { reasoningEffort: c.plannerEffort } : {}) };
     });
 
-    // ---------- 建会话 / 恢复会话挂协议与工具；执行中插话要求先交回 ----------
     ctx.intercept("codex/request", (value, next) => {
-      const rewrite = orchRewriteRequest(value?.method, value?.params, { phaseOf: (tid) => phases.get(tid) ?? null, ...cfg() });
-      if (!rewrite) return next(value);
-      if (rewrite.phase) void setPhase(String(value.params.threadId), rewrite.phase);
-      return next({ ...value, params: rewrite.params });
+      const { method, params } = value;
+      const opening = method === "turn/start" && !params?.threadId;
+      const message = String(params?.clientUserMessageId || "");
+      const ticket = opening ? openingMessages.get(message) : undefined;
+      const rewrite = key => {
+        const request = key ? orchWithModel(params, ORCH_VIRTUAL_MODEL) : params;
+        const result = orchRewriteRequest(method, request, { ...cfg(), ticket: key, phaseOf: id => phases.get(id) });
+        if (!result) return next(value);
+        if (result.phase) void setPhase(String(params.threadId), result.phase).catch(report);
+        return next({ ...value, params: result.params });
+      };
+      if (opening && !ticket && orchModelOf(params) === ORCH_VIRTUAL_MODEL) {
+        return ctx.orchestrator.prepare().then(rewrite);
+      }
+      return rewrite(ticket);
     });
 
-    // ---------- 一轮结束后接力 ----------
-    ctx.on("agent/status", ({ sessionId, status }) => {
+    // 仅会话实际空闲后开始下一轮。工具通知往往早于宿主的 running 事件，不能凭通知直接发起一轮。
+    ctx.backend.on("handoff", ({ threadId, phase }) => {
+      if (threadId && phase && !disposed && !advancing.has(threadId)) phases.set(threadId, phase);
+    });
+    ctx.on("agent/status", ({ sessionId, status, turn }) => {
       const tid = String(sessionId || "");
-      if (!tid) return;
+      if (!tid || disposed) return;
       if (status === "running") {
+        if (turn) turns.set(tid, turn);
         running.add(tid);
-        if (newThreadAt && Date.now() - newThreadAt < 15_000 && !phases.has(tid)) {
-          newThreadAt = 0;
-          void setPhase(tid, "planning", { pending: null, steps: 0 });
-        }
+        stopped.delete(tid);
         return;
       }
+      if (turn && turns.has(tid) && turns.get(tid) !== turn) return;
+      turns.delete(tid);
       running.delete(tid);
-      void advance(tid);
-    });
-    ctx.backend.on("handoff", ({ threadId }) => {
-      const tid = String(threadId || "");
-      if (tid) phases.set(tid, phases.get(tid) === "planning" ? "handoff" : "handback");
-      void advance(tid);
+      if (status === "aborted") {
+        if (phases.has(tid) || receipts.has(tid)) stopped.add(tid);
+        return;
+      }
+      if (status === "idle") void advance(tid);
     });
 
     async function advance(tid) {
-      if (!tid || running.has(tid) || advancing.has(tid)) return;
+      const cancelled = () => disposed || running.has(tid) || stopped.has(tid);
+      if (cancelled() || advancing.has(tid)) return;
       advancing.add(tid);
+      let claim;
+      let started = false;
       try {
-        const state = await ctx.orchestrator.get(tid);
-        const pending = state?.pending;
-        if (!pending) return;
+        await ready;
+        await receipts.get(tid);
+        if (cancelled() || !phases.has(tid)) return;
+        claim = await ctx.orchestrator.claim(tid);
+        if (!claim || cancelled()) return;
+        const { pending, token } = claim;
         const c = cfg();
         const toExecutor = pending.kind === "exit";
-        steps.delete(tid);
-        await setPhase(tid, toExecutor ? "executing" : "planning", { pending: null, steps: 0 });
-        // 原版的隐藏系统消息：交棒 / 复核内容作为 developer 消息进历史，本轮输入只留一句标记。
-        await ctx.sessions.append(tid, {
-          role: "developer",
-          text: toExecutor ? orchHandoffMessage({ ...c, plan: pending.text }) : orchHandbackMessage({ ...c, report: pending.text }),
-        });
+        if (!pending.appended) {
+          await ctx.sessions.append(tid, {
+            role: "developer",
+            text: toExecutor ? orchHandoffMessage({ ...c, plan: pending.text }) : orchHandbackMessage({ ...c, report: pending.text }),
+          });
+          await ctx.orchestrator.appended(tid, token);
+        }
+        if (cancelled()) return;
         const effort = toExecutor ? c.executorEffort : c.plannerEffort;
-        await ctx.sessions.startTurn(tid, [orchText(toExecutor ? "Orchestrator · 执行计划" : "Orchestrator · 复核执行情况")], {
+        const turn = await ctx.sessions.startTurn(tid, [orchText(toExecutor ? "Orchestrator · 执行计划" : "Orchestrator · 复核执行情况")], {
           model: toExecutor ? c.executor : c.planner,
           ...(effort ? { effort } : {}),
         });
+        if (!turn?.id || ["failed", "interrupted", "cancelled"].includes(turn.status)) throw Error("宿主未确认下一轮已启动");
+        started = true;
+        steps.delete(tid);
+        phases.set(tid, toExecutor ? "executing" : "planning");
+        turns.set(tid, turn.id);
+        running.add(tid);
       } catch (error) {
-        ctx.toast(`Orchestrator 接力失败：${error?.message || error}`, { type: "error" });
+        report("接力失败，交接内容已保留。" + (error?.message || error));
       } finally {
+        if (claim) await ctx.orchestrator.finish(tid, claim.token, started).catch(report);
         advancing.delete(tid);
       }
     }
 
-    // ---------- 执行模型每 30 次调用复核一次 ----------
     ctx.on("session/event", (event, meta) => {
-      if (event?.type !== "tool/call") return;
       const tid = String(meta?.sessionId || "");
-      if (phases.get(tid) !== "executing") return;
+      if (!tid || disposed) return;
+      if (event?.type === "tool/result") {
+        const key = String(event.data?.output || "").match(/\[orch-receipt:([0-9a-f-]{36})\]/)?.[1];
+        if (!key) return;
+        // 旧宿主没有工具 threadId。一次性回执与宿主的事件绑定，忽略用户文字、错号及重放。
+        const task = ctx.orchestrator.confirm(tid, key).then(async result => {
+          if (result?.ok) phases.set(tid, (await ctx.orchestrator.get(tid)).phase);
+        }).catch(report).finally(() => {
+          if (receipts.get(tid) === task) receipts.delete(tid);
+        });
+        receipts.set(tid, task);
+        return;
+      }
+      if (event?.type !== "tool/call" || phases.get(tid) !== "executing") return;
       const count = (steps.get(tid) || 0) + 1;
       steps.set(tid, count);
       if (count % ORCH_REVIEW_EVERY !== 0) return;
-      void setPhase(tid, "review-due");
-      ctx.sessions.steer(tid, [orchText(orchReviewRequest({ ...cfg(), since: count }))])
-        .catch((error) => ctx.toast(`Orchestrator 复核提醒发送失败：${error?.message || error}`, { type: "warn" }));
+      void setPhase(tid, "review-due").then(() => ctx.sessions.steer(tid,
+        [orchText(orchReviewRequest({ ...cfg(), since: count }))], event.data?.turn)).catch(report);
     });
 
-    // 启动时取回后台记着的编排会话（页面刷新、热重载后接着认）。
-    void ctx.orchestrator.list().then((all) => {
-      for (const [tid, state] of Object.entries(all || {})) if (!phases.has(tid)) phases.set(tid, state?.phase || "planning");
-    }).catch(() => {});
+    ctx.effect(() => () => { disposed = true; });
   },
 });

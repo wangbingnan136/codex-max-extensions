@@ -73,7 +73,7 @@ test("建会话 / 新会话首条消息 / 恢复编排会话：打开 code_mode 
   assert.equal(engine.orchRewriteRequest("turn/start", { threadId: "t1", model: "orchestrator", input: [] }, env({ t1: "planning" })), null, "已有会话的一轮不改请求（模型由 agent/request 改）");
 });
 
-test("执行中用户插话：后面接原版 interruption_request，阶段转为待复核；其它阶段的插话不动", () => {
+test("执行中用户插话：追加复核提示，阶段转为待复核；其它阶段的插话不动", () => {
   const input = [{ type: "text", text: "顺便改一下 README", text_elements: [] }];
   const steer = engine.orchRewriteRequest("turn/steer", { threadId: "t1", input }, env({ t1: "executing" }));
   assert.equal(steer.phase, "review-due");
@@ -85,7 +85,7 @@ test("执行中用户插话：后面接原版 interruption_request，阶段转�
   assert.equal(engine.orchRewriteRequest("turn/steer", { threadId: "t2", input }, env()), null);
 });
 
-test("交棒与复核消息用原版模板", () => {
+test("交接与复核消息保留模型、任务内容和指令边界", () => {
   const handoff = engine.orchHandoffMessage({ ...cfg, plan: "1. fix\nRe-plan if: x" });
   assert.match(handoff, /^Plan mode is off: this turn runs on workbuddys\/cn:deepseek-v4\.1-flash\. Carry out the plan below now/);
   assert.match(handoff, /<plan>\n1\. fix\nRe-plan if: x\n<\/plan>/);
@@ -140,4 +140,159 @@ test("清单：两个交棒工具、只拦 apply_patch 的门禁钩子、后台�
   assert.deepEqual(manifest.hooks.PreToolUse.map((hook: any) => hook.matcher), ["^apply_patch$"]);
   assert.deepEqual(manifest.backend.provides, ["orchestrator"]);
   for (const key of ["planner", "executor"]) assert.ok(manifest.config[key].default, `${key} 有默认值`);
+});
+// 真实页面、后台、工具与钩子。只有宿主提供的会话写入和事件分发用内存替身。
+const pageSource = fs.readFileSync(new URL("../extensions/orchestrator/main.js", import.meta.url), "utf8");
+const exitTool = (await import("../extensions/orchestrator/tools/exit.mjs")).default;
+const enterTool = (await import("../extensions/orchestrator/tools/enter.mjs")).default;
+const gate = (await import("../extensions/orchestrator/hooks/gate.mjs")).default;
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function rig(t: any) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-page-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const on: any = {}, intercept: any = {}, signals: any = {}, notices: string[] = [];
+  const starts: any[] = [], appends: any[] = [], steers: any[] = [];
+  let api: any, definition: any, cleanup: any;
+  backend.default({
+    dataDir: dir,
+    provide: (_key: string, service: any) => { api = service; },
+    emit: (event: string, value: any) => signals[event]?.(value),
+  });
+  const service = () => new Proxy({}, { get: (_target, key) => async (...args: any[]) => api[key](...args) });
+  const sessions = {
+    async append(...args: any[]) { appends.push(args); },
+    async startTurn(...args: any[]) { starts.push(args); return { id: "next-" + starts.length }; },
+    async steer(...args: any[]) { steers.push(args); },
+  };
+  new Function("codexPlus", engineSource + "\n" + pageSource)({ extension: (d: any) => { definition = d; } });
+  definition.apply({
+    sessions, config: cfg, onConfigUpdate() {}, setInterval() {}, orchestrator: service(),
+    toast: (msg: string) => notices.push(msg), effect(fn: any) { cleanup = fn(); },
+    backend: { on: (event: string, fn: any) => { signals[event] = fn; } },
+    intercept: (name: string, fn: any) => { intercept[name] = fn; },
+    on: (name: string, fn: any) => { on[name] = fn; },
+  });
+  const status = (sessionId: string, status: string, turn?: string) => on["agent/status"]({ sessionId, status, turn });
+  const event = (sessionId: string, type: string, data: any) => on["session/event"]({ type, data }, { sessionId });
+  const select = (conversationId?: string, message = "m1", model = "orchestrator") =>
+    on["agent/request"]({ conversationId, agent: { id: conversationId || message } }, () => ({ model }));
+  const request = (method: string, params: any) => intercept["codex/request"]({ method, params }, (v: any) => v.params);
+  const open = async (message: string) => {
+    const config = await select(undefined, message);
+    const params = await request("turn/start", { clientUserMessageId: message, input: [], collaborationMode: { settings: config } });
+    assert.equal(params.model, cfg.planner);
+    assert.equal(params.collaborationMode.settings.model, cfg.planner);
+    assert.ok(params.config["mcp_servers.codex_plus_extensions.enabled"]);
+    const ticket = params.developerInstructions.match(/Opening ticket: ([a-f0-9-]{36})/)[1];
+    return ticket;
+  };
+  return { on, intercept, signals, api, service, sessions, starts, appends, steers, notices, event, status, select, request, open, dispose: () => cleanup() };
+}
+
+for (const legacy of [false, true]) {
+  test("首条消息按真实会话关联，规划、执行、复核均只发一次 · " + (legacy ? "旧宿主回执" : "宿主 threadId"), async t => {
+    const h = rig(t);
+    const ticket = await h.open("first");
+    const tid = "target";
+    h.status("ordinary", "running", "other");
+    h.status(tid, "running", "first");
+    assert.equal(h.api.get("ordinary"), null);
+    assert.equal(await gate({ session_id: "ordinary", tool_name: "apply_patch" }, { service: h.service }), null);
+    const context = { threadId: legacy ? null : tid, service: h.service };
+    const out = await exitTool({ plan: "run checks", ticket }, context);
+    assert.match(out, /orch-receipt/);
+    h.event(tid, "tool/result", { output: out });
+    await flush();
+    assert.equal(h.starts.length, 0);
+    assert.equal((await gate({ session_id: tid, tool_name: "apply_patch" }, context)).hookSpecificOutput.permissionDecision, "deny");
+    h.status(tid, "idle", "not-the-same-turn");
+    await flush();
+    assert.equal(h.starts.length, 0);
+    h.status(tid, "idle", "first");
+    h.status(tid, "idle", "first");
+    await flush();
+    assert.equal(h.api.get(tid).phase, "executing");
+    assert.equal(h.starts.length, 1);
+    assert.equal(h.starts[0][0], tid);
+    assert.equal(h.starts[0][2].model, cfg.executor);
+    assert.deepEqual(h.starts[0][1][0].text_elements, []);
+    assert.equal(await gate({ session_id: tid, tool_name: "apply_patch" }, context), null);
+    h.event("ordinary", "tool/result", { output: out });
+    h.status("ordinary", "idle", "other");
+    await flush();
+    assert.equal(h.api.get("ordinary"), null);
+    for (let i = 0; i < 30; i++) h.event(tid, "tool/call", { turn: "next-1" });
+    await flush();
+    assert.equal(h.steers.length, 1);
+    assert.equal(h.steers[0][2], "next-1");
+    const back = await enterTool({ reason: "review progress" }, context);
+    h.event(tid, "tool/result", { output: back });
+    h.status(tid, "idle", "next-1");
+    await flush();
+    assert.equal(h.starts.length, 2);
+    assert.equal(h.starts[1][2].model, cfg.planner);
+    assert.equal(h.api.get(tid).phase, "planning");
+    assert.equal(h.api.get(tid).pending, null);
+    assert.deepEqual(h.notices, []);
+  });
+}
+
+test("交接失败保留计划与已追加标记，下次确认空闲时只重试启动", async t => {
+  const h = rig(t);
+  await h.select("mine");
+  h.status("mine", "running");
+  await exitTool({ plan: "check me" }, { threadId: "mine", service: h.service });
+  const start = h.sessions.startTurn;
+  h.sessions.startTurn = async () => { throw Error("offline"); };
+  h.status("mine", "idle");
+  await flush();
+  assert.equal(h.api.get("mine").pending.text, "check me");
+  assert.equal(h.api.get("mine").phase, "handoff");
+  assert.match(h.notices.at(-1)!, /offline/);
+  h.sessions.startTurn = start;
+  h.status("mine", "idle");
+  await flush();
+  assert.equal(h.appends.length, 2, "协议和计划各一次");
+  assert.equal(h.starts.length, 1);
+  assert.equal(h.api.get("mine").pending, null);
+});
+
+test("中止、停用、无效票据和普通请求都不能启动下一轮", async t => {
+  const h = rig(t);
+  const ticket = await h.open("aa");
+  assert.equal(h.api.handoff({ threadId: "wrong", ticket: "invalid", kind: "exit", text: "test" }).ok, false);
+  assert.equal(h.api.handoff({ threadId: "mine", ticket, kind: "exit", text: "test" }).ok, true);
+  assert.equal(h.api.handoff({ threadId: "wrong", ticket, kind: "exit", text: "test" }).ok, false);
+  const original = { clientUserMessageId: "bb", model: cfg.planner, input: [] };
+  assert.equal(h.request("turn/start", original), original);
+  h.status("mine", "aborted");
+  h.status("mine", "idle");
+  await flush();
+  assert.equal(h.starts.length, 0);
+  h.status("mine", "running");
+  h.status("mine", "idle");
+  h.dispose();
+  await flush();
+  assert.equal(h.starts.length, 0);
+});
+
+test("多窗口只能领取一次，释放失败交接时保留原计划", async t => {
+  const h = rig(t);
+  await h.select("mine");
+  await exitTool({ plan: "p" }, { threadId: "mine", service: h.service });
+  const first = h.api.claim("mine");
+  assert.equal(h.api.claim("mine"), null);
+  assert.equal(h.api.finish("mine", "wrong token", true), false);
+  assert.equal(h.api.finish("mine", first.token, false), true);
+  assert.equal(h.api.claim("mine").pending.text, "p");
+});
+
+test("损坏的编排账本保持原样", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-bad-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "threads.json");
+  fs.writeFileSync(file, "{broken");
+  assert.throws(() => backend.createStore(file));
+  assert.equal(fs.readFileSync(file, "utf8"), "{broken");
 });
