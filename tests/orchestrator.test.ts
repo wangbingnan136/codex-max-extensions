@@ -40,6 +40,9 @@ test("React Query 缓存的几种形状都能补，没变时返回同一个对�
   assert.equal(patched.data.length, 2);
   assert.equal(patched.nextCursor, null);
   assert.equal(engine.orchPatchModelQueryData(patched, cfg), patched);
+  assert.deepEqual(engine.orchPatchModelQueryData(patched, null), wrapped);
+  const unrelated = [{ id: "orchestrator", displayName: "Unrelated model" }];
+  assert.equal(engine.orchPatchModelQueryData(unrelated, null), unrelated);
   assert.equal(engine.orchPatchModelQueryData({ models: list }, cfg).models.length, 2);
   const other = { pages: [] };
   assert.equal(engine.orchPatchModelQueryData(other, cfg), other);
@@ -222,6 +225,8 @@ for (const legacy of [false, true]) {
     h.status("ordinary", "idle", "other");
     await flush();
     assert.equal(h.api.get("ordinary"), null);
+    h.signals.handoff({ threadId: tid, phase: "handoff" });
+    await flush();
     for (let i = 0; i < 30; i++) h.event(tid, "tool/call", { turn: "next-1" });
     await flush();
     assert.equal(h.steers.length, 1);

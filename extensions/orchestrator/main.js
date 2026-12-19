@@ -58,18 +58,21 @@ codexPlus.extension({
       } });
     });
     // 新版 Codex 的模型列表请求不一定经过 exchange：直接补 React Query 缓存。
-    ctx.setInterval(() => {
+    let lastClient;
+    const syncPicker = config => {
       try {
-        const client = ctx.native?.findQueryClient?.();
+        const client = config ? ctx.native?.findQueryClient?.() : lastClient;
+        if (client) lastClient = client;
         for (const query of client?.getQueryCache?.()?.getAll?.() || []) {
           const key = query.queryKey;
           if (!Array.isArray(key) || !key.some((part) => typeof part === "string" && ORCH_MODEL_QUERY_KEY.test(part))) continue;
           const data = query.state?.data;
-          const patched = orchPatchModelQueryData(data, cfg());
+          const patched = orchPatchModelQueryData(data, config);
           if (patched !== data) client.setQueryData(key, patched);
         }
       } catch {}
-    }, 1500);
+    };
+    ctx.setInterval(() => syncPicker(cfg()), 1500);
 
     ctx.on("agent/request", async (params, next) => {
       const config = await next();
@@ -122,8 +125,15 @@ codexPlus.extension({
     });
 
     // 仅会话实际空闲后开始下一轮。工具通知往往早于宿主的 running 事件，不能凭通知直接发起一轮。
-    ctx.backend.on("handoff", ({ threadId, phase }) => {
-      if (threadId && phase && !disposed && !advancing.has(threadId)) phases.set(threadId, phase);
+    ctx.backend.on("handoff", ({ threadId }) => {
+      if (!threadId || disposed || advancing.has(threadId)) return;
+      // 后台事件可能晚于实际开轮。读取最新状态，不能让旧通知把执行阶段改回交接中。
+      const task = ctx.orchestrator.get(threadId).then(state => {
+        if (state && !disposed) phases.set(threadId, state.phase);
+      }).catch(report).finally(() => {
+        if (receipts.get(threadId) === task) receipts.delete(threadId);
+      });
+      receipts.set(threadId, task);
     });
     ctx.on("agent/status", ({ sessionId, status, turn }) => {
       const tid = String(sessionId || "");
@@ -209,6 +219,10 @@ codexPlus.extension({
         [orchText(orchReviewRequest({ ...cfg(), since: count }))], event.data?.turn)).catch(report);
     });
 
-    ctx.effect(() => () => { disposed = true; });
+    ctx.effect(() => () => {
+      disposed = true;
+      syncPicker(null);
+      lastClient = null;
+    });
   },
 });

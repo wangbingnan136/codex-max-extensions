@@ -62,6 +62,7 @@ function orchWithModelList(list, { planner, executor }) {
     id: ORCH_VIRTUAL_MODEL,
     model: ORCH_VIRTUAL_MODEL,
     displayName: "Orchestrator",
+    codexMaxOrchestrator: true,
     description: `${planner || "?"} plans · ${executor || "?"} executes`,
     isDefault: false,
     hidden: false,
@@ -73,10 +74,15 @@ function orchWithModelList(list, { planner, executor }) {
 
 /** React Query 里模型列表的几种形状：数组、{ data }、{ models }。没变时返回同一个对象。 */
 function orchPatchModelQueryData(data, cfg) {
-  if (Array.isArray(data)) return orchWithModelList(data, cfg);
+  const patch = list => {
+    if (cfg) return orchWithModelList(list, cfg);
+    const own = item => item?.id === ORCH_VIRTUAL_MODEL && item.codexMaxOrchestrator === true;
+    return list.some(own) ? list.filter(item => !own(item)) : list;
+  };
+  if (Array.isArray(data)) return patch(data);
   for (const key of ["data", "models"]) {
     if (Array.isArray(data?.[key])) {
-      const next = orchWithModelList(data[key], cfg);
+      const next = patch(data[key]);
       return next === data[key] ? data : { ...data, [key]: next };
     }
   }
@@ -95,7 +101,7 @@ function orchWithInstructions(params, ticket) {
  * 发往 app-server 的请求怎么改（每轮用哪个模型由 agent/request 负责）。
  * env: { phaseOf(threadId) -> phase|null, planner, executor }。返回 { params, phase? } 或 null（原样发出）。
  * - 建会话 / 恢复会话（含新会话的首条消息，它带着建会话字段、没有 threadId）：按会话打开 code_mode 与交棒工具，挂上协议。
- * - 执行中用户插话：在插话后面接原版 interruption_request，要求执行模型先交回。
+ * - 执行中用户插话时要求执行模型先交回。
  */
 function orchRewriteRequest(method, params, env) {
   const tid = String(params?.threadId || "");
