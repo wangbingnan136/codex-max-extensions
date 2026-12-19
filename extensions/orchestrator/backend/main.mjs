@@ -3,6 +3,7 @@
 //
 // 阶段：planning（A 在规划）→ handoff（A 已交棒，等这一轮结束）→ executing（B 在执行）
 //       → handback（B 已交回，等这一轮结束）→ planning；review-due 是 B 被要求交回、尚未交回。
+import { readModels } from "./models.mjs";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -71,23 +72,23 @@ export function createStore(file) {
     get, set,
     list: () => ({ ...threads }),
     drop: id => save(id, null),
-    handoff({ threadId, kind, text }) {
+    handoff({ threadId, kind, text, sourceTurn }) {
       const current = get(threadId);
       if (!current) return { ok: false, reason: "This conversation is not registered for Orchestrator." };
       if (!String(text ?? "").trim()) return { ok: false, reason: "The hand-off cannot be empty." };
       const step = handoffTransition(current.phase, kind);
       if (step.error) return { ok: false, reason: step.error };
-      set(threadId, { phase: step.phase, pending: { kind, text: String(text) } });
+      set(threadId, { phase: step.phase, pending: { kind, text: String(text), ...(sourceTurn ? { sourceTurn } : {}) } });
       return { ok: true };
     },
   };
 }
 
-export default ({ dataDir, provide, emit }) => {
+export default ({ dataDir, provide, emit, codexHome }) => {
   const store = createStore(path.join(dataDir, "threads.json"));
   // 新对话在选模型时没有会话 ID。仅接受本次发送获得的一次性凭据，不能用最近活跃的会话代替。
   const openings = new Map();
-  const receipts = new Map();
+  const legacy = new Map();
   const claims = new Map();
   function issue(map, value) {
     for (const [key, item] of map) if (item.until < Date.now()) map.delete(key);
@@ -96,14 +97,14 @@ export default ({ dataDir, provide, emit }) => {
     map.set(key, { until: Date.now() + 3600000, value });
     return key;
   }
-  function handoff({ threadId, kind, text, ticket }) {
+  function handoff({ threadId, kind, text, ticket, sourceTurn }) {
     if (!threadId || !String(text ?? "").trim()) return { ok: false, reason: "Missing session or content." };
     const opening = kind === "exit" && openings.get(ticket)?.until > Date.now();
     if (!store.get(threadId) && opening) store.set(threadId, { phase: "planning" });
-    const result = store.handoff({ threadId, kind, text });
+    const result = store.handoff({ threadId, kind, text, sourceTurn });
     if (result.ok) {
       if (opening) openings.delete(ticket);
-      emit("handoff", { threadId, phase: store.get(threadId).phase });
+      emit("handoff", { threadId, sourceTurn });
     }
     return result;
   }
@@ -119,24 +120,32 @@ export default ({ dataDir, provide, emit }) => {
     prepare: () => issue(openings, true),
     handoff(args) {
       if (!String(args?.text || "").trim()) return { ok: false, reason: "Missing hand-off content." };
-      if (args?.threadId) {
-        const result = handoff(args);
-        if (!result.ok) return result;
-        return { ...result, receipt: issue(receipts, { confirmed: args.threadId }) };
-      }
-      // 旧宿主的工具没有 threadId。等待该次工具结果出现在宿主会话事件中，再用事件的真实会话 ID 确认。
-      return { ok: true, receipt: issue(receipts, args) };
+      if (args.threadId) return handoff(args);
+      // 老宿主缺少 threadId。只在真实工具结果与同一调用的入参匹配后认领，编号不进入模型输出。
+      issue(legacy, args);
+      return { ok: true };
     },
-    confirm(id, key) {
-      const receipt = receipts.get(key);
-      receipts.delete(key);
-      if (!receipt || receipt.until <= Date.now()) return { ok: false };
-      if (receipt.value.confirmed) return { ok: receipt.value.confirmed === id };
-      return handoff({ ...receipt.value, threadId: id });
+    confirm(id, kind, input, sourceTurn) {
+      if (!id || typeof input !== "string" || !input) return { ok: false };
+      const matches = [...legacy].filter(([, { value, until }]) => {
+        if (until <= Date.now() || value.kind !== kind) return false;
+        if (value.ticket) return input.includes(value.ticket);
+        if (!store.get(id)) return false;
+        // 匹配完整参数，避免把短词（如 ok）误认成另一份报告的一部分。
+        const key = kind === "exit" ? "plan" : "reason";
+        try { return JSON.parse(input)?.[key] === value.text; } catch {}
+        return input.includes(JSON.stringify(value.text)) ||
+          (!/['\\\n\r]/.test(value.text) && input.includes("'" + value.text + "'"));
+      });
+      if (matches.length !== 1) return { ok: false };
+      const [key, entry] = matches[0];
+      const result = handoff({ ...entry.value, threadId: id, sourceTurn });
+      if (result.ok) legacy.delete(key);
+      return result;
     },
-    claim(id) {
+    claim(id, completedTurn) {
       const pending = store.get(id)?.pending;
-      if (!pending || claims.has(id)) return null;
+      if (!pending || claims.has(id) || (pending.sourceTurn && pending.sourceTurn !== completedTurn)) return null;
       const token = randomUUID();
       claims.set(id, token);
       return { pending, token };
@@ -158,5 +167,5 @@ export default ({ dataDir, provide, emit }) => {
       }
     },
   });
-  return {};
+  return { models: () => readModels(codexHome) };
 };

@@ -1,10 +1,11 @@
 {
   "id": "orchestrator",
   "name": "Orchestrator 双模型编排",
-  "version": "0.1.0",
-  "description": "在模型列表中选择 Orchestrator，让两个模型在同一对话中分工规划与执行。每 30 次工具调用或用户插话时提示复核。需要配置可用的模型，并启用交接工具。旧宿主通过会话工具回执确认交接。",
+  "version": "0.1.3",
+  "description": "在模型列表中选择 Orchestrator，让两个模型在同一对话中分工规划与执行。每 30 次工具调用或用户插话时提示复核。设置页自动列出可用模型和各自支持的思考强度。",
   "engines": { "codexpp": 1 },
-  "renderer": ["engine.js", "main.js"],
+  "renderer": ["engine.js", "settings.js", "main.js"],
+  "settings": { "page": "settings.html" },
   "backend": { "script": "backend/main.mjs", "provides": ["orchestrator"] },
   "permissions": { "native": true },
   "tools": [
@@ -30,20 +31,20 @@
     "planner": {
       "type": "string",
       "title": { "zh": "规划模型（A）", "en": "Planner (A)" },
-      "description": { "zh": "只读调查、写计划、复核。填 Codex 模型下拉框里的完整模型 id", "en": "Investigates read-only, plans and reviews. Full model id as in Codex's picker" },
+      "description": { "zh": "只读调查、写计划、复核。从当前模型目录选择", "en": "Investigates read-only, plans and reviews. Choose from the current model catalog" },
       "default": "openai/gpt-6.3-astra"
     },
     "plannerEffort": {
       "type": "string",
       "title": { "zh": "规划模型思考强度", "en": "Planner effort" },
-      "description": { "zh": "如 low / medium / high / xhigh；留空用模型默认", "en": "e.g. low / medium / high / xhigh; empty uses the model default" },
+      "description": { "zh": "选择模型支持的档位，或使用模型默认", "en": "Select a supported effort or the model default" },
       "default": "high"
     },
     "executor": {
       "type": "string",
       "title": { "zh": "执行模型（B）", "en": "Executor (B)" },
-      "description": { "zh": "按计划改代码、跑验证。填 Codex 模型下拉框里的完整模型 id", "en": "Edits and verifies by the plan. Full model id as in Codex's picker" },
-      "default": "workbuddys/cn:deepseek-v4.1-flash"
+      "description": { "zh": "按计划改代码、跑验证。从当前模型目录选择", "en": "Edits and verifies by the plan. Choose from the current model catalog" },
+      "default": "group/deepseekv4.1-flash"
     },
     "executorEffort": {
       "type": "string",
