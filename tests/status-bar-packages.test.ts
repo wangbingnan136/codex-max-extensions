@@ -81,9 +81,9 @@ function harness(dir: string, files: string[], exportNames: string[], callImpl: 
     currentSessionId: () => "thread-current-1",
   };
   const scope = new Function(
-    "codexPlus", "document", "window", "navigator", "MutationObserver", "clearTimeout", "Element",
+    "codexPlus", "document", "window", "navigator", "MutationObserver", "clearTimeout", "Element", "requestAnimationFrame", "cancelAnimationFrame",
     `${packageSource(dir, files)}\nreturn { ${exportNames.join(", ")} };`,
-  )(codexPlus, env.document, env.window, { language: "zh-CN" }, env.FakeMutationObserver, env.clear, class {});
+  )(codexPlus, env.document, env.window, { language: "zh-CN" }, env.FakeMutationObserver, env.clear, class {}, env.window.setTimeout, env.clear);
   const dispose = () => disposers.splice(0).reverse().forEach((fn) => fn());
   return { ...env, calls, slots, services, listeners, scans, scope, dispose };
 }
@@ -171,4 +171,13 @@ test("用量状态栏包不申请代理日志权限，后台和页面均不读�
   assert.deepEqual(manifest.permissions.routes, ["/thread-usage-live", "/thread-usage-history", "/diagnostics/log"]);
   const source = packageSource("usage-statusline", [...manifest.renderer, manifest.backend.script]);
   assert.doesNotMatch(source, /request-log|magpie|usage\.jsonl|\bfetch\s*\(/i);
+});
+
+test("状态栏连续扫描只排一帧，停用后不再读取布局", () => {
+  const h = harness("usage-statusline", ["statusline.js", "main.js"], [], async () => ({}));
+  const before = h.timers.size;
+  for (let i = 0; i < 12; i++) h.scans[0]();
+  assert.equal(h.timers.size, before + 1);
+  h.dispose();
+  assert.equal(h.timers.size, 0);
 });

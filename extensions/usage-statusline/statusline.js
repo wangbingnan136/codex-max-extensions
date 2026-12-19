@@ -87,6 +87,7 @@
     popoverConfigOpen: false,
     popoverParts: null,
     compacting: false,
+    placementQueued: false,
   };
 
   /**
@@ -100,6 +101,14 @@
     } else {
       node.textContent = text;
     }
+  }
+
+  /**
+   * 量输入框可见性会读布局：在定时器、观察器或请求回调里直接量，流式输出时每次都强制整页重排。
+   * 排到下一帧绘制前再量，和浏览器本来就要做的排版合并。
+   */
+  function codexPlusUsageOnFrame(fn) {
+    return typeof requestAnimationFrame === "function" ? requestAnimationFrame(fn) : setTimeout(fn, 16);
   }
 
   function codexPlusUsageVisible(node) {
@@ -1765,7 +1774,7 @@
   function codexPlusUsageSchedule(delay) {
     if (!codexPlusUsageState.running) return;
     clearTimeout(codexPlusUsageState.timer);
-    codexPlusUsageState.timer = window.setTimeout(codexPlusUsageTick, delay);
+    codexPlusUsageState.timer = window.setTimeout(() => codexPlusUsageOnFrame(codexPlusUsageTick), delay);
   }
 
   /** 开关就是拓展本身：拓展启用（装上）时显示，停用 / 卸下时撤掉。 */
@@ -1853,9 +1862,14 @@
           node.nodeType === 1 && !node.matches?.("[data-codex-plus-ext]")
           && (node.matches?.(selector) || node.querySelector?.(selector)));
       });
-      if (!relevant) return;
-      const placement = codexPlusUsageSyncPlacement();
-      if (placement?.changed) codexPlusUsageSchedule(0);
+      if (!relevant || codexPlusUsageState.placementQueued) return;
+      codexPlusUsageState.placementQueued = true;
+      codexPlusUsageOnFrame(() => {
+        codexPlusUsageState.placementQueued = false;
+        if (!codexPlusUsageState.running) return;
+        const placement = codexPlusUsageSyncPlacement();
+        if (placement?.changed) codexPlusUsageSchedule(0);
+      });
     });
     codexPlusUsageState.observer.observe(document.body, {
       subtree: true,
@@ -1936,6 +1950,8 @@
     }
     if (!codexPlusUsageState.running) return;
     codexPlusUsageRemember(threadId, update);
+    await new Promise((resolve) => codexPlusUsageOnFrame(resolve));
+    if (!codexPlusUsageState.running) return;
     const current = codexPlusUsageSyncPlacement();
     if (!current || current.threadId !== threadId) {
       codexPlusUsageSchedule(current ? 0 : codexPlusUsageIdleIntervalMs);

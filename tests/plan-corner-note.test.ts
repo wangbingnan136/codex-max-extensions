@@ -474,7 +474,7 @@ function attachComposer(doc: any, sessionId: string, placement = "thread") {
 
 test("manifest declares plan-corner-note cleanly with zero host privileges", () => {
   assert.equal(manifest.id, "plan-corner-note");
-  assert.equal(manifest.version, "1.1.3");
+  assert.equal(manifest.version, "1.1.4");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.renderer, ["main.js"]);
   assert.deepEqual(manifest.permissions?.routes || [], []);
@@ -911,4 +911,29 @@ test("supports dragging the note to a clamped custom position, remembers it, and
   assert.equal(fixtures.summaryStack!.querySelectorAll(`[${core.CARD_ATTR}="true"]`).length, 1);
 
   host.disposeAll();
+});
+
+test("计划心跳与同一帧的其它同步请求合并，隐藏后不再排队", () => {
+  const { doc, win } = createFakeDom();
+  const host = createFakeHost(doc, { sessionId: "sess-a" });
+  attachNativePlanFixtures(doc, { sessionId: "sess-a", plan: [{ step: "准备", status: "in_progress" }] });
+  let heartbeat: (() => void) | undefined;
+  const controller = loadExtension({ doc, win }).createPlanCornerController({
+    ...host.ctx,
+    setInterval(fn: () => void, ms: number) { if (ms === 600) heartbeat = fn; return () => {}; },
+  }, { document: doc, window: win });
+  controller.syncNow();
+  assert.ok(heartbeat);
+  const queue: (() => void)[] = [];
+  win.requestAnimationFrame = (fn) => queue.push(fn);
+  heartbeat();
+  assert.equal(queue.length, 1);
+  heartbeat();
+  controller.scheduleSync();
+  assert.equal(queue.length, 1);
+  queue.shift()!();
+  doc.hidden = true;
+  heartbeat();
+  assert.equal(queue.length, 0);
+  controller.dispose();
 });

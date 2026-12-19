@@ -734,16 +734,17 @@ codexPlus.extension((ctx) => {
     codexPlusReplySuggestionsInstallStyle();
     syncObserver();
     codexPlusReplySuggestionsHideMarkers();
+    // 刷新要量气泡可见性（读布局）：扫描与兜底定时器都排到下一帧绘制前，避免流式输出时反复强制重排。
     const disposeScan = ctx.onScan(() => {
       syncObserver();
       codexPlusReplySuggestionsHideMarkers();
-      refresh();
+      scheduleRefresh();
     }, { phase: "light" });
     // 兜底定时检查：扫描被节流或容器切换时补绑观察器、补藏标记并刷新建议。
     ctx.setInterval(() => {
       syncObserver();
       codexPlusReplySuggestionsHideMarkers();
-      refresh();
+      scheduleRefresh();
     }, 1000);
     return () => {
       disposeScan?.();

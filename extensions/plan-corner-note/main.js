@@ -1296,8 +1296,9 @@ function createPlanCornerController(ctx, env = {}) {
 
   const syncHeartbeat = (active) => {
     if (active && !heartbeatDispose && !disposed && typeof ctx.setInterval === "function") {
+      // 同步要量原生进度条可见性（读布局）：心跳排到下一帧绘制前，避免流式输出时每 600ms 强制整页重排。
       heartbeatDispose = ctx.setInterval(() => {
-        if (!doc.hidden) syncNow();
+        if (!doc.hidden) scheduleSync();
       }, 600);
     } else if (!active && heartbeatDispose) {
       heartbeatDispose();
