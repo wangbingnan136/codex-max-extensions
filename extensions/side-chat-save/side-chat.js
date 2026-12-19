@@ -67,37 +67,22 @@ vertical-align: -1px;
 animation: codex-plus-side-chat-save-spin .8s linear infinite;
 }
 @keyframes codex-plus-side-chat-save-spin { to { transform: rotate(360deg); } }
-/* 侧边对话父子口袋卡片：不搬动 Codex React 节点，在父行宿主容器内叠加折叠箭头与子对话列表，配色随当前主题变量自适应。 */
-:root {
---codex-side-pocket-radius: var(--codex-plus-control-radius, 10px);
---codex-side-pocket-border: color-mix(in srgb, var(--codex-plus-border) 84%, var(--codex-plus-text) 16%);
---codex-side-pocket-active-border: color-mix(in srgb, var(--codex-plus-switch-on) 52%, var(--codex-plus-border));
---codex-side-pocket-divider: color-mix(in srgb, var(--codex-plus-border) 78%, transparent);
---codex-side-pocket-head-bg: color-mix(in srgb, var(--codex-plus-text) 5%, var(--codex-plus-bg-elevated));
---codex-side-pocket-head-active-bg: color-mix(in srgb, var(--codex-plus-switch-on) 12%, var(--codex-plus-bg-elevated));
---codex-side-pocket-body-bg: color-mix(in srgb, var(--codex-plus-bg-elevated) 72%, var(--codex-plus-bg-secondary));
---codex-side-pocket-child-hover: var(--codex-plus-bg-hover);
---codex-side-pocket-child-selected: color-mix(in srgb, var(--codex-plus-switch-on) 13%, transparent);
-}
+/* 保留原生主对话行的选中、悬停和间距，只为折叠按钮留出位置。 */
 [data-codex-side-chat-parent="true"] {
 position: relative !important;
-padding-left: 18px !important;
+padding-inline-start: 18px !important;
 box-sizing: border-box;
-}
-[data-codex-side-chat-parent="true"][data-codex-side-chat-folded="false"] {
-margin-top: 3px;
-margin-bottom: 3px;
 }
 .codex-side-chat-fold-btn {
 position: absolute;
-left: 0;
-top: 6px;
+inset-inline-start: -1px;
+top: 5px;
 z-index: 6;
-width: 18px;
-height: 18px;
+width: 20px;
+height: 20px;
 padding: 0;
 border: 0;
-border-radius: 5px;
+border-radius: 6px;
 background: transparent;
 color: var(--codex-plus-text-tertiary);
 display: inline-flex;
@@ -105,101 +90,89 @@ align-items: center;
 justify-content: center;
 cursor: pointer;
 pointer-events: auto;
-opacity: .68;
-transition: opacity .14s ease, background-color .14s ease, color .14s ease;
 -webkit-app-region: no-drag;
-}
-[data-codex-side-chat-parent="true"]:hover .codex-side-chat-fold-btn,
-.codex-side-chat-fold-btn[data-folded="true"] {
-opacity: .92;
 }
 .codex-side-chat-fold-btn:hover,
 .codex-side-chat-fold-btn:focus-visible {
-opacity: 1 !important;
 color: var(--codex-plus-text);
 background: var(--codex-plus-bg-hover);
-outline: none;
 }
 .codex-side-chat-fold-chev {
 width: 12px;
 height: 12px;
 flex-shrink: 0;
-transition: transform .15s cubic-bezier(.22, 1, .36, 1);
 }
 .codex-side-chat-fold-btn[data-folded="true"] .codex-side-chat-fold-chev {
 transform: rotate(-90deg);
 }
-[data-codex-side-chat-parent="true"][data-codex-side-chat-folded="false"] > [data-app-action-sidebar-thread-id] {
-border: 1px solid var(--codex-side-pocket-border) !important;
-border-bottom: 1px solid var(--codex-side-pocket-divider) !important;
-border-radius: var(--codex-side-pocket-radius) var(--codex-side-pocket-radius) 0 0 !important;
-background-color: var(--codex-side-pocket-head-bg) !important;
-box-sizing: border-box !important;
-}
-[data-codex-side-chat-parent="true"][data-codex-side-chat-folded="false"][data-codex-side-chat-active="true"] > [data-app-action-sidebar-thread-id] {
-border-color: var(--codex-side-pocket-active-border) !important;
-border-bottom-color: var(--codex-side-pocket-divider) !important;
-}
-[data-codex-side-chat-parent="true"][data-codex-side-chat-folded="false"] > [data-app-action-sidebar-thread-id]:is([data-app-action-sidebar-thread-selected="true"], [aria-current="page"]) {
-background-color: var(--codex-side-pocket-head-active-bg) !important;
-border-color: var(--codex-side-pocket-active-border) !important;
-border-bottom-color: var(--codex-side-pocket-divider) !important;
+@media (prefers-reduced-motion: no-preference) {
+.codex-side-chat-fold-chev { transition: transform .14s ease; }
 }
 .codex-side-chat-pocket {
+--side-chat-guide: color-mix(in srgb, var(--codex-plus-text-secondary) 28%, transparent);
 display: flex;
 flex-direction: column;
-border: 1px solid var(--codex-side-pocket-border);
-border-top: 0;
-border-radius: 0 0 var(--codex-side-pocket-radius) var(--codex-side-pocket-radius);
-background-color: var(--codex-side-pocket-body-bg);
-overflow: hidden;
-box-sizing: border-box;
+order: 1;
+min-width: 0;
+margin-inline-start: 19px;
+margin-block-end: 2px;
 pointer-events: auto;
-}
-[data-codex-side-chat-parent="true"][data-codex-side-chat-active="true"] > .codex-side-chat-pocket {
-border-color: var(--codex-side-pocket-active-border);
 }
 [data-codex-side-chat-parent="true"][data-codex-side-chat-folded="true"] > .codex-side-chat-pocket {
 display: none !important;
 }
 .codex-side-chat-child-row {
+position: relative;
 display: flex;
 align-items: center;
 gap: 6px;
 min-height: 28px;
-padding: 3px 8px 3px 16px;
-border: 0;
-background: transparent;
+padding: 3px 8px;
+border-radius: 7px;
 color: var(--codex-plus-text-secondary);
 font: inherit;
-font-size: 12.5px;
+font-size: 13px;
 line-height: 18px;
 cursor: pointer;
 user-select: none;
 box-sizing: border-box;
-transition: background-color .12s ease, color .12s ease;
 -webkit-app-region: no-drag;
 }
-.codex-side-chat-child-row + .codex-side-chat-child-row {
-border-top: 1px solid color-mix(in srgb, var(--codex-side-pocket-divider) 55%, transparent);
+/* 一条细线串起同级侧聊，最后一行在文字中线处收尾。 */
+.codex-side-chat-child-row::before,
+.codex-side-chat-child-row:not(:last-child)::after {
+content: "";
+position: absolute;
+inset-inline-start: -10px;
+border-inline-start: 1px solid var(--side-chat-guide);
+pointer-events: none;
+box-sizing: border-box;
+}
+.codex-side-chat-child-row::before {
+top: 0;
+height: 50%;
+width: 10px;
+border-bottom: 1px solid var(--side-chat-guide);
+border-end-start-radius: 5px;
+}
+.codex-side-chat-child-row:not(:last-child)::after {
+top: calc(50% - 5px);
+bottom: 0;
 }
 .codex-side-chat-child-row:hover,
-.codex-side-chat-child-row:focus-visible {
-background-color: var(--codex-side-pocket-child-hover);
+.codex-side-chat-child-row:focus-within {
+background: var(--codex-plus-bg-hover);
 color: var(--codex-plus-text);
-outline: none;
 }
 .codex-side-chat-child-row[data-selected="true"] {
-background-color: var(--codex-side-pocket-child-selected);
+background: color-mix(in srgb, var(--codex-plus-text) 8%, transparent);
 color: var(--codex-plus-text);
 font-weight: 500;
 }
-.codex-side-chat-child-arrow {
-flex: 0 0 auto;
-color: var(--codex-plus-text-tertiary);
-font-size: 12px;
-line-height: 1;
-margin-top: -1px;
+.codex-side-chat-child-row:focus-visible,
+.codex-side-chat-fold-btn:focus-visible {
+outline: 1px solid var(--codex-plus-switch-on);
+outline-offset: -1px;
 }
 .codex-side-chat-child-title {
 flex: 1 1 auto;
@@ -211,7 +184,7 @@ text-align: left;
 }
 .codex-side-chat-child-meta {
 flex: 0 0 auto;
-font-size: 11.5px;
+font-size: 12px;
 color: var(--codex-plus-text-tertiary);
 font-variant-numeric: tabular-nums;
 margin-inline-start: 4px;
@@ -356,6 +329,7 @@ display: block;
   function applySideChatTreeSnapshot(data) {
     if (!data || typeof data !== "object") return;
     const tree = sideChatSaveState.tree;
+    if (Array.isArray(data.nativeParents)) tree.nativeParents = new Set(data.nativeParents.map(sideChatUuid).filter(Boolean));
     if (data.links && typeof data.links === "object" && !Array.isArray(data.links)) {
       const nextLinks = new Map();
       for (const [childId, raw] of Object.entries(data.links)) {
@@ -462,6 +436,7 @@ display: block;
     if (!sideChatSaveEnabled()) return;
     const threadId = String(params?.threadId || params?.conversationId || "").trim();
     if (!threadId) return;
+    if (discoverNativeSideChats(sideChatQueries(), threadId)) return;
     const entry = sideChatSaveState.entries.get(threadId);
     const hasTab = sideChatTabs().some(tab => tab.getAttribute("data-tab-id") === `sidechat:${threadId}`);
     if (!entry?.isSideChat && !hasTab) return;
@@ -481,7 +456,17 @@ display: block;
       }
       return result;
     }
-    if (!sideChatSaveEnabled() || method !== "thread/fork" || params?.ephemeral !== true) return send();
+    if (!sideChatSaveEnabled() || method !== "thread/fork") return send();
+    if (params?.ephemeral !== true) {
+      const result = await send();
+      const thread = result?.thread;
+      const id = sideChatUuid(thread?.id), parent = sideChatUuid(thread?.attachedToThreadId);
+      if (params?.attachToSource === true && thread?.ephemeral === false && id && parent && id !== parent
+        && parent === sideChatUuid(params.threadId) && sideChatSaveEnabled()) {
+        nativeSideChatOwners.set(id, parent);
+      }
+      return result;
+    }
     let source, error;
     try {
       source = await sideChatSource(params.threadId, {
@@ -551,16 +536,106 @@ display: block;
     return turns.map(({ turnId, status, error, items }) => ({ turnId, status, error, items }));
   }
 
-  function sideChatRecentMetaFromQueryCache() {
+  function sideChatQueries() {
     if (typeof findCodexQueryClient !== "function") return [];
     try {
-      const qc = findCodexQueryClient();
-      const queries = qc?.getQueryCache?.()?.getAll?.() || [];
-      const metaQuery = queries.find(query => Array.isArray(query?.queryKey) && query.queryKey[0] === "recent-conversations-meta");
-      return Array.isArray(metaQuery?.state?.data) ? metaQuery.state.data : [];
+      return findCodexQueryClient()?.getQueryCache?.()?.getAll?.() || [];
     } catch {
       return [];
     }
+  }
+
+  function sideChatRecentMetaFromQueryCache(queries = sideChatQueries()) {
+    const metaQuery = queries.find(query => query?.queryKey?.[0] === "recent-conversations-meta");
+    return Array.isArray(metaQuery?.state?.data) ? metaQuery.state.data : [];
+  }
+
+  // 新版 Codex 自己保存附属会话。缓存只用来发现父会话，再从本机目录核对归属、状态和时间。
+  // 原生子会话沿用自身 ID；旧版临时旁支的 sideId 与保存后的 ID 不同。
+  const nativeSideChatSnapshots = new WeakMap();
+  const nativeSideChatOwners = new Map();
+  const nativeSideChatQueue = new Map();
+  const nativeSideChatPending = new Set();
+
+  function discoverNativeSideChats(queries, completedId = "") {
+    if (!sideChatSaveEnabled() || !sideChatSaveState.tree.loaded) return false;
+    const tree = sideChatSaveState.tree;
+    let found = false;
+    if (completedId) {
+      const link = tree.links.get(completedId);
+      const parent = link?.sideId === completedId ? link.parentId : nativeSideChatOwners.get(completedId);
+      if (parent) {
+        nativeSideChatQueue.set(parent, 0);
+        found = true;
+      }
+    }
+    for (const query of queries) {
+      const key = query?.queryKey;
+      if (key?.[0] !== "attached-side-chats" || key[1] !== "local") continue;
+      const { data, dataUpdatedAt, status } = query.state || {};
+      if (status !== "success" || data?.hostId !== "local" || !Array.isArray(data.children) || !data.children.length) continue;
+      const parent = sideChatUuid(key[2]);
+      if (!parent || parent !== sideChatUuid(data.parentId)) continue;
+      if (completedId && !data.children.some(child => child?.id === completedId)) continue;
+      const seen = nativeSideChatSnapshots.get(query);
+      if (!completedId && seen?.data === data && seen.updated === dataUpdatedAt) continue;
+      nativeSideChatSnapshots.set(query, { data, updated: dataUpdatedAt });
+      tree.nativeParents?.delete(parent);
+      nativeSideChatQueue.set(parent, 0);
+      found = true;
+    }
+    for (const [parent, retryAt] of nativeSideChatQueue) {
+      if (retryAt > Date.now() || nativeSideChatPending.has(parent)) continue;
+      nativeSideChatQueue.delete(parent);
+      nativeSideChatPending.add(parent);
+      void reconcileNativeSideChats(parent).then(active => {
+        if (active && !nativeSideChatQueue.has(parent)) nativeSideChatQueue.set(parent, Date.now() + 5000);
+      }).catch(() => {
+        if (!nativeSideChatQueue.has(parent)) nativeSideChatQueue.set(parent, Date.now() + 15000);
+      }).finally(() => nativeSideChatPending.delete(parent));
+    }
+    return found;
+  }
+
+  async function reconcileNativeSideChats(parent) {
+    const manager = await sideChatManager();
+    const tree = sideChatSaveState.tree;
+    const current = () => sideChatSaveEnabled() && window.__codexPlusSideChatSaveState === sideChatSaveState;
+    let cursor, active = false, changed = false;
+    const cursors = new Set();
+    do {
+      if (!current()) return false;
+      const page = await manager.sendRequest("thread/list", {
+        attachedToThreadId: parent, archived: false, useStateDbOnly: true, limit: 100,
+        ...(cursor ? { cursor } : {}),
+      });
+      for (const thread of page?.data || []) {
+        if (!current()) return false;
+        const id = sideChatUuid(thread?.id);
+        if (!id || id === parent || thread.ephemeral !== false || !thread.path
+          || sideChatUuid(thread.attachedToThreadId) !== parent) continue;
+        const link = tree.links.get(id);
+        if (tree.removedBackup.has(id) || sideChatDeletedUuids().has(id)
+          || (link && (link.parentId !== parent || link.sideId !== id || link.archived || link.detached))) continue;
+        if (thread.status?.type === "active") { active = true; continue; }
+        if (!thread.name && !thread.preview) continue;
+        const title = Array.from(String(thread.name || link?.title || "侧边对话").trim().replace(/\s+/gu, " ")).slice(0, 160).join("");
+        const updated = thread.updatedAt * 1000;
+        nativeSideChatOwners.delete(id);
+        if (link && link.title === title && link.updatedAt >= updated) continue;
+        const result = await postSideChatTree({
+          ...(link ? { action: "update_meta" } : { action: "link", parent_id: parent, side_id: id, created_at: thread.createdAt * 1000 }),
+          child_id: id, title, updated_at: updated,
+        });
+        if (result?.status !== "ok") throw Error("登记原生侧边对话失败");
+        changed = true;
+      }
+      cursor = page?.nextCursor;
+      if (!cursor || cursors.has(cursor)) break;
+      cursors.add(cursor);
+    } while (cursor);
+    if (changed && current()) refreshSideChatTreeUi();
+    return active;
   }
 
   function createDesktopSideChatManager(services, operation, client) {
@@ -1356,7 +1431,7 @@ display: block;
       return false;
     }
     const atTarget = () => active() && sideChatCurrentThreadId() === key;
-    const tabs = new Set(sideId ? [sideId] : []);
+    const tabs = new Set(sideId && sideId !== key ? [sideId] : []);
     for (const [id, entry] of sideChatSaveState.entries) {
       if (entry.savedSessionId === key) tabs.add(id);
     }
@@ -1405,7 +1480,7 @@ display: block;
       await manager.sendRequest("thread/archive", { threadId: key });
       link.archived = true;
       link.archivedPendingRemoval = true;
-      if (link.sideId) await closeVerifiedSideChat(link.sideId, key, sideChatSaveEnabled);
+      if (link.sideId && link.sideId !== key) await closeVerifiedSideChat(link.sideId, key, sideChatSaveEnabled);
       releaseSideChatTarget(key);
       await postSideChatTree({ action: "set_archived", child_id: key, archived: true }).catch(() => {});
       await refreshSavedSideChatSidebar(manager, key);
@@ -1505,11 +1580,6 @@ display: block;
     row.setAttribute("data-selected", isSelected ? "true" : "false");
     row.setAttribute("aria-current", isSelected ? "page" : "false");
 
-    const arrow = document.createElement("span");
-    arrow.className = "codex-side-chat-child-arrow";
-    arrow.setAttribute("aria-hidden", "true");
-    arrow.textContent = "↳";
-
     const title = document.createElement("span");
     title.className = "codex-side-chat-child-title";
     title.textContent = child.title || "侧边对话";
@@ -1546,11 +1616,12 @@ display: block;
       actions.appendChild(btn);
     };
 
-    addAction("detach", "独立为主对话", sideChatDetachIconSvg, () => detachSideChat(child.id));
+    // 原生附属会话不会出现在普通会话列表。只解除拓展里的关联会让用户找不到它。
+    if (!child.native) addAction("detach", "独立为主对话", sideChatDetachIconSvg, () => detachSideChat(child.id));
     addAction("archive", "归档侧边对话", sideChatArchiveIconSvg, () => archiveSideChat(child.id));
     addAction("delete", "删除侧边对话", sideChatDeleteIconSvg, () => deleteSideChat(child.id, child.title));
 
-    row.append(arrow, title, meta, actions);
+    row.append(title, meta, actions);
     row.addEventListener("pointerdown", event => { event.stopPropagation(); });
     row.addEventListener("click", event => {
       event.preventDefault();
@@ -1558,6 +1629,7 @@ display: block;
       void openSideChatChild(child.id);
     });
     row.addEventListener("keydown", event => {
+      if (event.target !== row) return;
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
       event.stopPropagation();
@@ -1583,7 +1655,8 @@ display: block;
     const rows = [...(document.querySelectorAll?.("[data-app-action-sidebar-thread-id]") || [])];
     const deletedUuids = sideChatDeletedUuids();
     const liveMeta = new Map();
-    for (const item of sideChatRecentMetaFromQueryCache()) {
+    const queries = sideChatQueries();
+    for (const item of sideChatRecentMetaFromQueryCache(queries)) {
       const id = sideChatUuid(item?.conversationId || item?.id);
       if (!id) continue;
       liveMeta.set(id, {
@@ -1598,6 +1671,7 @@ display: block;
       const id = sideChatUuid(row.getAttribute("data-app-action-sidebar-thread-id"));
       if (!id || deletedUuids.has(id) || row.getAttribute("data-codex-plus-deleted-session-row") === "true") continue;
       presentNativeIds.add(id);
+      if (tree.nativeParents?.delete(id)) nativeSideChatQueue.set(id, 0);
       const domTitle = String(row.getAttribute("data-app-action-sidebar-thread-title") || "").trim();
       if (domTitle) {
         const existing = liveMeta.get(id) || { title: "", updatedAt: 0, running: false };
@@ -1612,6 +1686,7 @@ display: block;
       }
     }
 
+    discoverNativeSideChats(queries);
     const nowMs = Date.now();
     const childrenByParent = new Map();
     const hiddenNativeChildIds = new Set();
@@ -1643,6 +1718,7 @@ display: block;
       const list = childrenByParent.get(link.parentId) || [];
       list.push({
         id: childId,
+        native: link.sideId === childId,
         title,
         createdAt: link.createdAt || updatedAt,
         updatedAt,
@@ -1667,7 +1743,7 @@ display: block;
       const cardActive = parent.selected || currentId === parentId || children.some(child => child.id === currentId);
       const sig = JSON.stringify({
         parentId, folded, cardActive, currentId,
-        items: children.map(({ id, title, timeText, running }) => [id, title, timeText, running]),
+        items: children.map(({ id, title, timeText, running, native }) => [id, title, timeText, running, native]),
       });
       parent.host.setAttribute("data-codex-side-chat-parent", "true");
       parent.host.setAttribute("data-codex-side-chat-folded", folded ? "true" : "false");
@@ -1701,7 +1777,11 @@ display: block;
         pocket = document.createElement("div");
         pocket.className = "codex-side-chat-pocket";
         pocket.setAttribute("data-codex-plus-ext", "side-chat-pocket");
-        parent.host.appendChild(pocket);
+        if (parent.row.parentElement !== parent.host) parent.host.appendChild(pocket);
+      }
+      // Codex 会单独重建主行并追加到末尾。只移动拓展自己的列表，保持原生行及其事件不变。
+      if (parent.row.parentElement === parent.host && parent.row.nextElementSibling !== pocket) {
+        parent.row.after(pocket);
       }
       // 宿主可能只重建子列表，父行仍在。只让当前列表复用自己的渲染结果。
       if (pocket.dataset.codexSidePocketSig !== sig || pocket.children.length !== children.length) {
