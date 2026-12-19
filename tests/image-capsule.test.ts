@@ -226,7 +226,7 @@ test("先筛选明确引用的历史图片，早期编号不会被最近的无�
 
 test("manifest declares image-capsule renderer cleanly", () => {
   assert.equal(manifest.id, "image-capsule");
-  assert.equal(manifest.version, "2.0.4");
+  assert.equal(manifest.version, "2.0.5");
   assert.deepEqual(manifest.renderer, ["main.js"]);
 });
 
