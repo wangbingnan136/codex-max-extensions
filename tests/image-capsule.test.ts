@@ -226,7 +226,7 @@ test("先筛选明确引用的历史图片，早期编号不会被最近的无�
 
 test("manifest declares image-capsule renderer cleanly", () => {
   assert.equal(manifest.id, "image-capsule");
-  assert.equal(manifest.version, "2.0.5");
+  assert.equal(manifest.version, "2.0.6");
   assert.deepEqual(manifest.renderer, ["main.js"]);
 });
 
@@ -266,6 +266,14 @@ test("停用会撤销粘贴和拖入的延迟刷新，排队的输入事件不�
     requestAnimationFrame: schedule, cancelAnimationFrame: (key: number) => tasks.delete(key),
     queueMicrotask: (fn: Function) => microtasks.push(fn),
   });
+  const beforeInput = scans;
+  for (let i = 0; i < 50; i++) listeners.get("input")!();
+  assert.equal(microtasks.length, 1);
+  microtasks.shift()!();
+  assert.equal(scans, beforeInput, "普通输入不遍历历史气泡");
+  listeners.get("input")!({ target: { closest: () => true } });
+  microtasks.shift()!();
+  assert.equal(scans, beforeInput + 1, "重编消息仍清理映射");
   listeners.get("paste")!();
   listeners.get("drop")!();
   listeners.get("input")!();
