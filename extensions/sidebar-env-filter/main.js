@@ -417,9 +417,9 @@ function installSidebarEnvStyle() {
     return new Set(value.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim()));
   }
 
-  /** 记住的服务器已被删除：主机清单已加载（非空），清单和侧栏里都找不到它。清单还没到时不下结论。 */
-  function codexPlusSidebarEnvHostGone(env, knownHostCount, presentHostIds) {
-    return env.startsWith("host:") && knownHostCount > 0 && !presentHostIds.has(env.slice(5));
+  /** 目录加载完成后，即使删掉最后一台也要退出旧筛选。 */
+  function codexPlusSidebarEnvHostGone(env, loaded, presentHostIds) {
+    return env.startsWith("host:") && Boolean(loaded) && !presentHostIds.has(env.slice(5));
   }
 
   function codexPlusSidebarEnvMatches(env, item) {
@@ -434,6 +434,10 @@ function installSidebarEnvStyle() {
   }
 
   function describeCodexSidebarHostStatus(host) {
+    if (host?.probeStatus === "missingConfig") return { dot: "paused", text: "缺少配置", tone: "warn" };
+    if (host?.probeStatus === "needPassword") return { dot: "paused", text: "需要密码", tone: "warn" };
+    if (host?.probeStatus === "online") return { dot: "online", text: "在线", tone: "" };
+    if (host?.probeStatus === "offline") return { dot: "offline", text: "离线", tone: "" };
     const state = host?.state || (host?.connected ? "connected" : null);
     const failures = Number(host?.failures) || 0;
     const autoConnect = host?.autoConnect;
@@ -458,19 +462,14 @@ function installSidebarEnvStyle() {
   function partitionCodexSidebarHosts(hosts, options = {}) {
     const activeHostId = typeof options.activeHostId === "string" ? options.activeHostId : "";
     const manualHidden = options.manualHidden instanceof Set ? options.manualHidden : new Set();
-    const manualShown = options.manualShown instanceof Set ? options.manualShown : new Set();
     const visibleHosts = [];
     const hiddenHosts = [];
     for (const host of hosts || []) {
       const id = host.hostId;
       const isActive = id === activeHostId;
-      const isIdle = !host.connected && host.state !== "connecting" && host.projectCount === 0 && host.threadCount === 0;
-      const isHidden = !isActive && (manualHidden.has(id) || (isIdle && !manualShown.has(id)));
+      const isHidden = !isActive && manualHidden.has(id);
       if (isHidden) hiddenHosts.push(host);
       else visibleHosts.push(host);
-    }
-    if (visibleHosts.length === 0 && hiddenHosts.length > 0 && hiddenHosts.every((h) => !manualHidden.has(h.hostId))) {
-      return { visibleHosts: [...hiddenHosts], hiddenHosts: [] };
     }
     return { visibleHosts, hiddenHosts };
   }
@@ -549,9 +548,9 @@ function installSidebarEnvStyle() {
     let hostQuery = "";
     let showHiddenHosts = false;
     let manualHiddenHosts = normalizeCodexPlusSidebarHostIdSet(ctx.storage.get("hiddenHosts", []));
-    let manualShownHosts = normalizeCodexPlusSidebarHostIdSet(ctx.storage.get("shownHosts", []));
     let currentEnv = normalizeCodexPlusSidebarEnv(ctx.storage.get("filter", "all"));
     let knownRemoteHosts = new Map();
+    let catalogReady = false;
     let lastStats = {
       totalProjects: 0,
       localProjects: 0,
@@ -592,7 +591,6 @@ function installSidebarEnvStyle() {
 
     const saveHiddenPrefs = () => {
       ctx.storage.set("hiddenHosts", [...manualHiddenHosts]);
-      ctx.storage.set("shownHosts", [...manualShownHosts]);
     };
 
     const closeMenu = () => {
@@ -603,6 +601,7 @@ function installSidebarEnvStyle() {
     };
 
     const syncKnownRemoteHosts = (snapshot) => {
+      catalogReady = snapshot?.ready === true;
       knownRemoteHosts = new Map(Object.entries(snapshot?.hosts || {}));
     };
     syncKnownRemoteHosts(ctx.connections.snapshot());
@@ -644,7 +643,7 @@ function installSidebarEnvStyle() {
 
     const pillDescriptor = () => {
       const activeHostId = currentEnv.startsWith("host:") ? currentEnv.slice(5) : "";
-      const onlineCount = lastStats.hosts.filter((h) => h.connected).length;
+      const onlineCount = lastStats.hosts.filter((h) => describeCodexSidebarHostStatus(h).dot === "online").length;
       if (currentEnv === "local") {
         return { label: "本机", dot: "online", title: "仅显示本机项目与对话" };
       }
@@ -666,7 +665,6 @@ function installSidebarEnvStyle() {
       const { visibleHosts, hiddenHosts } = partitionCodexSidebarHosts(allHosts, {
         activeHostId,
         manualHidden: manualHiddenHosts,
-        manualShown: manualShownHosts,
       });
       const q = hostQuery.trim().toLowerCase();
       const hiddenSet = new Set(hiddenHosts.map((h) => h.hostId));
@@ -820,9 +818,7 @@ function installSidebarEnvStyle() {
           if (hostId) {
             if (currentlyHidden) {
               manualHiddenHosts.delete(hostId);
-              manualShownHosts.add(hostId);
             } else {
-              manualShownHosts.delete(hostId);
               manualHiddenHosts.add(hostId);
               if (currentEnv === `host:${hostId}`) saveEnv("all");
             }
@@ -1004,7 +1000,6 @@ function installSidebarEnvStyle() {
         hostQuery,
         showHiddenHosts,
         [...manualHiddenHosts].sort(),
-        [...manualShownHosts].sort(),
         lastStats.totalProjects,
         lastStats.localProjects,
         lastStats.localThreads,
@@ -1012,7 +1007,7 @@ function installSidebarEnvStyle() {
         lastStats.remoteThreads,
         lastStats.visibleProjects,
         lastStats.visibleThreads,
-        lastStats.hosts.map((h) => [h.hostId, h.label, h.projectCount, h.threadCount, h.connected, h.state, h.autoConnect, h.failures]),
+        lastStats.hosts.map((h) => [h.hostId, h.label, h.projectCount, h.threadCount, h.connected, h.state, h.probeStatus, h.autoConnect, h.failures]),
       ]);
       const prevPortal = document.getElementById(codexPlusSidebarEnvPortalId);
       const needsPortal = menuOpen && document.body?.appendChild && prevPortal?.parentElement !== document.body;
@@ -1058,6 +1053,8 @@ function installSidebarEnvStyle() {
       const hostStats = new Map();
       const ensureHost = (hostId, label, meta = null) => {
         if (!hostId) return null;
+        // 历史项目和会话可以保留，但不能把已清除的 SSH 记录重新加回菜单。
+        if (catalogReady && hostId.startsWith("remote-ssh") && !knownHosts.has(hostId)) return null;
         let entry = hostStats.get(hostId);
         if (!entry) {
           const state = meta?.state ?? null;
@@ -1065,6 +1062,7 @@ function installSidebarEnvStyle() {
             hostId,
             label: codexPlusSidebarEnvShortHost(hostId, label) || hostId,
             connected: state === "connected",
+            probeStatus: meta?.probeStatus || null,
             state,
             autoConnect: typeof meta?.autoConnect === "boolean" ? meta.autoConnect : true,
             failures: Number(meta?.failures) || 0,
@@ -1169,7 +1167,7 @@ function installSidebarEnvStyle() {
         return a.label.localeCompare(b.label);
       });
 
-      if (codexPlusSidebarEnvHostGone(currentEnv, knownHosts.size, hostStats)) {
+      if (codexPlusSidebarEnvHostGone(currentEnv, catalogReady || knownHosts.size, hostStats)) {
         saveEnv("all");
         applyAll(true);
         return;

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import createSideChatBackend from "../extensions/side-chat-save/backend/main.mjs";
 
 const PARENT = "11111111-1111-4111-8111-111111111111";
@@ -217,6 +218,29 @@ test("allow_update atomically replaces the saved rollout and accepts thread/read
   assert.ok(rows.some(row => JSON.stringify(row).includes("Second question")));
   assert.ok(rows.some(row => JSON.stringify(row).includes("Second answer")));
   assert.equal(readdirSync(path.join(home, "sessions/2026/10/21")).length, 1, "多轮自动更新不产生重复 rollout 文件");
+});
+
+test("native parent discovery reads only local unarchived attachments and tolerates older databases", (t) => {
+  const dir = tempDir(t);
+  const backend = backendFor(dir);
+  const dbFile = path.join(dir, "state_5.sqlite");
+  const parents = () => backend.tree({ action: "get" }).nativeParents;
+  assert.deepEqual(parents(), []);
+  assert.equal(existsSync(dbFile), false);
+  const db = new DatabaseSync(dbFile);
+  t.after(() => db.close());
+  db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER)");
+  assert.deepEqual(parents(), []);
+  db.exec("ALTER TABLE threads ADD COLUMN attached_thread_parent_id TEXT");
+  const add = db.prepare("INSERT INTO threads VALUES (?,?,?)");
+  add.run(PARENT, 0, null);
+  add.run(SIDE, 0, PARENT);
+  add.run(SAVED, 0, PARENT);
+  add.run(FAILED_SAVE, 1, SIDE);
+  const before = readFileSync(dbFile);
+  assert.deepEqual(parents(), [PARENT]);
+  assert.deepEqual(readFileSync(dbFile), before);
+  assert.equal(existsSync(path.join(dir, "extension-data/side-chat-tree.json")), false);
 });
 
 test("tree store persists link, fold, detach, archive, remove and restore", (t) => {

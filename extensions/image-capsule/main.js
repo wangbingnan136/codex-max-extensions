@@ -23,7 +23,6 @@ const codexPlusImageCapsuleLaneCollapsedAttr = "data-codex-plus-inline-lane-coll
 const codexPlusImageCapsuleFallbackAttr = "data-codex-plus-image-capsule";
 const codexPlusImageCapsuleChipAttr = "data-codex-plus-inline-img";
 const codexPlusImageCapsuleChipLabelAttr = "data-codex-plus-inline-img-label";
-const codexPlusImageCapsuleChipKeyAttr = "data-codex-plus-inline-img-key";
 
 const codexPlusImageCapsuleMentionTokenRe = /@Image #(\d+)\b/g;
 const codexPlusImageCapsuleRefRe = /\[Image #(\d+)\]/g;
@@ -684,10 +683,9 @@ function codexPlusImageCapsuleFindComposerController(editor) {
   return null;
 }
 
-function codexPlusImageCapsuleReadTileMeta(tileEl, orderIndex) {
-  const img = tileEl.querySelector(":scope > .composer-attachment-surface img") || tileEl.querySelector("img");
-  const domSrc = img?.currentSrc || img?.getAttribute("src") || "";
-  const domName = tileEl.getAttribute("aria-label") || img?.getAttribute("alt") || "image.png";
+function codexPlusImageCapsuleReadTileMeta(tileEl, img, orderIndex) {
+  const domSrc = img.currentSrc || img.getAttribute("src") || "";
+  const domName = tileEl.getAttribute("aria-label") || img.getAttribute("alt") || "image.png";
   const domTargetId = tileEl.getAttribute("data-attachment-transition-target") || tileEl.id || "";
   const domLocalPath = tileEl.getAttribute("data-local-path") || "";
 
@@ -793,6 +791,38 @@ function codexPlusImageCapsuleCollectDocChips(view) {
   return chips;
 }
 
+// 恢复草稿时编辑器可能只留下序列化的 @Image #N。先找回仍有附件的引用，再判断是否退格删除。
+function codexPlusImageCapsuleRestoreReferences(view, missing) {
+  const pending = new Map(missing.map(entry => [entry.num, entry]));
+  const matches = new Map();
+  const { state } = view;
+  state.doc.descendants((node, pos, parent) => {
+    if (!node.isText || parent?.type?.spec?.code || node.marks?.some(mark => mark.type.spec.code)) return;
+    for (const match of node.text.matchAll(codexPlusImageCapsuleMentionTokenRe)) {
+      const entry = pending.get(Number(match[1]));
+      if (!entry || match[1] !== String(entry.num)) continue;
+      const from = pos + match.index;
+      // 同一编号在正文中出现多次时，无法证明哪一处是原来的胶囊。
+      matches.set(entry, matches.has(entry) ? null : { from, to: from + match[0].length });
+    }
+  });
+  if (!matches.size) return matches;
+  const tr = state.tr;
+  let changed = false;
+  for (const [entry, range] of [...matches].reverse()) {
+    if (!range) continue;
+    const node = state.schema.nodes.attachmentReference.create({
+      key: codexPlusImageCapsuleNodeKeyPrefix + entry.refKey,
+      filename: `Image #${entry.num}`,
+      colorIndex: entry.colorIndex ?? 0,
+    });
+    tr.replaceWith(range.from, range.to, node);
+    changed = true;
+  }
+  if (changed) view.dispatch(tr.setMeta("addToHistory", false));
+  return matches;
+}
+
 function codexPlusImageCapsuleGetConvId(composerRoot) {
   const raw = String(
     composerRoot?.querySelector?.("[data-above-composer-conversation-id]")
@@ -880,6 +910,12 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
     const rootSelector = "[data-codex-composer-root]";
     const rowSelector = "[data-composer-attachments-row]";
     const tileSelector = '.composer-attachment-surface[class~="group/composer-attachment"]';
+    // 新版将预览和移除拆为两个按钮。整张卡片负责隐藏，只有缩略图所在的按钮负责预览。
+    const thumbnailSelector = ":scope > .composer-attachment-surface img, :scope > button > .composer-attachment-surface img";
+    // 原生 attachmentReference 忽略 style 变更，但写 data-* 会触发节点重建，露出 @Image #N。
+    const editorChipSelector = '.ProseMirror [style*="--codex-plus-img-label:"]';
+    const chipSelector = `${editorChipSelector}, [${codexPlusImageCapsuleChipAttr}]`;
+    const editorChipRefs = new WeakMap();
     const fallbackScope = `${rootSelector} [data-composer-attachments] ${rowSelector} ${tileSelector}[${codexPlusImageCapsuleFallbackAttr}]`;
 
     // 每个输入框的实时状态；外加按 conversationId 保存的跨轮历史编号与最近提交快照（应对发送瞬间清空 DOM）。
@@ -916,7 +952,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         display: none !important;
       }
       /* ProseMirror 内联图片胶囊（参考 agy-max，纯伪元素渲染不改动 NodeView 子节点） */
-      .ProseMirror [${codexPlusImageCapsuleChipAttr}],
+      ${editorChipSelector},
       .codex-plus-sent-img-chip {
         display: inline-flex !important;
         align-items: center !important;
@@ -938,15 +974,15 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         cursor: pointer !important;
         user-select: none !important;
       }
-      .ProseMirror [${codexPlusImageCapsuleChipAttr}]:hover,
+      ${editorChipSelector}:hover,
       .codex-plus-sent-img-chip:hover {
         border-color: var(--wb-border-hover, color-mix(in srgb, currentColor 28%, transparent)) !important;
         background: color-mix(in srgb, var(--color-surface-secondary, #f5f5f5) 85%, currentColor 5%) !important;
       }
-      .ProseMirror [${codexPlusImageCapsuleChipAttr}] > * {
+      ${editorChipSelector} > * {
         display: none !important;
       }
-      .ProseMirror [${codexPlusImageCapsuleChipAttr}]::before,
+      ${editorChipSelector}::before,
       .codex-plus-sent-img-chip::before {
         content: "";
         display: inline-block;
@@ -960,9 +996,9 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         background-size: cover;
         background-repeat: no-repeat;
       }
-      .ProseMirror [${codexPlusImageCapsuleChipAttr}]::after,
+      ${editorChipSelector}::after,
       .codex-plus-sent-img-chip::after {
-        content: attr(${codexPlusImageCapsuleChipLabelAttr});
+        content: var(--codex-plus-img-label, attr(${codexPlusImageCapsuleChipLabelAttr}));
         white-space: nowrap;
         pointer-events: none;
       }
@@ -1016,7 +1052,9 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         border-radius: 6px;
         background: var(--color-surface-secondary, var(--wb-surface-secondary, color-mix(in srgb, currentColor 5%, transparent)));
       }
-      ${fallbackScope} > .composer-attachment-surface {
+      ${fallbackScope} > .composer-attachment-surface,
+      ${fallbackScope} > button:has(> .composer-attachment-surface img) {
+        position: absolute;
         inset: 3px auto 3px 4px;
         inset-inline-start: 4px;
         inset-inline-end: auto;
@@ -1152,10 +1190,9 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
       const readyTiles = [];
       let orderIndex = 0;
       for (const el of rawTiles) {
-        const hasImg = Boolean(el.querySelector(":scope > .composer-attachment-surface img"));
-        const loading = Boolean(el.querySelector('[role="progressbar"]'));
-        if (!hasImg || loading) continue;
-        readyTiles.push(codexPlusImageCapsuleReadTileMeta(el, orderIndex++));
+        const img = el.querySelector(thumbnailSelector);
+        if (!img || el.querySelector('[role="progressbar"]')) continue;
+        readyTiles.push(codexPlusImageCapsuleReadTileMeta(el, img, orderIndex++));
       }
 
       // 兜底：无 ProseMirror attachmentReference 能力时，仅做紧凑胶囊美化
@@ -1173,7 +1210,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         return;
       }
 
-      if (st.syncing) return;
+      if (st.syncing || view.composing) return;
       st.syncing = true;
       try {
         const docChips = codexPlusImageCapsuleCollectDocChips(view);
@@ -1233,18 +1270,25 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
           }
         }
 
-        // 重新读取插入后的文档芯片，确保状态与 DOM 100% 同步
-        const updatedChips = codexPlusImageCapsuleCollectDocChips(view);
-        const updatedRefSet = new Set(updatedChips.map((c) => c.refKey));
+        // 真正删除与草稿降为纯文本都会让节点消失。只处理当前输入框里已经确认过的引用。
+        let updatedChips = codexPlusImageCapsuleCollectDocChips(view);
+        let updatedRefSet = new Set(updatedChips.map((c) => c.refKey));
+        const missing = [...st.pool.values()].filter(entry =>
+          liveRefKeys.has(entry.refKey) && entry.chipConfirmed && !updatedRefSet.has(entry.refKey));
+        const mentions = missing.length ? codexPlusImageCapsuleRestoreReferences(view, missing) : null;
+        if (mentions?.size) {
+          updatedChips = codexPlusImageCapsuleCollectDocChips(view);
+          updatedRefSet = new Set(updatedChips.map((c) => c.refKey));
+        }
 
         // 2. 双向同步删除：
         // (a) 用户在编辑器里退格删掉了曾经确认插入的胶囊 -> 同步移除底层 Codex 图片附件
-        for (const [refKey, entry] of [...st.pool.entries()]) {
-          if (liveRefKeys.has(refKey) && entry.chipConfirmed && !updatedRefSet.has(refKey)) {
-            st.pool.delete(refKey);
-            codexPlusImageCapsuleRemoveNativeTile(entry);
-            liveRefKeys.delete(refKey);
-          }
+        for (const entry of missing) {
+          // 多处同号引用不能原位恢复，也不能据此删除原图，保留顶部附件。
+          if (mentions.has(entry) || updatedRefSet.has(entry.refKey)) continue;
+          st.pool.delete(entry.refKey);
+          codexPlusImageCapsuleRemoveNativeTile(entry);
+          liveRefKeys.delete(entry.refKey);
         }
         // (b) 用户在预览弹窗或其他入口移除了底层附件 -> 同步删掉编辑器里对应的残留胶囊
         const editorHasText = Boolean(editor.textContent?.trim());
@@ -1271,25 +1315,21 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         st.lastHadTiles = liveRefKeys.size > 0;
         if (st.pool.size > 0) snapshotPoolForRequest(st);
 
-        // 3. 给编辑器里的每个行内胶囊挂上缩略图与展示标签（仅写属性与 CSS 变量，不改 ProseMirror 子节点）
+        // 3. 只改外层 style，图片身份保存在 WeakMap，交给编辑器管理内容和节点生命周期。
         const finalChips = codexPlusImageCapsuleCollectDocChips(view);
         const confirmedInDoc = new Set();
         for (const ch of finalChips) {
           const entry = st.pool.get(ch.refKey);
           if (!entry) continue;
           entry.chipConfirmed = true;
-          confirmedInDoc.add(ch.refKey);
+          entry.colorIndex = ch.node.attrs.colorIndex;
           const dom = view.nodeDOM?.(ch.pos);
           if (!dom || dom.nodeType !== 1) continue;
-          const label = codexPlusImageCapsuleFormatLabel(entry.num, zh);
-          if (dom.getAttribute(codexPlusImageCapsuleChipAttr) !== String(entry.num)) {
-            dom.setAttribute(codexPlusImageCapsuleChipAttr, String(entry.num));
-          }
-          if (dom.getAttribute(codexPlusImageCapsuleChipLabelAttr) !== label) {
-            dom.setAttribute(codexPlusImageCapsuleChipLabelAttr, label);
-          }
-          if (dom.getAttribute(codexPlusImageCapsuleChipKeyAttr) !== entry.refKey) {
-            dom.setAttribute(codexPlusImageCapsuleChipKeyAttr, entry.refKey);
+          confirmedInDoc.add(ch.refKey);
+          editorChipRefs.set(dom, entry.refKey);
+          const label = JSON.stringify(codexPlusImageCapsuleFormatLabel(entry.num, zh));
+          if (dom.style.getPropertyValue("--codex-plus-img-label") !== label) {
+            dom.style.setProperty("--codex-plus-img-label", label);
           }
           const thumbCss = codexPlusImageCapsuleCssUrl(entry.src);
           if (thumbCss && dom.style.getPropertyValue("--codex-plus-thumb") !== thumbCss) {
@@ -1298,14 +1338,13 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         }
 
         // 4. 仅隐藏已确认在编辑器中呈现行内胶囊的原生顶部图片卡片；未确认的保留紧凑胶囊兜底
-        let fallbackIdx = 0;
         for (const meta of readyTiles) {
           if (confirmedInDoc.has(meta.refKey)) {
             meta.tileEl.setAttribute(codexPlusImageCapsuleTileHiddenAttr, "true");
             meta.tileEl.removeAttribute(codexPlusImageCapsuleFallbackAttr);
           } else {
             meta.tileEl.removeAttribute(codexPlusImageCapsuleTileHiddenAttr);
-            const label = codexPlusImageCapsuleFormatLabel(++fallbackIdx, zh);
+            const label = codexPlusImageCapsuleFormatLabel(st.pool.get(meta.refKey)?.num ?? meta.orderIndex + 1, zh);
             if (meta.tileEl.getAttribute(codexPlusImageCapsuleFallbackAttr) !== label) {
               meta.tileEl.setAttribute(codexPlusImageCapsuleFallbackAttr, label);
             }
@@ -1499,25 +1538,24 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
 
     function lookupChipVisual(chipEl) {
       if (!chipEl) return null;
-      const label = chipEl.getAttribute(codexPlusImageCapsuleChipLabelAttr) || "";
       if (chipEl.classList.contains("codex-plus-sent-img-chip")) {
         return {
           src: chipEl.dataset.codexPlusThumbSrc || "",
-          label,
+          label: chipEl.getAttribute(codexPlusImageCapsuleChipLabelAttr) || "",
           filename: chipEl.dataset.codexPlusThumbName || "",
           linkedTile: chipEl._codexPlusLinkedTile || null,
         };
       }
-      const refKey = chipEl.getAttribute(codexPlusImageCapsuleChipKeyAttr);
+      const refKey = editorChipRefs.get(chipEl);
       const composerRoot = chipEl.closest(rootSelector);
       const st = composerRoot ? composerStates.get(composerRoot) : null;
       const entry = refKey ? st?.pool?.get(refKey) : null;
       if (!entry) return null;
       return {
         src: entry.src,
-        label,
+        label: codexPlusImageCapsuleFormatLabel(entry.num),
         filename: entry.filename,
-        linkedTile: entry.tileEl,
+        linkedTile: entry.tileEl.querySelector(thumbnailSelector)?.closest("button") || entry.tileEl,
       };
     }
 
@@ -1571,7 +1609,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
       document,
       "mouseover",
       (event) => {
-        const chip = event.target?.closest?.(`[${codexPlusImageCapsuleChipAttr}]`);
+        const chip = event.target?.closest?.(chipSelector);
         if (!chip) {
           if (hoverOwner) hideHoverPreview();
           return;
@@ -1597,7 +1635,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
       document,
       "click",
       (event) => {
-        const chip = event.target?.closest?.(`[${codexPlusImageCapsuleChipAttr}]`);
+        const chip = event.target?.closest?.(chipSelector);
         if (!chip) return;
         const vis = lookupChipVisual(chip);
         if (!vis?.linkedTile?.isConnected) return;
@@ -1619,6 +1657,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
       });
     };
     ctx.listen(document, "input", () => queueMicrotask(refreshAll), { capture: true, passive: true });
+    ctx.listen(document, "compositionend", scheduleFastSync, { capture: true, passive: true });
     ctx.listen(document, "paste", () => {
       scheduleFastSync();
       ctx.setTimeout(refreshAll, 60);
@@ -1655,14 +1694,12 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
           el.removeAttribute(codexPlusImageCapsuleHiddenAttr);
         }
         codexPlusImageCapsuleSyncBeforeHidden(document, []);
-        for (const el of document.querySelectorAll(`[${codexPlusImageCapsuleChipAttr}]`)) {
+        for (const el of document.querySelectorAll(chipSelector)) {
           if (el.classList.contains("codex-plus-sent-img-chip")) {
             const num = el.getAttribute(codexPlusImageCapsuleChipAttr);
             el.replaceWith(document.createTextNode(`[Image #${num}]`));
           } else {
-            el.removeAttribute(codexPlusImageCapsuleChipAttr);
-            el.removeAttribute(codexPlusImageCapsuleChipLabelAttr);
-            el.removeAttribute(codexPlusImageCapsuleChipKeyAttr);
+            el.style.removeProperty("--codex-plus-img-label");
             el.style.removeProperty("--codex-plus-thumb");
           }
         }
