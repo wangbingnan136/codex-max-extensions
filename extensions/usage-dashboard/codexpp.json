@@ -1,7 +1,7 @@
 {
   "id": "usage-dashboard",
   "name": "用量统计",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "汇总本机 Token、缓存和耗时，展示模型单价、用量趋势和官方额度。需要在 Codex 设置中允许读取本机用量历史。",
   "engines": {
     "codexpp": 1
