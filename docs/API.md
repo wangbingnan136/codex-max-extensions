@@ -405,10 +405,11 @@ codexPlus.extension((ctx) => {
 ```
 
 ```js
-// tools/word-count.mjs：默认导出 (args, { extension, tool }) => 结果
+// tools/word-count.mjs：默认导出 (args, { extension, tool, threadId, config, sessionQuery, sessions, service }) => 结果
 export default ({ text }) => `共 ${[...text].length} 个字符`;
 ```
 
+- `threadId` 是调用这个工具的 Codex 会话 id（宿主从 MCP 调用的 `_meta` 取出）；旧版 codex-max 或不在会话里调用时为 `null`。
 - 对外工具名为 `<拓展 id>__<工具名>`（合计不超过 64 个字符）；`inputSchema` 必须是 `type: "object"` 的 JSON Schema，省略时为空对象。
 - 返回字符串作为文本；返回 `{ content: [...] }` 按 MCP 内容块原样返回；其它值转为 JSON 文本；抛错时以错误返回给模型。
   `timeout` 1~300 秒，默认 30。每次调用起一个 Node 进程。
@@ -1162,6 +1163,17 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 ```
 
 ---
+
+## Orchestrator
+
+这是一个可选的实验拓展。它使用宿主原生模型列表、本机后台、会话写入服务、两个交接工具和 PreToolUse 钩子。安装后在拓展设置里选择自己有权限使用的两个完整模型 ID，分别填写它们支持的推理强度。模型调用会产生相应的用量。
+
+1. 打开新对话，在模型列表中选择 Orchestrator。只需回答的问题可以直接由规划模型完成。
+2. 需要执行任务时，规划模型调用 `orchestrator__exit_plan_mode`，首轮携带本次请求的 ticket。当前轮结束后，同一对话中的执行模型接收计划。
+3. 执行模型可以调用 `orchestrator__enter_plan_mode` 交回复核。每 30 次工具调用、用户插话时，拓展会提醒它复核。连续失败后的交回依赖模型遵循提示。
+4. 关闭编排时切到其他模型并发起下一轮，或停用拓展。停用后模型菜单中的拓展条目会移除。普通卸载会保留本机数据目录里的会话阶段及待交接内容。
+
+宿主需要启用拓展工具。按 Codex 的提示确认工具调用和钩子信任。旧宿主没有工具会话 ID 时，拓展根据该次工具结果里的一次性回执和宿主会话事件确认归属。代码模式下需要输出工具返回值。若工具未获授权、回执缺失或模型没有按协议调用，接力可能停止，请检查当前会话再继续。不要将规划模式当作系统级只读沙箱，钩子仅限制 `apply_patch`。切换到执行模型时，权限仍由宿主管理。
 
 ## 后端调用与路由白名单
 
