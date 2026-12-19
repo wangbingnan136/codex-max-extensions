@@ -579,6 +579,169 @@ test("auto-save persists silently without closing tab and updates the same save_
   assert.equal(treePayloads.at(-1).action, "update_meta");
 });
 
+const attachedParent = "11111111-1111-4111-8111-111111111111";
+const attachedChild = "22222222-2222-4222-8222-222222222222";
+const attachedOther = "33333333-3333-4333-8333-333333333333";
+
+function attachedFixture() {
+  const links: Record<string, any> = {};
+  const h = harness({ post: async (path, p) => {
+    assert.equal(path, "/side-chat/tree");
+    if (p.action === "link") links[p.child_id] = {
+      parentId: p.parent_id, sideId: p.side_id, title: p.title, createdAt: p.created_at, updatedAt: p.updated_at,
+    };
+    if (p.action === "update_meta") Object.assign(links[p.child_id], { title: p.title, updatedAt: p.updated_at });
+    return { status: "ok", links: { ...links } };
+  } });
+  const children = [attachedChild, attachedOther].map(id => ({ id, title: "侧聊", isResponseInProgress: false }));
+  const snapshot = { hostId: "local", parentId: attachedParent, children };
+  const query = { queryKey: ["attached-side-chats", "local", attachedParent], state: { data: snapshot, dataUpdatedAt: 1, status: "success" } };
+  const threads = children.map(({ id }) => ({
+    id, attachedToThreadId: attachedParent, ephemeral: false, path: "/native/" + id, name: id === attachedChild ? "第一条" : "第二条",
+    createdAt: 1797656411, updatedAt: 1797656430, status: { type: "idle" }, preview: "原生对话",
+  }));
+  const requests: any[] = [];
+  const manager = {
+    sendRequest: async (method: string, params: any) => {
+      requests.push({ method, params });
+      return { data: threads, nextCursor: null };
+    },
+  };
+  h.context.findCodexQueryClient = () => ({ getQueryCache: () => ({ getAll: () => [query] }) });
+  h.api.state.manager = new WeakRef(manager);
+  const scan = async () => {
+    h.scanHandlers[0].handler();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  return { ...h, scan, manager, requests, links, query, threads };
+}
+
+test("native attached chats recover after a reload without a tab header or any copied history", async () => {
+  const h = attachedFixture();
+  await h.scan();
+  assert.equal(h.api.state.tree.links.size, 2);
+  assert.equal(h.links[attachedChild].parentId, attachedParent);
+  assert.equal(h.links[attachedChild].sideId, attachedChild);
+  assert.equal(h.links[attachedChild].createdAt, 1797656411000);
+  assert.equal(h.links[attachedChild].updatedAt, 1797656430000);
+  assert.equal(h.links[attachedChild].title, "第一条");
+  await h.scan();
+  assert.deepEqual(h.calls.map(c => [c.path, c.body?.action]), [["/side-chat/tree", "link"], ["/side-chat/tree", "link"]]);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0].method, "thread/list");
+  assert.equal(h.requests[0].params.attachedToThreadId, attachedParent);
+  assert.equal(h.requests[0].params.archived, false);
+  assert.equal(h.requests[0].params.useStateDbOnly, true);
+  assert.equal(h.api.state.entries.size, 0);
+});
+
+test("native reply completion links once and subsequent turns only refresh metadata", async () => {
+  const h = attachedFixture();
+  h.threads.length = 1;
+  h.threads[0].status.type = "active";
+  await h.scan();
+  assert.equal(h.calls.length, 0);
+  h.threads[0].status.type = "idle";
+  h.emit("codex/turn/completed", { threadId: attachedChild });
+  await h.scan();
+  assert.equal(h.calls.length, 1);
+  h.threads[0].updatedAt += 60;
+  h.threads[0].name = "新标题";
+  h.query.state.dataUpdatedAt++;
+  await h.scan();
+  await h.scan();
+  assert.deepEqual(h.calls.map(c => c.body?.action), ["link", "update_meta"]);
+  assert.equal(h.links[attachedChild].title, "新标题");
+  assert.equal(h.api.state.tree.links.size, 1);
+  assert.equal(h.api.state.timers.size, 0);
+});
+
+test("native discovery ignores remote, unrelated, ephemeral, detached, archived and deleted chats", async () => {
+  const h = attachedFixture();
+  h.query.queryKey[1] = "ssh";
+  await h.scan();
+  h.query.queryKey[1] = "local";
+  h.query.state.data.hostId = "ssh";
+  await h.scan();
+  assert.equal(h.requests.length, 0);
+  h.query.state.data.hostId = "local";
+  h.threads[0].ephemeral = true;
+  h.threads[1].attachedToThreadId = attachedOther;
+  await h.scan();
+  assert.equal(h.calls.length, 0);
+  h.threads[0].ephemeral = false;
+  h.threads[1].attachedToThreadId = attachedParent;
+  h.api.state.tree.links.set(attachedChild, { parentId: attachedParent, sideId: attachedChild, detached: true });
+  h.api.state.tree.links.set(attachedOther, { parentId: attachedParent, sideId: attachedOther, archived: true });
+  h.query.state.dataUpdatedAt++;
+  await h.scan();
+  assert.equal(h.calls.length, 0);
+  h.api.state.tree.links.clear();
+  h.api.state.tree.removedBackup.set(attachedChild, {});
+  h.context.window.__codexPlusDeletedSessionRowIds = new Set([attachedOther]);
+  h.query.state.dataUpdatedAt++;
+  await h.scan();
+  assert.equal(h.calls.length, 0);
+});
+
+test("native discovery recovers a visible parent's closed chats from the local index", async () => {
+  const h = attachedFixture();
+  h.context.findCodexQueryClient = () => null;
+  const parentRow = { getAttribute: (name: string) => name === "data-app-action-sidebar-thread-id" ? "local:" + attachedParent : null };
+  h.context.document.querySelectorAll = (s: string) => s === "[data-app-action-sidebar-thread-id]" ? [parentRow] : [];
+  const post = h.ctx.backend.call;
+  h.ctx.backend.call = async (method: string, params: any) => params.action === "get"
+    ? { status: "ok", links: {}, nativeParents: [attachedParent, attachedOther] }
+    : post(method, params);
+  await h.api.hydrateTree(true);
+  await h.scan();
+  await h.scan();
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0].params.attachedToThreadId, attachedParent);
+  assert.equal(h.api.state.tree.links.size, 2);
+});
+
+test("native discovery reads the next page once and stops on disposal", async () => {
+  const h = attachedFixture();
+  let resume!: () => void;
+  h.manager.sendRequest = async (_method, params) => {
+    h.requests.push(params);
+    if (!params.cursor) return { data: [h.threads[0]], nextCursor: "next" as any };
+    await new Promise<void>(resolve => { resume = resolve; });
+    return { data: [h.threads[1]], nextCursor: null };
+  };
+  await h.scan();
+  await h.scan();
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].cursor, "next");
+  assert.equal(h.calls.length, 1);
+  h.dispose();
+  resume();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.calls.length, 1);
+});
+
+test("native attached fork still refreshes on completion when its parent tab was closed", async () => {
+  const h = attachedFixture();
+  h.context.findCodexQueryClient = () => null;
+  let sent = 0;
+  const response = { thread: h.threads[0] };
+  assert.equal(await h.api.send({ hostId: "local" }, "thread/fork", {
+    threadId: attachedParent, attachToSource: true,
+  }, async () => { sent++; return response; }), response);
+  assert.equal(sent, 1);
+  h.emit("codex/turn/completed", { threadId: attachedChild });
+  await h.scan();
+  assert.equal(h.links[attachedChild]?.parentId, attachedParent);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.api.state.timers.size, 0);
+  h.threads[0].updatedAt += 60;
+  h.emit("codex/turn/completed", { threadId: attachedChild });
+  await h.scan();
+  assert.equal(h.links[attachedChild].updatedAt, h.threads[0].updatedAt * 1000);
+  assert.ok(h.calls.every(c => c.path === "/side-chat/tree"));
+});
+
 test("derives clean title from first user prompt and formats relative time", () => {
   const { api } = harness();
   assert.equal(api.promptTitle([{ items: [{ type: "userMessage", content: [{ type: "text", text: "/btw  部分数据，索引进度\n49/2321" }] }] }]), "部分数据，索引进度 49/2321");
@@ -825,6 +988,16 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
     removeAttribute(k: string) { this.attributes.delete(k); }
     appendChild(child: MiniEl) { child.parentElement = this; this.children.push(child); return child; }
     append(...nodes: MiniEl[]) { nodes.forEach(n => this.appendChild(n)); }
+    get nextElementSibling(): MiniEl | null {
+      const siblings = this.parentElement?.children;
+      return siblings?.[siblings.indexOf(this) + 1] ?? null;
+    }
+    after(node: MiniEl) {
+      if (!this.parentElement) return;
+      node.remove();
+      node.parentElement = this.parentElement;
+      this.parentElement.children.splice(this.parentElement.children.indexOf(this) + 1, 0, node);
+    }
     remove() {
       if (!this.parentElement) return;
       this.parentElement.children = this.parentElement.children.filter(c => c !== this);
@@ -991,9 +1164,18 @@ test("sidebar pocket renders nested children, falls back when parent absent, and
   api.refreshTree();
   assert.equal(pocket?.children.length, 1);
   assert.equal(pocket?.children[0].getAttribute("data-side-chat-child-id"), childId);
-  assert.equal(pocket?.children[0].children[0].textContent, "↳");
-  assert.equal(pocket?.children[0].children[1].textContent, "部分数据，索引进度 49/2321");
-  assert.equal(pocket?.children[0].children[2].textContent, "now");
+  // Codex 切换会话后可能只重新挂载原生行，把它插在原来的侧聊列表后面。
+  const originalChild = pocket?.children[0];
+  parentRow.remove();
+  parentHost.appendChild(parentRow);
+  assert.equal(parentHost.children.at(-1), parentRow);
+  api.refreshTree();
+  api.refreshTree();
+  assert.equal(parentRow.nextElementSibling === pocket, true, "原生行重挂后子列表仍须紧跟主对话");
+  assert.equal(pocket?.children[0] === originalChild, true, "只移动列表，不重建行或丢失焦点");
+  assert.equal(parentHost.children.filter(n => n === pocket).length, 1);
+  assert.equal(pocket?.children[0].children[0].textContent, "部分数据，索引进度 49/2321");
+  assert.equal(pocket?.children[0].children[1].textContent, "now");
 
   // 点击子对话行：确认导航成功后再关闭原临时 sidechat 标签。
   pocket?.children[0].trigger("click");
@@ -1058,7 +1240,7 @@ test("清单声明 native 权限与删除路由、自带后台，并登记侧聊
     routes: ["/delete"],
   });
   assert.deepEqual(manifest.backend, { script: "backend/main.mjs" });
-  assert.equal(manifest.version, "1.1.5");
+  assert.equal(manifest.version, "1.1.6");
   const h = harness();
   assert.deepEqual(h.registrations, [
     '[data-codex-plus-ext="side-chat-save"]',
@@ -1113,7 +1295,11 @@ test("侧聊保存挂在公开的 codex/exchange 中间件上，总开关关掉�
   assert.equal(h.interceptors.length, 1, "装上即挂 codex/exchange 中间件");
   assert.equal(styleNodes.length, 1);
   assert.equal(styleNodes[0].getAttribute("data-codex-plus-ext"), "side-chat-save");
-  assert.match(styleNodes[0].textContent, /codex-side-chat-pocket/);
+  const css = styleNodes[0].textContent;
+  const parentRule = css.match(/\[data-codex-side-chat-parent="true"\]\s*\{([^}]+)\}/)?.[1];
+  assert.ok(parentRule);
+  assert.doesNotMatch(parentRule, /(?:padding|margin)[\w-]*\s*:/, "主对话沿用原生间距，不能为折叠按钮整行缩进");
+  assert.match(css, /\.codex-side-chat-pocket\s*\{[^}]*margin-inline-start:/, "仅子列表增加缩进");
 
   const wrapped = h.interceptors[0].handler({ hostId: "local", method: "turn/start", params: {}, send: async () => "sent" }, (value: any) => value);
   assert.equal(await wrapped.send(), "sent");
