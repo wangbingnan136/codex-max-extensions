@@ -1389,6 +1389,10 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
       const hiddenNow = new Set();
       const hiddenTilesNow = new Set();
       for (const bubble of document.querySelectorAll("[data-user-message-bubble]")) {
+        // 普通文本无需查询所有子段落、关联缩略图、遍历全部文本节点。
+        const text = bubble.textContent;
+        if (typeof text === "string" && !text.includes(codexPlusImageCapsuleMapMarker)
+          && !text.includes("[Image #") && !bubble.querySelector(".codex-plus-sent-img-chip")) continue;
         const map = codexPlusImageCapsuleFindRenderedMap(bubble);
         const preceding = map.blocks[0]?.previousElementSibling;
         if (preceding?.getAttribute("data-markdown-copy") === "blank-lines") {
@@ -1585,7 +1589,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
       };
     }
 
-    function refreshAll() {
+    function refreshComposers() {
       // 已经排队的输入微任务无法取消，停用后不能再写入气泡或编辑器。
       if (ctx.disposed) return;
       const nextFallback = new Set();
@@ -1600,7 +1604,28 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
       }
       fallbackMarked.clear();
       for (const el of nextFallback) fallbackMarked.add(el);
+    }
+
+    function refreshAll() {
+      if (ctx.disposed) return;
+      refreshComposers();
       enhanceSentBubbles();
+    }
+
+    // 同一批输入只同步一次编辑框，历史消息由挂载扫描处理。重编旧消息仍清理映射。
+    let inputQueued = false;
+    let editingHistory = false;
+    function scheduleInput(event) {
+      editingHistory ||= !!event?.target?.closest?.(".thread-scroll-container");
+      if (inputQueued) return;
+      inputQueued = true;
+      queueMicrotask(() => {
+        inputQueued = false;
+        const full = editingHistory;
+        editingHistory = false;
+        if (full) refreshAll();
+        else refreshComposers();
+      });
     }
 
     ctx.listen(document.defaultView, "copy", onCopy, true);
@@ -1656,7 +1681,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         refreshAll();
       });
     };
-    ctx.listen(document, "input", () => queueMicrotask(refreshAll), { capture: true, passive: true });
+    ctx.listen(document, "input", scheduleInput, { capture: true, passive: true });
     ctx.listen(document, "compositionend", scheduleFastSync, { capture: true, passive: true });
     ctx.listen(document, "paste", () => {
       scheduleFastSync();
@@ -1669,7 +1694,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
     }, { capture: true, passive: true });
     ctx.listen(document, "keyup", (e) => {
       if (e.key === "Backspace" || e.key === "Delete" || e.key === "z" || e.key === "Z") {
-        queueMicrotask(refreshAll);
+        scheduleInput(e);
       }
     }, { capture: true, passive: true });
 

@@ -152,6 +152,7 @@
     const root = document.createElement("div"); root.className = "cm-insights cm-usage";
     container.appendChild(root);
     let disposed = false, seq = 0, timer, data = null, requests = [], requestError = "";
+    let countRetries = 0;
     let provider = "", model = "", chartMode = "stack", selectedDate = "", reqFilter = "all", selectedReqKey = "";
     let drawerOpen = false, drawerRenderKey = "", quotaOpen = false, quotaState = { kind: "loading", label: t("读取额度…", "Allowance…"), detail: t("正在读取官方额度…", "Reading official allowance…"), windows: [] };
     let prices = ctx.storage.get("prices", {}) || {};
@@ -544,23 +545,46 @@
       renderDrawer(summary, { force: forceDrawer, preserveDraft: preserveDrawerDraft });
     }
 
-    async function refresh() {
+    async function refresh(continuation = false) {
+      if (disposed) return;
+      if (!continuation) countRetries = 0;
       clearTimeout(timer); const id = ++seq; root.querySelector("[data-refresh]").disabled = true;
       const period = periodInput.value;
       if (!data) { status.className = "cm-muted"; status.textContent = t("正在读取本机用量…", "Reading local usage…"); }
       try {
-        const [usage, log] = await Promise.allSettled([ctx.call("/usage/history", { period, tokenSnapshot: true }), ctx.call("/request-log/recent", { limit: 100 })]);
+        // 续读索引时只问进度，最近请求已在打开面板/手动刷新时读取。
+        const [usage, log] = await Promise.allSettled([
+          ctx.call("/usage/history", { period, tokenSnapshot: true, dashboard: true }),
+          continuation ? null : ctx.call("/request-log/recent", { limit: 100 }),
+        ]);
         if (disposed || id !== seq) return;
         if (usage.status !== "fulfilled") throw usage.reason;
         const fresh = usage.value;
         if (fresh.status === "failed" || fresh.status === "unavailable") { data = fresh; throw Error(fresh.message || t("请先在 codex-max 设置的拓展权限中开启「本机用量历史」", "Enable local usage history in codex-max extension permissions")); }
         const scan = fresh.scan || {};
         const busy = Boolean(scan.processing || scan.pendingFiles > 0);
-        if (!busy) codexMaxUsageSettled.set(period, fresh);
+        if (!continuation) {
+          requests = log.status === "fulfilled" ? (log.value?.entries || []) : [];
+          requestError = log.status === "rejected" ? String(log.reason?.message || log.reason) : "";
+        }
+        // 后台可能正与证据采集器交错写入。短暂缺少计数依据时不覆盖上次统计，也不显示零消费。
+        if (scan.countCacheAvailable === false && !scan.processing && !scan.pendingFiles) {
+          if (countRetries++ >= 2) throw Error(t("暂时无法核验用量，请稍后刷新。", "Usage could not be verified. Refresh later."));
+          status.className = "cm-muted";
+          status.textContent = t("正在核验本机用量…", "Verifying local usage…");
+          timer = setTimeout(() => refresh(true), 500 * countRetries);
+          return;
+        }
+        if (!busy) codexMaxUsageSettled.set(period, { days: fresh.days, providerNames: fresh.providerNames });
         const held = busy ? codexMaxUsageSettled.get(period) : null;
+        if (!held && scan.processing && !fresh.days?.length && scan.ready === false) {
+          status.className = "cm-muted";
+          status.textContent = t("正在读取本机用量…", "Reading local usage…");
+          timer = setTimeout(() => refresh(true), 350);
+          return;
+        }
+        const reuseView = continuation && held && data === held;
         data = held || fresh;
-        requests = log.status === "fulfilled" ? (log.value.entries || []) : [];
-        requestError = log.status === "rejected" ? String(log.reason?.message || log.reason) : "";
         const all = codexMaxUsageSummary(data.days);
         const providers = [...new Set(all.models.map((m) => m.provider).filter(Boolean))];
         const models = [...new Set(all.models.map((m) => m.model).filter(Boolean))];
@@ -594,15 +618,16 @@
         }
         status.className = "cmu-sr";
         status.textContent = pillTitle;
-        draw();
+        if (!reuseView) draw();
         // processing 只表示当前批次在运行，批次间立即续扫未完成文件，停滞异常时退回慢轮询。
         if (busy && !disposed) {
           const stalled = !scan.processing && scan.bytesRead === 0 && scan.errors > 0;
-          timer = setTimeout(refresh, stalled ? 5000 : scan.processing ? 750 : 180);
+          timer = setTimeout(() => refresh(true), stalled ? 5000 : scan.processing ? 750 : 180);
         }
       } catch (error) {
         if (!disposed && id === seq) {
           if (indexPill?.style) indexPill.style.display = "none";
+          data = null;
           status.className = "cm-note"; status.textContent = String(error?.message || error); body.textContent = "";
         }
       } finally {
@@ -633,6 +658,9 @@
       const next = btn.dataset.setPeriod;
       if (periodInput.value === next) return;
       periodInput.value = next;
+      data = null;
+      body.textContent = "";
+      if (indexPill?.style) indexPill.style.display = "none";
       selectedDate = "";
       root.querySelectorAll("[data-set-period]").forEach((b) => b.setAttribute?.("aria-selected", String(b.dataset.setPeriod === next)));
       void refresh();

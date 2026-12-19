@@ -995,3 +995,26 @@ test("扫描和兜底定时器共享一次绘制，停用取消待处理的刷�
   h.dispose();
   assert.equal(frames.size, 0);
 });
+
+test("同一气泡批量更新只处理一次，观察根没有变化时不反复扫描全文", () => {
+  const h = harness([], [], [], { withMutationObserver: true });
+  const original = h.document.querySelectorAll;
+  let globalSweeps = 0, localSweeps = 0;
+  h.document.querySelectorAll = (selector: string) => {
+    if (selector.endsWith(" p")) globalSweeps++;
+    return original(selector);
+  };
+  for (let i = 0; i < 50; ++i) h.refresh();
+  h.intervals[0]();
+  assert.equal(globalSweeps, 0);
+  const turn = fakeNode("div");
+  turn.nodeType = 1;
+  turn.querySelectorAll = (selector: string) => {
+    if (selector.endsWith(" p")) localSweeps++;
+    return [];
+  };
+  const mutation = { type: "childList", target: turn, addedNodes: [turn], removedNodes: [] };
+  h.observers[0].callback(Array(50).fill(mutation));
+  assert.equal(localSweeps, 1);
+  h.dispose();
+});

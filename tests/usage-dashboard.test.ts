@@ -245,6 +245,7 @@ test("usage page keeps reading between index batches until pending files are exh
 
 // 假页面：每个选择器对应一个节点，只记属性；返回可逐个放行的 /usage/history 回复。
 function usagePage(context: any, replies: any[]) {
+  const calls: Array<{route: string; payload: any}> = [];
   const nodes = new Map<string, any>();
   const node = (selector: string): any => {
     if (!nodes.has(selector)) nodes.set(selector, {
@@ -257,9 +258,12 @@ function usagePage(context: any, replies: any[]) {
   context.document = { createElement: () => node("root") };
   const dispose = context.codexMaxRenderUsage(node("container"), {
     storage: { get: () => ({}) },
-    call: async (route: string) => route === "/usage/history" ? { status: "partial", ...replies.shift() } : { entries: [] },
+    call: async (route: string, payload: any) => {
+      calls.push({route, payload});
+      return route === "/usage/history" ? { status: "partial", ...replies.shift() } : { entries: [] };
+    },
   });
-  return { dispose, body: node("[data-body]"), pill: node("[data-index-pill]") };
+  return { dispose, calls, status: node("[data-status]"), body: node("[data-body]"), pill: node("[data-index-pill]") };
 }
 
 function usageContext() {
@@ -326,4 +330,40 @@ test("a finished index with unverifiable records is not shown as still partial",
   await settle();
   assert.match(failed.pill.innerHTML, /已完成 · 2 个文件未读完 · 1 条记录损坏/);
   failed.dispose();
+});
+
+test("compact polling never treats an unavailable count cache as zero or rereads recent requests", async () => {
+  const { context, tick, settle } = usageContext();
+  const view = usagePage(context, [
+    { days: [], scan: { ready: false, processing: true, countCacheAvailable: false } },
+    { days: [], scan: { ready: true, processing: false, countCacheAvailable: false } },
+    { days: [usageDay(5555)], scan: { countCacheAvailable: true, uncertainCountEvents: 21 } },
+  ]);
+  await settle();
+  assert.equal(view.body.innerHTML, undefined);
+  await tick();
+  assert.match(view.status.textContent, /正在核验/);
+  await tick();
+  assert.match(view.body.innerHTML, /输入 5555 /);
+  assert.match(view.pill.innerHTML, /21 条未计入/);
+  assert.equal(view.calls.filter(c => c.route === "/request-log/recent").length, 1);
+  const reads = view.calls.filter(c => c.route === "/usage/history");
+  assert.equal(reads.length, 3);
+  assert.ok(reads.every(c => c.payload.dashboard === true && c.payload.tokenSnapshot === true));
+  view.dispose();
+});
+
+test("unavailable counts have bounded retries, and closing cancels a pending retry", async () => {
+  for (const closed of [false, true]) {
+    const { context, tick, settle } = usageContext();
+    const view = usagePage(context, Array(9).fill({ days: [], scan: { countCacheAvailable: false } }));
+    await settle();
+    if (closed) view.dispose();
+    for (let i = 0; i < 6; ++i) await tick();
+    assert.equal(view.calls.filter(c => c.route === "/usage/history").length, closed ? 1 : 3);
+    if (!closed) {
+      assert.match(view.status.textContent, /暂时无法核验/);
+      view.dispose();
+    }
+  }
 });

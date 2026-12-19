@@ -684,16 +684,17 @@ codexPlus.extension((ctx) => {
     // 全局轻量扫描会跳过对话区的回合挂载与流式内容更新（见 98-scan-schedule），
     // 这里直接观察 .thread-scroll-container，在浏览器绘制前的微任务里把新挂载气泡的指令藏掉。
     const syncObserver = () => {
-      if (typeof MutationObserver !== "function") return;
+      if (typeof MutationObserver !== "function") return false;
       const roots = [...document.querySelectorAll(".thread-scroll-container")];
       if (roots.length === observedRoots.length && roots.every((root, index) => root === observedRoots[index])) {
-        return;
+        return false;
       }
       observer?.disconnect();
       observedRoots = roots;
-      if (!roots.length) return;
+      if (!roots.length) return true;
       observer ||= new MutationObserver((mutations) => {
         let relevant = false;
+        const dirty = new Set();
         for (const mutation of mutations) {
           if (isOwnNode(mutation.target)) continue;
           if (mutation.type === "attributes") {
@@ -702,7 +703,7 @@ codexPlus.extension((ctx) => {
           }
           if (mutation.type === "characterData") {
             const scope = messageScope(mutation.target);
-            if (scope) codexPlusReplySuggestionsHideMarkers(scope);
+            if (scope) dirty.add(scope);
             relevant = true;
             continue;
           }
@@ -710,14 +711,16 @@ codexPlus.extension((ctx) => {
             if (isOwnNode(added)) continue;
             relevant = true;
             if (added?.nodeType === 1) {
-              codexPlusReplySuggestionsHideMarkers(messageScope(added) || added);
+              dirty.add(messageScope(added) || added);
             } else if (added?.nodeType === 3) {
               const scope = messageScope(mutation.target);
-              if (scope) codexPlusReplySuggestionsHideMarkers(scope);
+              if (scope) dirty.add(scope);
             }
           }
           if (mutation.removedNodes?.length) relevant = true;
         }
+        // 一次流式更新可能包含同一气泡的多条变更。绘制前只清理一次。
+        for (const scope of dirty) codexPlusReplySuggestionsHideMarkers(scope);
         if (relevant) scheduleRefresh();
       });
       for (const root of roots) {
@@ -729,23 +732,27 @@ codexPlus.extension((ctx) => {
           attributeFilter: ["data-final-response"],
         });
       }
+      return true;
     };
 
     codexPlusReplySuggestionsInstallStyle();
     syncObserver();
     codexPlusReplySuggestionsHideMarkers();
     // 刷新要量气泡可见性（读布局）：扫描与兜底定时器都排到下一帧绘制前，避免流式输出时反复强制重排。
-    const disposeScan = ctx.onScan(() => {
-      syncObserver();
-      codexPlusReplySuggestionsHideMarkers();
+    let lastSweep = Date.now();
+    const resync = () => {
+      if (document.hidden) return;
+      // 已观察的对话区会立即处理局部变更。只在换容器、无观察器或低频兜底时遍历全文。
+      const changed = syncObserver();
+      const now = Date.now();
+      if (changed || !observer || !observedRoots.length || now - lastSweep >= 5000 || now < lastSweep) {
+        lastSweep = now;
+        codexPlusReplySuggestionsHideMarkers();
+      }
       scheduleRefresh();
-    }, { phase: "light" });
-    // 兜底定时检查：扫描被节流或容器切换时补绑观察器、补藏标记并刷新建议。
-    ctx.setInterval(() => {
-      syncObserver();
-      codexPlusReplySuggestionsHideMarkers();
-      scheduleRefresh();
-    }, 1000);
+    };
+    const disposeScan = ctx.onScan(resync, { phase: "light" });
+    ctx.setInterval(resync, 1000);
     return () => {
       disposeScan?.();
       observer?.disconnect();

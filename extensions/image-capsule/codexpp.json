@@ -1,7 +1,7 @@
 {
   "id": "image-capsule",
   "name": "图片附件胶囊",
-  "version": "2.0.5",
+  "version": "2.0.6",
   "description": "像 agy-max 一样将粘贴/添加的图片以行内胶囊 [图片 N] 插入输入框光标处，支持悬停预览、点击放大、退格同步删除，并在发送时按正文顺序重排图片且向模型注入精确编号映射。",
   "engines": {
     "codexpp": 1
