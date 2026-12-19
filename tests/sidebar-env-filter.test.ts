@@ -77,10 +77,9 @@ test("主机状态提示与可见/隐藏分区规则准确覆盖在线、异常�
   const part1 = partitionHosts(hosts, {
     activeHostId: "remote-ssh:active-idle",
     manualHidden: new Set(["remote-ssh:vps"]),
-    manualShown: new Set(["remote-ssh:idle-b"]),
   });
-  assert.deepEqual(part1.visibleHosts.map((h: any) => h.hostId), ["remote-ssh:idle-b", "remote-ssh:active-idle"]);
-  assert.deepEqual(part1.hiddenHosts.map((h: any) => h.hostId), ["remote-ssh:vps", "remote-ssh:idle-a"]);
+  assert.deepEqual(part1.visibleHosts.map((h: any) => h.hostId), ["remote-ssh:idle-a", "remote-ssh:idle-b", "remote-ssh:active-idle"]);
+  assert.deepEqual(part1.hiddenHosts.map((h: any) => h.hostId), ["remote-ssh:vps"]);
 
   const allIdle = [
     { hostId: "remote-ssh:off-1", connected: false, state: "disconnected", projectCount: 0, threadCount: 0 },
@@ -267,7 +266,7 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}, options: { w
 
 test("方案3顶栏零占位胶囊、无框顶层搜索下拉、隐藏偏好与卸载清理均只依赖公开接口", () => {
   assert.equal(manifest.id, "sidebar-env-filter");
-  assert.equal(manifest.version, "1.2.4");
+  assert.equal(manifest.version, "1.2.5");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.permissions.routes, ["/connections/catalog"]);
 
@@ -301,9 +300,10 @@ test("方案3顶栏零占位胶囊、无框顶层搜索下拉、隐藏偏好与�
   assert.match(portal.innerHTML, /全部环境/);
   assert.match(portal.innerHTML, /本机/);
   assert.match(portal.innerHTML, /tencent-vps/);
-  assert.match(portal.innerHTML, /展开其余 3 台主机/);
+  assert.match(portal.innerHTML, /idle-box/);
+  assert.doesNotMatch(portal.innerHTML, /展开其余/);
 
-  // 搜索框可跨已隐藏主机搜到暂停的 colab-old。
+  // 搜索框可搜到暂停的 colab-old。
   portal.dispatch("input", {
     isComposing: false,
     target: fakeTarget({ "data-codex-env-search": "true" }, { value: "colab", selectionStart: 5 }),
@@ -447,4 +447,23 @@ test("缺少原生顶栏两列结构与 document.body 时平稳回退到 header 
   assert.match(root.innerHTML, /data-inline="true"/);
   h.dispose();
   assert.equal(h.nodesById.size, 0);
+});
+
+test("清除最后一台 SSH 后退出旧筛选，历史会话不会复活主机", () => {
+  const id = "remote-ssh-discovered:old";
+  const h = lifecycleHarness({filter: "host:" + id}, {withTopbar:true, withBody:true});
+  const row = h.marked[0] as any;
+  row.setAttribute("data-app-action-sidebar-thread-host-id", id);
+  row.closest = () => null;
+  h.rows.push(row);
+  h.publish({ready:true, hosts:{[id]:{displayName:"old",autoConnect:false}}});
+  assert.equal(h.storage.get("filter"), "host:" + id);
+  h.publish({ready:true, hosts:{}});
+  h.scans.forEach(scan => scan());
+  assert.equal(h.storage.get("filter"), "all");
+  const root = h.nodesById.get("codex-plus-sidebar-env-switcher");
+  root.dispatch("click", {target:fakeTarget({"data-codex-env-toggle":"true"}),preventDefault(){},stopPropagation(){}});
+  assert.doesNotMatch(h.nodesById.get("codex-plus-sidebar-env-menu-portal").innerHTML, /remote-ssh-discovered:old/);
+  assert.equal(row.hasAttribute("data-codex-plus-env-hidden"), false);
+  h.dispose();
 });
