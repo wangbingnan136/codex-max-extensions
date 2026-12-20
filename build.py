@@ -51,11 +51,31 @@ def validate_manifest(package, files):
     if not isinstance(renderer, list) or not renderer:
         raise ValueError(f"{package.name} 缺少 renderer")
     scripts = list(renderer)
+
+    def entrypoint(record, field="script"):
+        if not isinstance(record, dict) or not isinstance(record.get(field), str):
+            raise ValueError(f"{package.name} 入口声明无效：{field}")
+        return record[field]
+
     if "backend" in data:
-        scripts.append(data["backend"]["script"])
+        scripts.append(entrypoint(data["backend"]))
+    if "settings" in data:
+        scripts.append(entrypoint(data["settings"], "page"))
+    groups = [data.get("tools", [])]
+    for key in ("hooks", "toolPipeline"):
+        mapping = data.get(key, {})
+        if not isinstance(mapping, dict):
+            raise ValueError(f"{package.name} 入口声明无效：{key}")
+        groups.extend(mapping.values())
+    for group in groups:
+        if not isinstance(group, list):
+            raise ValueError(f"{package.name} 入口声明必须为数组")
+        scripts.extend(entrypoint(record) for record in group)
     if "cleanup" in data:
         scripts.append(data["cleanup"])
     launch = data.get("launch", {})
+    if not isinstance(launch, dict):
+        raise ValueError(f"{package.name} 启动入口声明无效")
     scripts.extend(launch[key] for key in ("before", "after") if key in launch)
     for script in scripts:
         if not isinstance(script, str) or script not in files:

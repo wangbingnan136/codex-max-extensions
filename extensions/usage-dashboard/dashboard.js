@@ -560,7 +560,10 @@
         if (disposed || id !== seq) return;
         if (usage.status !== "fulfilled") throw usage.reason;
         const fresh = usage.value;
-        if (fresh.status === "failed" || fresh.status === "unavailable") { data = fresh; throw Error(fresh.message || t("请先在 codex-max 设置的拓展权限中开启「本机用量历史」", "Enable local usage history in codex-max extension permissions")); }
+        if (fresh.status === "failed" || fresh.status === "unavailable") {
+          if (fresh.status === "unavailable") codexMaxUsageSettled.clear();
+          throw Error(fresh.message || t("请先在 codex-max 设置的拓展权限中开启「本机用量历史」", "Enable local usage history in codex-max extension permissions"));
+        }
         const scan = fresh.scan || {};
         const busy = Boolean(scan.processing || scan.pendingFiles > 0);
         if (!continuation) {
@@ -577,10 +580,12 @@
         }
         if (!busy) codexMaxUsageSettled.set(period, { days: fresh.days, providerNames: fresh.providerNames });
         const held = busy ? codexMaxUsageSettled.get(period) : null;
-        if (!held && scan.processing && !fresh.days?.length && scan.ready === false) {
+        if (!held && busy && (scan.countCacheAvailable === false ||
+            (scan.ready === false && !fresh.days?.length))) {
           status.className = "cm-muted";
           status.textContent = t("正在读取本机用量…", "Reading local usage…");
-          timer = setTimeout(() => refresh(true), 350);
+          const stalled = !scan.processing && scan.bytesRead === 0 && scan.errors > 0;
+          timer = setTimeout(() => refresh(true), stalled ? 5000 : 350);
           return;
         }
         const reuseView = continuation && held && data === held;
@@ -628,6 +633,9 @@
         if (!disposed && id === seq) {
           if (indexPill?.style) indexPill.style.display = "none";
           data = null;
+          drawerOpen = false;
+          renderDrawer();
+          hideTip();
           status.className = "cm-note"; status.textContent = String(error?.message || error); body.textContent = "";
         }
       } finally {

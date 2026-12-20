@@ -1415,3 +1415,35 @@ test("Ultra 回执不能触发降级或宣称提速，延迟落盘至多补查�
   assert.equal(calls,2);
   assert.equal(request().serviceTier,"ultrafast");
 });
+
+test("宿主会话事件按 data.turn 隔离旧轮，旧消息不能提前查询或清除新轮降档", async () => {
+  const h = createHarness({ catalogModel: receiptModel, buttonLabel: receiptModel, config: { defaultTier: "ultrafast" } });
+  await h.settle();
+  let calls = 0;
+  h.ctx.backend.call = (async () => { calls++; return "priority"; }) as any;
+  h.runRequest("turn/start", { threadId: receiptThread, model: receiptModel, turnId: "new", input: [{ type: "text", text: "current" }] });
+  for (const type of ["assistant/message", "turn/complete", "turn/aborted"])
+    h.emitSessionEvent({ type, data: { turn: "old" } }, receiptThread);
+  await h.settle();
+  assert.equal(calls, 0);
+  assert.equal(h.primary.container.children[0].dataset.delivery, "pending");
+  h.emitCodexError("service_tier ultrafast is not supported on your ChatGPT Pro plan", receiptThread);
+  await h.settle();
+  assert.equal(h.startedTurns.length, 1);
+});
+
+test("宿主仅发送会话事件时绑定当前轮，中止后不重发、不悬挂回执", async () => {
+  const h = createHarness({ catalogModel: receiptModel, buttonLabel: receiptModel, config: { defaultTier: "ultrafast" } });
+  await h.settle();
+  let calls = 0;
+  h.ctx.backend.call = (async () => { calls++; return "priority"; }) as any;
+  h.runRequest("turn/start", { threadId: receiptThread, model: receiptModel, input: [{ type: "text", text: "cancel" }] });
+  h.emitSessionEvent({ type: "turn/start", data: { turn: "current" } }, receiptThread);
+  h.emitSessionEvent({ type: "turn/complete", data: { turn: "previous" } }, receiptThread);
+  h.emitSessionEvent({ type: "turn/aborted", data: { turn: "current" } }, receiptThread);
+  h.emitCodexError("service_tier ultrafast is not supported on your ChatGPT Pro plan", receiptThread);
+  await h.settle();
+  assert.equal(h.startedTurns.length, 0);
+  assert.equal(calls, 0);
+  assert.notEqual(h.primary.container.children[0].dataset.delivery, "pending");
+});

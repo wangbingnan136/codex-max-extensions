@@ -153,10 +153,10 @@ codexPlus.extension({
       slotHandle.refresh();
     }
 
-    function beginDelivery(threadId, model, tier, historical = false) {
+    function beginDelivery(threadId, model, tier, historical = false, turnId = "") {
       if (currentProviderName().toLowerCase() !== "magpie") return forgetDelivery(threadId);
       const item = {
-        threadId, model, tier, finished: historical, delivery: "pending",
+        threadId, model, tier, turnId, finished: historical, delivery: "pending",
         since: Date.now() - (historical ? 24 * 3600000 : 0),
       };
       rememberDelivery(threadId, item);
@@ -460,7 +460,7 @@ codexPlus.extension({
       if (method === "turn/start") {
         clearPendingProbe(threadId);
         if (applied.injected) {
-          try { beginDelivery(threadId, model, applied.params.serviceTier); } catch {}
+          try { beginDelivery(threadId, model, applied.params.serviceTier, false, params.turnId); } catch {}
         } else forgetDelivery(threadId);
       }
       if (method === "turn/start" && effectiveTier === "ultrafast" && Array.isArray(params.input) && params.input.length > 0) {
@@ -494,12 +494,15 @@ codexPlus.extension({
       return null;
     }
 
-    ctx.on("codex/turn/started", (params) => {
-      const item = deliveries.get(bareSessionId(params?.threadId));
-      if (item?.tier && !item.turnId) item.turnId = params?.turn?.id;
-      const probe = matchingProbe(params?.threadId, params?.turn?.id);
-      if (probe && !probe.turnId) probe.turnId = params?.turn?.id || "";
-    });
+    function bindTurn(threadId, turnId) {
+      if (!turnId) return;
+      const item = deliveries.get(bareSessionId(threadId));
+      if (item?.tier && !item.finished && !item.turnId) item.turnId = turnId;
+      const probe = matchingProbe(threadId, turnId);
+      if (probe && !probe.turnId) probe.turnId = turnId;
+    }
+
+    ctx.on("codex/turn/started", (params) => bindTurn(params?.threadId, params?.turn?.id));
 
     async function handlePotentialUltrafastRejection(errorText, threadId, turnId) {
       if (runtimeConfig.autoDowngradeToFast === false) return;
@@ -565,9 +568,21 @@ codexPlus.extension({
     });
 
     ctx.on("session/event", (event, meta) => {
-      if (event?.type === "turn/complete") finishDelivery(meta?.sessionId || event.sessionId, event.turnId || meta?.turnId);
-      if (event?.type !== "assistant/message" && event?.type !== "turn/complete") return;
-      const probe = matchingProbe(meta?.sessionId || event.sessionId, event.turnId || meta?.turnId);
+      const id = bareSessionId(meta?.sessionId || event?.sessionId);
+      if (!id) return;
+      const turn = event?.data?.turn || event?.turnId || meta?.turnId;
+      if (event?.type === "turn/start") return bindTurn(id, turn);
+      if (!["assistant/message", "turn/complete", "turn/aborted"].includes(event?.type)) return;
+      if (event.type === "turn/complete") finishDelivery(id, turn);
+      if (event.type === "turn/aborted") {
+        const item = deliveries.get(id);
+        if (item?.tier && !item.finished && (!turn || !item.turnId || turn === item.turnId)) {
+          item.finished = true;
+          item.delivery = "unknown";
+          slotHandle.refresh();
+        }
+      }
+      const probe = matchingProbe(id, turn);
       if (probe) pendingProbes.delete(probe.threadId);
     });
 

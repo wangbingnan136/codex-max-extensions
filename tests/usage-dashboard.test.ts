@@ -367,3 +367,36 @@ test("unavailable counts have bounded retries, and closing cancels a pending ret
     }
   }
 });
+
+test("首轮缺少计数依据时，批次间不把空数据或部分计数当成真实用量", async () => {
+  const { context, tick, settle } = usageContext();
+  const view = usagePage(context, [
+    { days: [], scan: { processing: false, pendingFiles: 5, countCacheAvailable: false } },
+    { days: [usageDay(123)], scan: { processing: true, pendingFiles: 3, countCacheAvailable: false } },
+    { days: [usageDay(456)], scan: { processing: false, pendingFiles: 0, countCacheAvailable: true } },
+  ]);
+  await settle();
+  assert.equal(view.body.innerHTML, undefined);
+  await tick();
+  assert.equal(view.body.innerHTML, undefined);
+  await tick();
+  assert.match(view.body.innerHTML, /输入 456 /);
+  assert.equal(view.calls.filter(c => c.route === "/request-log/recent").length, 1);
+  view.dispose();
+});
+
+test("用量历史权限关闭后重开页面，不能恢复之前缓存的统计", async () => {
+  const { context, settle } = usageContext();
+  for (const result of [
+    { days: [usageDay(4321)], scan: { processing: false } },
+    { status: "unavailable", message: "未允许读取" },
+  ]) {
+    const page = usagePage(context, [result]);
+    await settle();
+    page.dispose();
+  }
+  const page = usagePage(context, [{ days: [], scan: { ready: false, processing: true } }]);
+  await settle();
+  assert.equal(page.body.innerHTML, undefined);
+  page.dispose();
+});

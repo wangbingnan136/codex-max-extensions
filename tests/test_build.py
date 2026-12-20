@@ -31,6 +31,17 @@ class PackageTests(unittest.TestCase):
                 build.build_catalog(self.sources, self.output)
             self.assertFalse(self.output.exists())
 
+    def test_verify_all_declared_entrypoints(self):
+        for extra in ({"settings": {"page": "settings.html"}}, {"tools": [{"script": "tool.mjs"}]},
+                      {"hooks": {"Stop": [{"script": "hooks/stop.mjs"}]}},
+                      {"toolPipeline": {"execute": [{"script": "../execute.mjs"}]}}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "入口"):
+                self.manifest.write_text(json.dumps({**self.info, **extra}))
+                build.validate_manifest(self.package, build.collect_files(self.package))
+        for extra in ({"tools": [{}]}, {"hooks": {"Stop": "main.js"}}, {"settings": []}):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                build.validate_manifest(self.package, {"codexpp.json": json.dumps({**self.info, **extra}), "main.js": b""})
+
     def test_symlinks_are_rejected(self):
         original = self.root / "copy"
         self.package.rename(original)
