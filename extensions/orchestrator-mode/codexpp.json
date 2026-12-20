@@ -1,0 +1,37 @@
+{
+  "id": "orchestrator-mode",
+  "name": "Orchestrator 模式与阶段提示",
+  "version": "0.2.8",
+  "description": "配合 Orchestrator 使用。显示对话阶段，规划时限制写入，执行到期后要求复核。调用计数保存在本机，普通卸载保留。",
+  "engines": {
+    "codexpp": 1
+  },
+  "renderer": [
+    "renderer.js"
+  ],
+  "permissions": {
+    "routes": [
+      "/user-scripts/list"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "script": "hooks/phase.mjs",
+        "timeout": 12
+      }
+    ],
+    "Stop": [
+      {
+        "script": "hooks/phase.mjs",
+        "timeout": 12
+      }
+    ]
+  },
+  "backend": {
+    "script": "backend/review.mjs",
+    "provides": [
+      "orchModeReview"
+    ]
+  }
+}

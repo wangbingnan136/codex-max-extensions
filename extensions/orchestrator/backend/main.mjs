@@ -76,6 +76,8 @@ export function createStore(file) {
       const current = get(threadId);
       if (!current) return { ok: false, reason: "This conversation is not registered for Orchestrator." };
       if (!String(text ?? "").trim()) return { ok: false, reason: "The hand-off cannot be empty." };
+      if (kind === "enter" && sourceTurn && current.executionTurn && current.executionTurn !== sourceTurn)
+        return { ok: false, reason: "This report belongs to a different execution turn." };
       const step = handoffTransition(current.phase, kind);
       if (step.error) return { ok: false, reason: step.error };
       set(threadId, { phase: step.phase, pending: { kind, text: String(text), ...(sourceTurn ? { sourceTurn } : {}) } });
@@ -114,6 +116,14 @@ export default ({ dataDir, provide, emit, codexHome }) => {
     set(id, patch) {
       if (claims.has(id)) throw new Error("会话正在交接");
       return store.set(id, patch);
+    },
+    // 复核提示可能来自另一扇窗口或延迟的事件，不能覆盖已交回的报告或重建已退出的会话。
+    requestReview(id, turn) {
+      const row = store.get(id);
+      if (row?.phase !== "executing" || row.pending || claims.has(id)) return false;
+      if (turn && row.executionTurn && turn !== row.executionTurn) return false;
+      store.set(id, { phase: "review-due" });
+      return true;
     },
     drop(id) { claims.delete(id); store.drop(id); },
     gate: ({ threadId, tool }) => gateDecision(store.get(threadId)?.phase, tool),
@@ -154,12 +164,12 @@ export default ({ dataDir, provide, emit, codexHome }) => {
       if (claims.get(id) !== token) throw new Error("交接已取消");
       store.set(id, { pending: { ...store.get(id).pending, appended: true } });
     },
-    finish(id, token, started) {
+    finish(id, token, started, turn) {
       if (claims.get(id) !== token) return false;
       try {
         if (started) {
           const phase = store.get(id).pending.kind === "exit" ? "executing" : "planning";
-          store.set(id, { phase, pending: null, steps: 0 });
+          store.set(id, { phase, pending: null, steps: 0, executionTurn: phase === "executing" ? turn || null : null });
         }
         return true;
       } finally {

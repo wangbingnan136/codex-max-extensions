@@ -13,7 +13,7 @@ REPO = "https://github.com/wangbingnan136/codex-max-extensions"
 PAGES = "https://wangbingnan136.github.io/codex-max-extensions/"
 RELEASE = REPO + "/releases/latest"
 GROUPS = {
-    "写作与对话": ("orchestrator", "image-capsule", "plan-corner-note", "reply-suggestions", "conversation-view", "side-chat-save", "turn-rewind", "thread-scroll-restore", "markdown-export"),
+    "写作与对话": ("orchestrator", "orchestrator-mode", "image-capsule", "plan-corner-note", "reply-suggestions", "conversation-view", "side-chat-save", "turn-rewind", "thread-scroll-restore", "markdown-export"),
     "项目与会话": ("task-board", "session-delete", "thread-id-badge", "sidebar-env-filter", "installed-plugins", "ssh-connection-guard"),
     "用量与运行": ("usage-statusline", "usage-dashboard", "memory-guard", "capacity-auto-retry", "relay-fast"),
     "外观": ("color-themes",),
@@ -71,6 +71,7 @@ compat = """
 ## 兼容性、权限与数据
 
 - Orchestrator 为可选实验拓展。先在拓展设置里选择规划和执行模型，再选用 Orchestrator 新建对话。允许两项交接工具，并按需信任 PreToolUse 钩子。旧宿主需要保留成对的工具调用与结果。详情见[编排说明](docs/API.md#orchestrator)。
+- 「Orchestrator 模式与阶段提示」需同时启用原版 Orchestrator。它读取原版模型设置，在输入框显示阶段。规划限制和到期交回需要信任 codex-max 的 PreToolUse 和 Stop 分发钩子。普通卸载保留本地计数。见[使用与限制](docs/API.md#orchestrator-mode)。
 - 会话删除、侧边对话保存、轮次回退及切换会话保留位置使用原生权限。原生接口随宿主版本变化，旧宿主可能拒绝安装。轮次回退为实验性功能。
 - 用量统计需要允许读取本机用量历史。SSH 连接保护与环境筛选使用宿主共享的连接状态接口，可以分别安装。
 - 任务面板与侧边对话保存从 1.1.0 起由各自后台管理数据。兼容宿主首次启动时迁移旧任务和侧聊账本。普通卸载会保留这些数据。部分宿主在清除拓展数据时仍会保留任务文件和侧聊账本，具体以宿主版本为准。
@@ -161,6 +162,6 @@ for path, content in ((readme, readme_content), (ROOT / "docs/index.html", page)
     if options.check:
         if not path.exists() or path.read_text(encoding="utf-8") != content:
             raise SystemExit(f"需重新生成：{path.relative_to(ROOT)}")
-    else:
+    elif not path.exists() or path.read_text(encoding="utf-8") != content:
         path.write_text(content, encoding="utf-8")
 print(f"{count} extensions across {len(GROUPS)} groups")

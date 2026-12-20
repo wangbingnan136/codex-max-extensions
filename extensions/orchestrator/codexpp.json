@@ -1,7 +1,7 @@
 {
   "id": "orchestrator",
   "name": "Orchestrator 双模型编排",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "在模型列表中选择 Orchestrator，让两个模型在同一对话中分工规划与执行。每 30 次工具调用或用户插话时提示复核。设置页自动列出可用模型和各自支持的思考强度。",
   "engines": { "codexpp": 1 },
   "renderer": ["engine.js", "settings.js", "main.js"],
