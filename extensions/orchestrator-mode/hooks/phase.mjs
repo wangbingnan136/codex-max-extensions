@@ -225,6 +225,8 @@ export default async function gate(payload, { service, event, sessionQuery }) {
         ? deny("Missing Orchestrator turn identifier. Hand back for review.")
         : null;
     const stop = event === "Stop";
+    // 会话日志可能滞后于新轮启动，先按原版已确认的执行轮次过滤。
+    if (stop && row.executionTurn && row.executionTurn !== turn) return null;
     if (stop && !(await activeTurn(sessionQuery, id, turn))) return null;
     const res = await service("orchModeReview").check({
       id,

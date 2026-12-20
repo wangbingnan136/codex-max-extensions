@@ -414,3 +414,63 @@ test("管理器刷新时重新读取当前 profile 的目录，损坏时不会�
   write("pick.json", "{");
   assert.deepEqual(methods.models(), []);
 });
+
+async function executingRig(t: any) {
+  const h = rig(t);
+  await h.select("mine");
+  h.status("mine", "running", "first");
+  await exitTool({ plan: "do it" }, { threadId: "mine", service: h.service });
+  h.status("mine", "idle", "first");
+  await flush();
+  assert.equal(h.api.get("mine").phase, "executing");
+  return h;
+}
+
+test("执行计数忽略迟到的上一轮事件和重复调用，恰好第 30 次才复核", async t => {
+  const h = await executingRig(t);
+  const call = (callId: string, turn = "next-1") => h.event("mine", "tool/call", { callId, turn, name: "Read" });
+  call("old", "first");
+  call("same");
+  call("same");
+  for (let i = 0; i < 28; i++) call("read-" + i);
+  await flush();
+  assert.equal(h.api.get("mine").phase, "executing");
+  assert.equal(h.steers.length, 0);
+  call("last");
+  await flush();
+  assert.equal(h.api.get("mine").phase, "review-due");
+  assert.equal(h.steers.length, 1);
+  assert.equal(h.steers[0][2], "next-1");
+});
+
+test("迟到的第 30 次调用不能把已交回的报告改回待复核", async t => {
+  const h = await executingRig(t);
+  const call = (n: number) => h.event("mine", "tool/call", { callId: String(n), turn: "next-1", name: "Read" });
+  for (let i = 1; i < 30; i++) call(i);
+  assert.ok(h.api.handoff({ threadId: "mine", sourceTurn: "next-1", kind: "enter", text: "done" }).ok);
+  call(30);
+  await flush();
+  assert.equal(h.api.get("mine").phase, "handback");
+  assert.equal(h.api.get("mine").pending.text, "done");
+  assert.equal(h.steers.length, 0);
+  h.status("mine", "idle", "next-1");
+  await flush();
+  assert.equal(h.starts.length, 2);
+  assert.equal(h.api.get("mine").phase, "planning");
+});
+
+test("旧轮插话与迟到的交回不能接管新执行轮，退出后不会重建会话", async t => {
+  const h = await executingRig(t);
+  const input = [{ type: "text", text: "hello" }];
+  const stale = { threadId: "mine", expectedTurnId: "old", input };
+  assert.equal(await h.request("turn/steer", stale), stale);
+  assert.equal(h.api.get("mine").phase, "executing");
+  assert.equal(h.api.handoff({ threadId: "mine", kind: "enter", sourceTurn: "old", text: "stale" }).ok, false);
+  const current = { ...stale, expectedTurnId: "next-1" };
+  assert.equal((await h.request("turn/steer", current)).input.length, 2);
+  assert.equal(h.api.get("mine").phase, "review-due");
+  assert.equal(h.api.requestReview("mine", "next-1"), false);
+  h.api.drop("mine");
+  assert.equal(h.api.requestReview("mine", "next-1"), false);
+  assert.equal(h.api.get("mine"), null);
+});

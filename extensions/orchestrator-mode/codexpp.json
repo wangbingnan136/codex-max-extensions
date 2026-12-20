@@ -1,7 +1,7 @@
 {
   "id": "orchestrator-mode",
   "name": "Orchestrator 模式与阶段提示",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "配合 Orchestrator 使用。显示对话阶段，规划时限制写入，执行到期后要求复核。调用计数保存在本机，普通卸载保留。",
   "engines": {
     "codexpp": 1

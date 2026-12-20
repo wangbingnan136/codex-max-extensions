@@ -9,13 +9,17 @@ export default ({ provide, dataDir }) => {
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
+  const invalid = () => { throw Error("Invalid review-counts.json"); };
+  if (!rows || typeof rows !== "object" || Array.isArray(rows)) invalid();
   let counts = new Map();
   for (const [key, value] of Object.entries(rows)) {
     const row = Array.isArray(value) ? { calls: value } : value;
-    if (Array.isArray(row?.calls) && row.calls.every((callId) => typeof callId === "string"))
-      counts.set(key, row);
+    if (!Array.isArray(row?.calls) || !row.calls.every((id) => typeof id === "string") ||
+        ("requested" in row && typeof row.requested !== "boolean")) invalid();
+    counts.set(key, row);
   }
   function save(next) {
+    fs.mkdirSync(dataDir, { recursive: true });
     const tmp = file + "." + randomUUID() + ".tmp";
     try {
       fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(next)), { flag: "wx", mode: 0o600 });
@@ -26,6 +30,7 @@ export default ({ provide, dataDir }) => {
   }
   function check({ id, turn, call, stop, required }) {
     if (!id || !turn) throw Error("Missing turn");
+    if (call != null && typeof call !== "string") throw Error("Invalid call ID");
     const key = id + ":" + turn;
     const previous = counts.get(key) || { calls: [] };
     const calls = previous.calls;

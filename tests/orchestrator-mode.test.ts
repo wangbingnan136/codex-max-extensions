@@ -495,3 +495,45 @@ test("待复核、交回和复核阶段按会话区分，热重载后清除过�
   await settle();
   assert.equal(reloaded.stage(), "规划");
 });
+
+test("普通会话引用协议说明时不添加角色指令、不改模型或绑定首轮", async context => {
+  const { origin } = fixture(context);
+  const client = page(origin);
+  context.after(() => client.close());
+  await settle();
+  const note = "An Orchestrator runs this conversation. Example: Opening ticket: 123";
+  for (const method of ["thread/start", "turn/start", "thread/resume"]) {
+    const input = { model: config.planner, developerInstructions: note, clientUserMessageId: "sample" };
+    assert.deepEqual(await client.rpc(method, input), input);
+  }
+  const injection = { threadId: other, items: [{ role: "developer", content: [{ type: "input_text", text: note }] }] };
+  assert.deepEqual(await client.rpc("thread/inject_items", injection), injection);
+  client.emit("session/event", { type: "turn/start", data: { clientUserMessageId: "sample" } }, { sessionId: other });
+  await settle();
+  assert.equal(origin.get(other), null);
+});
+
+test("计数文件结构损坏不能静默清空，首次运行可创建独立数据目录", async context => {
+  const { counts, restart } = fixture(context);
+  for (const data of [[], { sample: { calls: [1] } }, { sample: { calls: [], requested: "false" } }]) {
+    fs.writeFileSync(counts, JSON.stringify(data));
+    assert.throws(restart, /review-counts/);
+    assert.equal(fs.readFileSync(counts, "utf8"), JSON.stringify(data));
+  }
+  let counter: any;
+  review({ dataDir: path.join(path.dirname(counts), "fresh"), provide: (_: string, api: any) => { counter = api; } });
+  for (let i = 0; i < 260; i++) counter.check({ id: thread, turn: "turn-" + i, call: "call" });
+  const saved = JSON.parse(fs.readFileSync(path.join(path.dirname(counts), "fresh", "review-counts.json"), "utf8"));
+  assert.equal(Object.keys(saved).length, 256);
+  assert.ok(!saved[thread + ":turn-0"]);
+  assert.deepEqual(saved[thread + ":turn-259"].calls, ["call"]);
+});
+
+test("会话日志尚未刷新时，旧轮 Stop 不能替新轮消耗复核机会", async context => {
+  const { origin, stop, counts } = fixture(context);
+  origin.set(thread, { phase: "review-due", executionTurn: "second" });
+  assert.equal(await stop(), null);
+  assert.equal(await stop(true), null);
+  assert.equal(origin.get(thread).phase, "review-due");
+  assert.equal(fs.existsSync(counts), false);
+});

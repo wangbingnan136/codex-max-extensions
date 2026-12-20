@@ -41,6 +41,12 @@ codexPlus.extension({
       await ctx.orchestrator.set(id, { phase, ...extra });
       phases.set(id, phase);
     };
+    const requestReview = async (id, turn) => {
+      if (!await ctx.orchestrator.requestReview(id, turn)) return false;
+      if (disposed || phases.get(id) !== "executing" || (turn && turns.has(id) && turns.get(id) !== turn)) return false;
+      phases.set(id, "review-due");
+      return true;
+    };
     const forget = async id => {
       await ctx.orchestrator.drop(id);
       stopWatch(id);
@@ -128,7 +134,12 @@ codexPlus.extension({
         const request = key ? orchWithModel(params, ORCH_VIRTUAL_MODEL) : params;
         const result = orchRewriteRequest(method, request, { ...cfg(), ticket: key, phaseOf: id => phases.get(id) });
         if (!result) return next(value);
-        if (result.phase) void setPhase(String(params.threadId), result.phase).catch(report);
+        if (result.phase === "review-due") {
+          const id = String(params.threadId);
+          return requestReview(id, params.expectedTurnId || turns.get(id))
+            .catch(error => { report(error); return false; })
+            .then(changed => next(changed ? { ...value, params: result.params } : value));
+        }
         return next({ ...value, params: result.params });
       };
       if (opening && !ticket && orchModelOf(params) === ORCH_VIRTUAL_MODEL) {
@@ -205,7 +216,7 @@ codexPlus.extension({
       if (cancelled() || advancing.has(tid)) return;
       advancing.add(tid);
       let claim;
-      let started = false;
+      let startedTurn = null;
       try {
         await ready;
         await receipts.get(tid);
@@ -229,7 +240,7 @@ codexPlus.extension({
           ...(effort ? { effort } : {}),
         });
         if (!turn?.id || ["failed", "interrupted", "cancelled"].includes(turn.status)) throw Error("宿主未确认下一轮已启动");
-        started = true;
+        startedTurn = turn.id;
         steps.delete(tid);
         phases.set(tid, toExecutor ? "executing" : "planning");
         turns.set(tid, turn.id);
@@ -237,7 +248,7 @@ codexPlus.extension({
       } catch (error) {
         report("接力失败，交接内容已保留。" + (error?.message || error));
       } finally {
-        if (claim) await ctx.orchestrator.finish(tid, claim.token, started).catch(report);
+        if (claim) await ctx.orchestrator.finish(tid, claim.token, !!startedTurn, startedTurn).catch(report);
         advancing.delete(tid);
       }
     }
@@ -269,11 +280,20 @@ codexPlus.extension({
         return;
       }
       if (event?.type !== "tool/call" || phases.get(tid) !== "executing") return;
-      const count = (steps.get(tid) || 0) + 1;
-      steps.set(tid, count);
-      if (count % ORCH_REVIEW_EVERY !== 0) return;
-      void setPhase(tid, "review-due").then(() => ctx.sessions.steer(tid,
-        [orchText(orchReviewRequest({ ...cfg(), since: count }))], event.data?.turn)).catch(report);
+      const turn = data?.turn || turns.get(tid);
+      if (turn && turns.has(tid) && turns.get(tid) !== turn) return;
+      let step = steps.get(tid);
+      if (!step || step.turn !== turn) {
+        step = { turn, calls: new Set(), count: 0 };
+        steps.set(tid, step);
+      }
+      if (step.count >= ORCH_REVIEW_EVERY || (call && step.calls.has(call))) return;
+      if (call) step.calls.add(call);
+      if (++step.count !== ORCH_REVIEW_EVERY) return;
+      void requestReview(tid, turn).then(changed => {
+        if (changed && steps.get(tid) === step) return ctx.sessions.steer(tid,
+          [orchText(orchReviewRequest({ ...cfg(), since: step.count }))], turn);
+      }).catch(report);
     });
 
     ctx.effect(() => () => {
