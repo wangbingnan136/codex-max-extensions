@@ -1,8 +1,8 @@
 {
   "id": "sidebar-env-filter",
   "name": "侧栏环境切换器",
-  "version": "1.2.5",
-  "description": "在侧栏顶栏标题旁以零占位小胶囊和无框搜索下拉菜单按本机或指定 SSH 服务器筛选项目与会话。",
+  "version": "1.3.0",
+  "description": "在侧栏顶栏标题旁以零占位小胶囊和下拉菜单按默认本机/远程、指定 SSH 服务器或自定义项目分组筛选侧栏，支持菜单内新建分组并自由移动本机与远程项目。",
   "engines": { "codexpp": 1 },
   "renderer": ["main.js"],
   "permissions": { "routes": ["/connections/catalog"] }

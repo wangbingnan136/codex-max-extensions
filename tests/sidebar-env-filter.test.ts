@@ -10,9 +10,15 @@ function pureFunctions() {
     return {
       classifyProject: classifyCodexSidebarProject,
       classifyThread: classifyCodexSidebarThread,
+      readProjectIdentity: readCodexSidebarProjectIdentity,
+      readThreadProjectMeta: readCodexSidebarThreadProjectMeta,
+      resolveThreadProjectKey: resolveCodexSidebarThreadProjectKey,
       matches: codexPlusSidebarEnvMatches,
       normalize: normalizeCodexPlusSidebarEnv,
+      normalizeCustomGroups: normalizeCodexPlusSidebarCustomGroups,
+      normalizeProjectGroups: normalizeCodexPlusSidebarProjectGroups,
       hostGone: codexPlusSidebarEnvHostGone,
+      groupGone: codexPlusSidebarEnvGroupGone,
       describeStatus: describeCodexSidebarHostStatus,
       partitionHosts: partitionCodexSidebarHosts,
       buildDynamicCss: buildCodexSidebarEnvDynamicCss,
@@ -212,9 +218,11 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}, options: { w
   const marked = [local, remote, hiddenBadge];
   const projects: any[] = [];
   const rows: any[] = [];
+  const activityLists: any[] = [];
   const scroll = { querySelectorAll: (selector: string) => {
     if (selector.startsWith("[data-sidebar-project-container-id]")) return projects;
     if (selector === "[data-app-action-sidebar-thread-row]") return rows;
+    if (selector === '[data-sidebar-archive-list^="activity:"]') return activityLists;
     return [];
   } };
   const navRoot = {
@@ -257,7 +265,7 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}, options: { w
   load();
   return {
     ctx, nodesById, styles, scans, listeners, eventListeners, connectionListeners, disposers, settingsReads, settingsWrites,
-    storage, marked, topRow, header, body, load, projects, rows,
+    storage, marked, topRow, header, body, load, projects, rows, activityLists,
     dispose() { disposers.splice(0).reverse().forEach((fn) => fn()); },
     publish(next: any) { snapshot = next; [...connectionListeners].forEach((fn) => fn(snapshot)); },
     openSettings: () => settingsOpened,
@@ -266,7 +274,7 @@ function lifecycleHarness(initialStorage: Record<string, any> = {}, options: { w
 
 test("方案3顶栏零占位胶囊、无框顶层搜索下拉、隐藏偏好与卸载清理均只依赖公开接口", () => {
   assert.equal(manifest.id, "sidebar-env-filter");
-  assert.equal(manifest.version, "1.2.5");
+  assert.equal(manifest.version, "1.3.0");
   assert.equal(manifest.engines.codexpp, 1);
   assert.deepEqual(manifest.permissions.routes, ["/connections/catalog"]);
 
@@ -465,5 +473,613 @@ test("清除最后一台 SSH 后退出旧筛选，历史会话不会复活主机
   root.dispatch("click", {target:fakeTarget({"data-codex-env-toggle":"true"}),preventDefault(){},stopPropagation(){}});
   assert.doesNotMatch(h.nodesById.get("codex-plus-sidebar-env-menu-portal").innerHTML, /remote-ssh-discovered:old/);
   assert.equal(row.hasAttribute("data-codex-plus-env-hidden"), false);
+  h.dispose();
+});
+
+test("自定义分组纯函数校验、首帧样式与项目归属匹配规则正确", () => {
+  const { normalize, normalizeCustomGroups, normalizeProjectGroups, groupGone, buildDynamicCss, matches } = pureFunctions();
+  assert.equal(normalize("group:g-paper"), "group:g-paper");
+  assert.equal(normalize("group:"), "all");
+
+  const groups = normalizeCustomGroups([
+    { id: "g-paper", name: "  论文实验  ", color: "#2563EB" },
+    { id: "g-paper", name: "重复ID应忽略", color: "#000000" },
+    { id: "bad id!", name: "非法ID", color: "#16803c" },
+    { id: "g-plugin", name: "插件开发", color: "not-hex" },
+  ]);
+  assert.deepEqual(groups, [
+    { id: "g-paper", name: "论文实验", color: "#2563eb" },
+    { id: "g-plugin", name: "插件开发", color: "#d97706" },
+  ]);
+
+  const assignments = normalizeProjectGroups(
+    { "proj-local": "g-paper", "proj-remote": "g-paper", "proj-orphan": "g-deleted", "": "g-plugin" },
+    groups,
+  );
+  assert.deepEqual(assignments, { "proj-local": "g-paper", "proj-remote": "g-paper" });
+  assert.equal(groupGone("group:g-paper", groups), false);
+  assert.equal(groupGone("group:g-missing", groups), true);
+  assert.equal(groupGone("local", groups), false);
+
+  const groupCss = buildDynamicCss("group:g-paper");
+  assert.match(groupCss, /\[data-loading-indicator\]/);
+  // 首帧 CSS 绝不能按 data-sidebar-archive-key + thread-row 隐藏，否则会误伤项目容器内部嵌套的对话行。
+  assert.doesNotMatch(groupCss, /data-app-action-sidebar-thread-row\)\s*\{/);
+  assert.doesNotMatch(groupCss, /data-sidebar-project-kind="local"/);
+  assert.doesNotMatch(groupCss, /data-sidebar-project-kind="remote"/);
+
+  const localMoved = { kind: "local", hostId: "local", projectKey: "proj-local" };
+  const localDefault = { kind: "local", hostId: "local", projectKey: "proj-local-2" };
+  const remoteMoved = { kind: "remote", hostId: "remote-ssh:gpu", projectKey: "proj-remote" };
+  const remoteDefault = { kind: "remote", hostId: "remote-ssh:gpu", projectKey: "proj-remote-2" };
+  const standaloneThread = { kind: "local", hostId: "local" };
+
+  assert.equal(matches("group:g-paper", localMoved, { projectGroups: assignments }), true);
+  assert.equal(matches("group:g-paper", remoteMoved, { projectGroups: assignments }), true);
+  assert.equal(matches("group:g-paper", localDefault, { projectGroups: assignments }), false);
+  assert.equal(matches("group:g-paper", standaloneThread, { projectGroups: assignments }), false);
+  // 移进自定义分组的项目从默认本机/远程组迁出，但全部视图和指定 SSH 主机筛选仍可见。
+  assert.equal(matches("local", localMoved, { projectGroups: assignments }), false);
+  assert.equal(matches("local", localDefault, { projectGroups: assignments }), true);
+  assert.equal(matches("remote", remoteMoved, { projectGroups: assignments }), false);
+  assert.equal(matches("remote", remoteDefault, { projectGroups: assignments }), true);
+  assert.equal(matches("host:remote-ssh:gpu", remoteMoved, { projectGroups: assignments }), true);
+  assert.equal(matches("all", localMoved, { projectGroups: assignments }), true);
+});
+
+test("方案A 胶囊内嵌新建、编辑、离线成员保留与删除自定义分组闭环", () => {
+  const h = lifecycleHarness({}, { withTopbar: true, withBody: true });
+  const hostId = "remote-ssh:cityscapes22";
+
+  const makeProjectNode = (id: string, name: string, kind: "local" | "remote", host?: string) => {
+    const wrapper = {
+      attrs: new Map<string, string>([["data-sidebar-archive-key", `archive:${id}`]]),
+      setAttribute(k: string, v: string) { this.attrs.set(k, v); },
+      getAttribute(k: string) { return this.attrs.get(k) ?? null; },
+      removeAttribute(k: string) { this.attrs.delete(k); },
+      hasAttribute(k: string) { return this.attrs.has(k); },
+    };
+    const label = {
+      textContent: name,
+      attrs: new Map<string, string>(),
+      setAttribute(k: string, v: string) { this.attrs.set(k, v); },
+      getAttribute(k: string) { return this.attrs.get(k) ?? null; },
+      removeAttribute(k: string) { this.attrs.delete(k); },
+      hasAttribute(k: string) { return this.attrs.has(k); },
+    };
+    h.marked.push(wrapper, label);
+    const node = fakeTarget({
+      "data-sidebar-project-container-id": id,
+      "data-sidebar-project-kind": kind,
+    });
+    node.__reactFiber$test = {
+      memoizedProps: {
+        group: kind === "remote"
+          ? { projectId: id, projectKind: "remote", hostId: host, hostDisplayName: "cityscapes22", label: name }
+          : { projectId: id, projectKind: "local", label: name },
+      },
+    };
+    node.querySelector = (sel: string) => sel === "[data-app-action-sidebar-project-label]" ? label : null;
+    node.closest = (sel: string) => sel === "[data-sidebar-archive-key]" ? wrapper : null;
+    return { node, wrapper, label };
+  };
+
+  const pLocal1 = makeProjectNode("proj-paper", "南风起论文图表", "local");
+  const pLocal2 = makeProjectNode("proj-comm", "语义通讯", "local");
+  const pRemote1 = makeProjectNode("proj-seg", "seg-train", "remote", hostId);
+  const pRemote2 = makeProjectNode("proj-eval", "eval-pipeline", "remote", hostId);
+  h.projects.push(pLocal1.node, pLocal2.node, pRemote1.node, pRemote2.node);
+  h.publish({ ready: true, hosts: { [hostId]: { displayName: "cityscapes22", state: "connected" } } });
+
+  const root = h.nodesById.get("codex-plus-sidebar-env-switcher");
+  const click = (el: any, attrs: Record<string, string>) =>
+    el.dispatch("click", { target: fakeTarget(attrs), preventDefault() {}, stopPropagation() {} });
+
+  // 1. 默认初始态：只有默认本机/远程组和自定义分组空提示。
+  click(root, { "data-codex-env-toggle": "true" });
+  const portal = h.nodesById.get("codex-plus-sidebar-env-menu-portal");
+  assert.match(portal.innerHTML, /默认分组/);
+  assert.match(portal.innerHTML, /本机/);
+  assert.match(portal.innerHTML, /远程/);
+  assert.match(portal.innerHTML, /暂无自定义分组/);
+
+  // 2. 点「+ 新建」进入胶囊内嵌编辑视图，输入组名、选色、勾选 1 本机 + 1 远程项目并保存。
+  click(portal, { "data-codex-env-new-group": "true" });
+  assert.match(portal.innerHTML, /新建自定义分组/);
+  assert.match(portal.innerHTML, /南风起论文图表/);
+  assert.match(portal.innerHTML, /seg-train/);
+
+  portal.dispatch("input", { isComposing: false, target: fakeTarget({ "data-codex-env-group-name": "true" }, { value: "论文实验" }) });
+  click(portal, { "data-codex-env-group-color": "#7c3aed" });
+  click(portal, { "data-codex-env-group-member": "proj-paper" });
+  click(portal, { "data-codex-env-group-member": "proj-seg" });
+  click(portal, { "data-codex-env-group-save": "true" });
+
+  const savedGroups = h.storage.get("customGroups");
+  assert.equal(savedGroups.length, 1);
+  assert.equal(savedGroups[0].name, "论文实验");
+  assert.equal(savedGroups[0].color, "#7c3aed");
+  const gid = savedGroups[0].id;
+  assert.equal(h.storage.get("filter"), `group:${gid}`);
+  assert.deepEqual(h.storage.get("projectGroups"), { "proj-paper": gid, "proj-seg": gid });
+
+  // 顶栏胶囊展示新分组名和颜色圆点；侧栏只显示归入该组的 2 个项目。
+  assert.match(root.innerHTML, /论文实验/);
+  assert.match(root.innerHTML, /#7c3aed/);
+  assert.equal(pLocal1.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(pRemote1.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(pLocal2.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(pRemote2.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+
+  // 3. 切回默认「本机」和「远程」时，已移入自定义分组的项目不再出现在默认组。
+  click(portal, { "data-codex-env-pick": "local" });
+  assert.equal(pLocal1.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(pLocal2.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(pRemote2.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+
+  click(root, { "data-codex-env-toggle": "true" });
+  const portal2 = h.nodesById.get("codex-plus-sidebar-env-menu-portal");
+  click(portal2, { "data-codex-env-pick": "remote" });
+  assert.equal(pRemote1.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(pRemote2.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+
+  // 4. 模拟远程项目离线/暂未渲染，编辑分组改名并保存时不会丢失该成员。
+  h.projects.splice(h.projects.indexOf(pRemote1.node), 1);
+  h.scans.forEach((scan) => scan());
+  click(root, { "data-codex-env-toggle": "true" });
+  const portal3 = h.nodesById.get("codex-plus-sidebar-env-menu-portal");
+  click(portal3, { "data-codex-env-edit-group": gid });
+  assert.match(portal3.innerHTML, /seg-train/);
+  portal3.dispatch("input", { isComposing: false, target: fakeTarget({ "data-codex-env-group-name": "true" }, { value: "实验主线" }) });
+  click(portal3, { "data-codex-env-group-save": "true" });
+  assert.equal(h.storage.get("customGroups")[0].name, "实验主线");
+  assert.deepEqual(h.storage.get("projectGroups"), { "proj-paper": gid, "proj-seg": gid });
+
+  // 5. 停用再重新加载（拔掉 / 装回来），自定义分组配置完整保留。
+  h.dispose();
+  assert.equal(h.nodesById.size + h.styles.size, 0);
+  h.load();
+  const rootReloaded = h.nodesById.get("codex-plus-sidebar-env-switcher");
+  assert.match(rootReloaded.innerHTML, /实验主线/);
+
+  // 6. 删除分组后，项目自动回到默认本机/远程组且筛选退回全部。
+  click(rootReloaded, { "data-codex-env-toggle": "true" });
+  const portal4 = h.nodesById.get("codex-plus-sidebar-env-menu-portal");
+  click(portal4, { "data-codex-env-edit-group": gid });
+  click(portal4, { "data-codex-env-group-delete": "true" });
+  assert.deepEqual(h.storage.get("customGroups"), []);
+  assert.deepEqual(h.storage.get("projectGroups"), {});
+  assert.equal(h.storage.get("filter"), "all");
+  assert.equal(pLocal1.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  h.dispose();
+});
+
+test("勾选自定义分组项目原地更新且重绘保留滚动位置，不跳回顶部", () => {
+  const h = lifecycleHarness({}, { withTopbar: true, withBody: true });
+  const root = h.nodesById.get("codex-plus-sidebar-env-switcher");
+  const click = (el: any, attrs: Record<string, string>) =>
+    el.dispatch("click", { target: fakeTarget(attrs), preventDefault() {}, stopPropagation() {} });
+
+  click(root, { "data-codex-env-toggle": "true" });
+  const portal = h.nodesById.get("codex-plus-sidebar-env-menu-portal");
+  click(portal, { "data-codex-env-new-group": "true" });
+
+  let htmlWrites = 0;
+  let html = portal.innerHTML;
+  const checkList = { scrollTop: 148 };
+  const saveBtn = { textContent: "保存" };
+  const countEl = { textContent: "已选 0 项" };
+  portal.querySelector = (sel: string) => {
+    if (sel === ".codex-plus-env-check-list") return checkList;
+    if (sel === "[data-codex-env-group-save]") return saveBtn;
+    if (sel === "[data-codex-env-group-count]") return countEl;
+    return null;
+  };
+  Object.defineProperty(portal, "innerHTML", {
+    get: () => html,
+    set(next) { html = next; htmlWrites += 1; checkList.scrollTop = 0; },
+  });
+
+  const boxAttrs = new Map<string, string>();
+  const box = {
+    innerHTML: "",
+    setAttribute(k: string, v: string) { boxAttrs.set(k, v); },
+  };
+  const btnAttrs = new Map<string, string>();
+  const memberBtn = fakeTarget({ "data-codex-env-group-member": "proj-15" }, {
+    querySelector: (sel: string) => sel === ".codex-plus-env-checkbox" ? box : null,
+    setAttribute(k: string, v: string) { btnAttrs.set(k, v); },
+  });
+
+  // 1. 勾选项目原地更新：不重写 portal.innerHTML，滚动位置纹丝不动。
+  portal.dispatch("click", { target: memberBtn, preventDefault() {}, stopPropagation() {} });
+  assert.equal(htmlWrites, 0);
+  assert.equal(checkList.scrollTop, 148);
+  assert.equal(btnAttrs.get("aria-checked"), "true");
+  assert.equal(boxAttrs.get("data-checked"), "true");
+  assert.equal(saveBtn.textContent, "保存（1）");
+  assert.equal(countEl.textContent, "已选 1 项");
+
+  // 2. 即使后续点颜色触发完整重绘，也会恢复原来的 scrollTop。
+  click(portal, { "data-codex-env-group-color": "#d97706" });
+  assert.equal(htmlWrites, 1);
+  assert.equal(checkList.scrollTop, 148);
+  h.dispose();
+});
+
+test("活动视图（小铃铛）与同级项目列表按对话元数据匹配自定义分组和远程主机", () => {
+  const { readThreadProjectMeta, classifyThread } = pureFunctions();
+  const uuid1 = "019c1111-1111-7111-8111-111111111111";
+  const uuid2 = "019c2222-2222-7222-8222-222222222222";
+  const uuid3 = "019c3333-3333-7333-8333-333333333333";
+  const hostId = "remote-ssh-discovered:cityscapes22";
+
+  // 1. 纯函数：不偷取不同 conversationId 的父层元数据，且识别 scoped threadId 里的远程主机。
+  const fiberRow: any = fakeTarget({
+    "data-app-action-sidebar-thread-id": `${hostId}:${uuid1}`,
+  });
+  fiberRow.__reactFiber$test = {
+    memoizedProps: {
+      conversationId: uuid1,
+      hoverCardSource: { projectId: "proj-seg", projectLabel: "seg-train" },
+    },
+    return: {
+      memoizedProps: {
+        conversationId: uuid2,
+        hoverCardProjectId: "proj-other",
+        hoverCardProjectLabel: "不该串味的项目",
+      },
+      return: null,
+    },
+  };
+  const meta = readThreadProjectMeta(fiberRow);
+  assert.deepEqual(meta.projectIds, ["proj-seg"]);
+  assert.deepEqual(meta.projectLabels, ["seg-train"]);
+  assert.equal(meta.hostId, hostId);
+  assert.equal(meta.isRemote, true);
+  assert.deepEqual(classifyThread(fiberRow), { kind: "remote", hostId, hostLabel: "cityscapes22" });
+
+  // 2. 完整生命周期：先在项目视图扫描建立 knownProjects 缓存，再切到无项目容器的「查看活动（小铃铛）」视图。
+  const h = lifecycleHarness({
+    customGroups: [{ id: "g-res", name: "researchs", color: "#dc2626" }],
+    projectGroups: { "local:/work/finanai": "g-res", "remote:/gpu/seg-train": "g-res" },
+    projectLabels: {
+      "local:/work/finanai": { name: "finanai", kind: "local", hostId: "local", hostLabel: null, aliases: ["local:/work/finanai", "/work/finanai"] },
+      "remote:/gpu/seg-train": { name: "seg-train", kind: "remote", hostId, hostLabel: "cityscapes22", aliases: ["remote:/gpu/seg-train", "/gpu/seg-train"] },
+    },
+    knownProjects: [
+      { projectKey: "local:/work/finanai", name: "finanai", kind: "local", hostId: "local", hostLabel: null, aliases: ["local:/work/finanai", "/work/finanai"] },
+      { projectKey: "local:/work/codex-ext", name: "codex-max-extensions", kind: "local", hostId: "local", hostLabel: null, aliases: ["local:/work/codex-ext", "/work/codex-ext"] },
+      { projectKey: "remote:/gpu/seg-train", name: "seg-train", kind: "remote", hostId, hostLabel: "cityscapes22", aliases: ["remote:/gpu/seg-train", "/gpu/seg-train"] },
+      { projectKey: "remote:/gpu/eval-box", name: "eval-box", kind: "remote", hostId, hostLabel: "cityscapes22", aliases: ["remote:/gpu/eval-box", "/gpu/eval-box"] },
+    ],
+    filter: "group:g-res",
+  }, { withTopbar: true, withBody: true });
+
+  const makeActivityRow = (key: string, attrs: Record<string, string>, fiberProps: Record<string, any>, listId = "") => {
+    const wrapper = {
+      attrs: new Map<string, string>([["data-sidebar-archive-key", key]]),
+      setAttribute(k: string, v: string) { this.attrs.set(k, v); },
+      getAttribute(k: string) { return this.attrs.get(k) ?? null; },
+      removeAttribute(k: string) { this.attrs.delete(k); },
+      hasAttribute(k: string) { return this.attrs.has(k); },
+      querySelector: () => null,
+    };
+    h.marked.push(wrapper);
+    const row: any = fakeTarget(attrs);
+    row.closest = (sel: string) => {
+      if (sel === "[data-sidebar-archive-key]") return wrapper;
+      if (sel === "[data-app-action-sidebar-project-list-id]" && listId) return { getAttribute: () => listId };
+      return null;
+    };
+    row.__reactFiber$test = { memoizedProps: fiberProps, return: null };
+    return { row, wrapper };
+  };
+
+  // 活动视图：0 个项目容器，4 条对话（1 条按去前缀路径匹配、1 条按 hoverCardProjectLabel 匹配、1 条组外本机、1 条同级 listId 远程组外）
+  const rResearchLocal = makeActivityRow("act-1", { "data-app-action-sidebar-thread-id": `local:${uuid1}`, "data-app-action-sidebar-thread-host-id": "local" },
+    { conversationId: uuid1, hoverCardProjectId: "/work/finanai" });
+  const rResearchRemote = makeActivityRow("act-2", { "data-app-action-sidebar-thread-id": `${hostId}:${uuid2}` },
+    { conversationId: uuid2, hoverCardProjectLabel: "seg-train" });
+  const rDefaultLocal = makeActivityRow("act-3", { "data-app-action-sidebar-thread-id": `local:${uuid3}`, "data-app-action-sidebar-thread-host-id": "local" },
+    { conversationId: uuid3, hoverCardSource: { projectId: "/work/codex-ext" } });
+  const rDefaultRemoteSibling = makeActivityRow("act-4", {}, {}, "/gpu/eval-box");
+
+  h.rows.push(rResearchLocal.row, rResearchRemote.row, rDefaultLocal.row, rDefaultRemoteSibling.row);
+  h.publish({ ready: true, hosts: { [hostId]: { displayName: "cityscapes22", state: "connected" } } });
+
+  // 自定义分组 researchs：活动视图里只展示属于该分组的 2 条对话（含本机和远程），不显示空态提示条！
+  assert.equal(rResearchLocal.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(rResearchRemote.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(rDefaultLocal.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(rDefaultRemoteSibling.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(h.nodesById.has("codex-plus-sidebar-env-empty"), false);
+
+  // 切到默认「本机」：只显示未归入自定义分组的本机对话 rDefaultLocal。
+  const root = h.nodesById.get("codex-plus-sidebar-env-switcher");
+  const click = (el: any, attrs: Record<string, string>) =>
+    el.dispatch("click", { target: fakeTarget(attrs), preventDefault() {}, stopPropagation() {} });
+  click(root, { "data-codex-env-toggle": "true" });
+  click(h.nodesById.get("codex-plus-sidebar-env-menu-portal"), { "data-codex-env-pick": "local" });
+  assert.equal(rDefaultLocal.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(rResearchLocal.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(rResearchRemote.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+
+  // 切到默认「远程」：通过项目缓存继承远程归属，显示同级列表远程对话 rDefaultRemoteSibling（未归入自定义分组）。
+  click(root, { "data-codex-env-toggle": "true" });
+  click(h.nodesById.get("codex-plus-sidebar-env-menu-portal"), { "data-codex-env-pick": "remote" });
+  assert.equal(rDefaultRemoteSibling.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(rResearchRemote.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(rDefaultLocal.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+
+  // 切到指定 SSH 服务器 cityscapes22：两台属于该服务器的对话都可见（即使其中一条归入自定义分组）。
+  click(root, { "data-codex-env-toggle": "true" });
+  click(h.nodesById.get("codex-plus-sidebar-env-menu-portal"), { "data-codex-env-pick": `host:${hostId}` });
+  assert.equal(rResearchRemote.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(rDefaultRemoteSibling.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(rDefaultLocal.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+
+  // 在活动视图点「+ 新建分组」仍能看到缓存的项目列表。
+  click(root, { "data-codex-env-toggle": "true" });
+  const portal = h.nodesById.get("codex-plus-sidebar-env-menu-portal");
+  click(portal, { "data-codex-env-new-group": "true" });
+  assert.match(portal.innerHTML, /finanai/);
+  assert.match(portal.innerHTML, /codex-max-extensions/);
+  h.dispose();
+});
+
+test("嵌套项目列表容器不被误藏且活动视图通过深层 Fiber、threadKeys 与多根目录路径精准筛选并收起空日期", () => {
+  const { readProjectIdentity, readThreadProjectMeta, resolveThreadProjectKey, buildDynamicCss } = pureFunctions();
+  const hostId = "remote-ssh-discovered:cityscapes22";
+  const uLocalCollapsed = "019d1111-1111-7111-8111-111111111111";
+  const uLocalSubdir = "019d2222-2222-7222-8222-222222222222";
+  const uRemoteCollapsed = "019d3333-3333-7333-8333-333333333333";
+  const uOtherLocal = "019d4444-4444-7444-8444-444444444444";
+
+  // 0. 动态 CSS：本机/远程/主机首帧规则都排除 project: 容器内部，绝不误杀项目里的对话。
+  for (const env of ["local", "remote", `host:${hostId}`]) {
+    assert.match(buildDynamicCss(env), /:not\(\[data-sidebar-project-container-id\^="project:"\] \*\)/);
+  }
+
+  // 1. 纯函数：识别多根目录 rootPaths / rootPathAliases、去 project: 前缀并采集折叠项目的 group.threadKeys。
+  const outerLocalEl: any = fakeTarget({
+    "data-sidebar-project-container-id": "project:p-finanai",
+    "data-sidebar-project-kind": "local",
+  });
+  outerLocalEl.querySelector = () => null;
+  outerLocalEl.querySelectorAll = () => [];
+  outerLocalEl.__reactFiber$test = {
+    memoizedProps: {
+      group: {
+        projectId: "p-finanai",
+        projectKind: "local",
+        label: "finanai",
+        path: "/work/finanai",
+        rootPaths: ["/work/finanai", "/work/finanai-extra"],
+        rootPathAliases: [{ path: "/work/finanai", alias: "/Volumes/ssd/finanai" }],
+        threadKeys: [`local:${uLocalCollapsed}`],
+      },
+    },
+    return: null,
+  };
+  const ident = readProjectIdentity(outerLocalEl, null);
+  assert.equal(ident.projectKey, "p-finanai");
+  assert.equal(ident.path, "/work/finanai");
+  assert.deepEqual(ident.threadKeys, [`local:${uLocalCollapsed}`]);
+  assert.equal(ident.aliases.includes("/work/finanai-extra"), true);
+  assert.equal(ident.aliases.includes("/Volumes/ssd/finanai"), true);
+
+  // 2. 纯函数：30 层 Radix 包装之上的 Z.E / e5 / mO 仍能读到 displayCwd、threadSummary.cwd 与 hostId，
+  //    且原生 sidebar-section: 不被误判为 inProjectContainer。
+  let deepChain: any = {
+    memoizedProps: {
+      conversationId: uLocalSubdir,
+      sidebarThreadKey: `local:${uLocalSubdir}`,
+      hostId: "local",
+      displayCwd: "/work/finanai-extra/packages/model",
+      threadSummary: { conversationId: uLocalSubdir, cwd: "/work/finanai-extra/packages/model", hostId: "local" },
+    },
+    return: null,
+  };
+  for (let i = 0; i < 30; i += 1) {
+    deepChain = { memoizedProps: { "data-radix-wrapper": i }, return: deepChain };
+  }
+  const deepRow: any = fakeTarget({
+    "data-app-action-sidebar-thread-row": "",
+    "data-app-action-sidebar-thread-id": `local:${uLocalSubdir}`,
+    "data-app-action-sidebar-thread-host-id": "local",
+    "data-app-action-sidebar-thread-kind": "local",
+  });
+  deepRow.closest = (sel: string) => sel === "[data-sidebar-project-container-id]"
+    ? fakeTarget({ "data-sidebar-project-container-id": "sidebar-section:custom-1" })
+    : null;
+  deepRow.__reactFiber$test = deepChain;
+  const deepMeta = readThreadProjectMeta(deepRow);
+  assert.equal(deepMeta.inProjectContainer, false);
+  assert.equal(deepMeta.cwds.includes("/work/finanai-extra/packages/model"), true);
+  assert.equal(deepMeta.threadKeys.includes(uLocalSubdir), true);
+
+  // 最长前缀路径匹配应区分本机与远程同名路径 /app。
+  const lookup = {
+    threadProjectMap: {},
+    aliasToProjectKey: new Map(),
+    projectPaths: [
+      { projectKey: "p-local-app", path: "/app", kind: "local", hostId: "local" },
+      { projectKey: "p-remote-app", path: "/app", kind: "remote", hostId },
+    ],
+    uniqueNameToProjectKey: new Map(),
+    projectGroups: {},
+  };
+  assert.equal(
+    resolveThreadProjectKey({ threadKeys: [], projectIds: [], cwds: ["/app/sub"], projectLabels: [], hostId, isRemote: true }, lookup),
+    "p-remote-app",
+  );
+  assert.equal(
+    resolveThreadProjectKey({ threadKeys: [], projectIds: [], cwds: ["/app/sub"], projectLabels: [], hostId: "local", isRemote: false }, lookup),
+    "p-local-app",
+  );
+
+  // 3. 完整生命周期：先在项目视图扫描嵌套 pr + uH.O 容器，确认内层对话列表不被误藏且 threadKeys 入缓存。
+  const h = lifecycleHarness({
+    customGroups: [{ id: "g-res", name: "researchs", color: "#dc2626" }],
+    projectGroups: { "p-finanai": "g-res", "p-seg": "g-res" },
+    filter: "group:g-res",
+  }, { withTopbar: true, withBody: true });
+
+  const makeNestedProject = (id: string, name: string, kind: "local" | "remote", path: string, threadKeys: string[], host?: string) => {
+    const outerWrapper = {
+      attrs: new Map<string, string>([["data-sidebar-archive-key", `archive:${id}`]]),
+      setAttribute(k: string, v: string) { this.attrs.set(k, v); },
+      getAttribute(k: string) { return this.attrs.get(k) ?? null; },
+      removeAttribute(k: string) { this.attrs.delete(k); },
+      hasAttribute(k: string) { return this.attrs.has(k); },
+    };
+    const outerNode: any = fakeTarget({
+      "data-sidebar-project-container-id": `project:${id}`,
+      "data-sidebar-project-kind": kind,
+    });
+    outerNode.__reactFiber$test = {
+      memoizedProps: {
+        group: kind === "remote"
+          ? { projectId: id, projectKind: "remote", hostId: host, hostDisplayName: "cityscapes22", label: name, path, threadKeys }
+          : { projectId: id, projectKind: "local", label: name, path, rootPaths: [path, `${path}-extra`], threadKeys },
+      },
+      return: null,
+    };
+    outerNode.querySelector = () => null;
+    outerNode.querySelectorAll = () => [];
+    outerNode.closest = (sel: string) => sel === "[data-sidebar-archive-key]" ? outerWrapper : null;
+
+    // 模拟真实 Codex 内部 uH.O 重复带 data-sidebar-project-container-id="project:<id>" 且没有 group fiber！
+    const innerListNode: any = fakeTarget({
+      "data-sidebar-project-container-id": `project:${id}`,
+      "data-sidebar-project-kind": kind,
+    });
+    innerListNode.parentElement = { closest: () => outerNode };
+    innerListNode.attrs = new Map<string, string>();
+    innerListNode.setAttribute = function (k: string, v: string) { this.attrs.set(k, v); };
+    innerListNode.getAttribute = function (k: string) { return this.attrs.get(k) ?? null; };
+    innerListNode.removeAttribute = function (k: string) { this.attrs.delete(k); };
+    innerListNode.hasAttribute = function (k: string) { return this.attrs.has(k); };
+    innerListNode.closest = () => null;
+    h.marked.push(outerWrapper, innerListNode);
+    return { outerWrapper, outerNode, innerListNode };
+  };
+
+  const pFinanai = makeNestedProject("p-finanai", "finanai", "local", "/work/finanai", [`local:${uLocalCollapsed}`]);
+  const pSeg = makeNestedProject("p-seg", "seg-train", "remote", "/gpu/seg-train", [`local:${uRemoteCollapsed}`], hostId);
+  const pOther = makeNestedProject("p-other", "codex-ext", "local", "/work/codex-ext", [`local:${uOtherLocal}`]);
+  h.projects.push(pFinanai.outerNode, pFinanai.innerListNode, pSeg.outerNode, pSeg.innerListNode, pOther.outerNode, pOther.innerListNode);
+  h.publish({ ready: true, hosts: { [hostId]: { displayName: "cityscapes22", state: "connected" } } });
+
+  // 外层按分组显隐；内层 uH.O 对话列表容器绝不能被隐藏！
+  assert.equal(pFinanai.outerWrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(pFinanai.innerListNode.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(pSeg.outerWrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(pSeg.innerListNode.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(pOther.outerWrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(pOther.innerListNode.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(h.storage.get("threadProjectMap")[uLocalCollapsed], "p-finanai");
+  assert.equal(h.storage.get("threadProjectMap")[uRemoteCollapsed], "p-seg");
+
+  // 4. 切换到「查看活动（小铃铛）」：清空 projects，注入 3 个活动分区（优先事项带筛选按钮、昨天混合、星期日全不匹配）。
+  h.projects.length = 0;
+  const makeStatefulNode = (attrs: Record<string, string> = {}) => {
+    const map = new Map<string, string>(Object.entries(attrs));
+    const node: any = {
+      attrs: map,
+      parentElement: null,
+      nextElementSibling: null,
+      setAttribute(k: string, v: string) { map.set(k, v); },
+      getAttribute(k: string) { return map.get(k) ?? null; },
+      removeAttribute(k: string) { map.delete(k); },
+      hasAttribute(k: string) { return map.has(k); },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    h.marked.push(node);
+    return node;
+  };
+  const makeActivityRow = (key: string, attrs: Record<string, string>, deepProps: Record<string, any>) => {
+    const wrapper = makeStatefulNode({ "data-sidebar-archive-key": key });
+    const row: any = fakeTarget(attrs);
+    row.closest = (sel: string) => sel === "[data-sidebar-archive-key]" ? wrapper : null;
+    let chain: any = { memoizedProps: deepProps, return: null };
+    for (let i = 0; i < 26; i += 1) chain = { memoizedProps: {}, return: chain };
+    row.__reactFiber$test = chain;
+    return { row, wrapper };
+  };
+  const makeSection = (listId: string, rows: any[], withMenuButton: boolean) => {
+    const section = makeStatefulNode();
+    const spacer = makeStatefulNode({ "aria-hidden": "true" });
+    const heading = makeStatefulNode({ "data-sidebar-sticky-heading": "true" });
+    heading.querySelector = (sel: string) => (withMenuButton && sel.includes("aria-haspopup")) ? {} : null;
+    section.querySelector = (sel: string) => sel.includes("data-sidebar-sticky-heading") ? heading : null;
+    section.nextElementSibling = spacer;
+    const listEl: any = {
+      parentElement: { parentElement: { parentElement: section } },
+      querySelectorAll: (sel: string) => sel === "[data-sidebar-archive-key]" ? rows.map((r) => r.wrapper) : [],
+    };
+    h.activityLists.push(listEl);
+    return { section, spacer, listEl };
+  };
+
+  // 优先事项里只有组外对话，但带筛选按钮 -> 保留标题区！
+  const rPrioOther = makeActivityRow("k-prio-other", {
+    "data-app-action-sidebar-thread-id": `local:${uOtherLocal}`,
+    "data-app-action-sidebar-thread-host-id": "local",
+    "data-app-action-sidebar-thread-kind": "local",
+  }, { conversationId: uOtherLocal, displayCwd: "/work/codex-ext" });
+  // 昨天含 3 条：1 条靠 threadKeys 命中本机折叠项目、1 条靠多根目录 displayCwd 命中、1 条靠 threadKeys 命中远程 SSH！
+  const rYestCollapsed = makeActivityRow("k-yest-1", {
+    "data-app-action-sidebar-thread-id": `local:${uLocalCollapsed}`,
+    "data-app-action-sidebar-thread-host-id": "local",
+    "data-app-action-sidebar-thread-kind": "local",
+  }, { conversationId: uLocalCollapsed });
+  const rYestSubdir = makeActivityRow("k-yest-2", {
+    "data-app-action-sidebar-thread-id": `local:${uLocalSubdir}`,
+    "data-app-action-sidebar-thread-host-id": "local",
+    "data-app-action-sidebar-thread-kind": "local",
+  }, { conversationId: uLocalSubdir, displayCwd: "/work/finanai-extra/train" });
+  const rYestRemote = makeActivityRow("k-yest-3", {
+    "data-app-action-sidebar-thread-id": `local:${uRemoteCollapsed}`,
+    "data-app-action-sidebar-thread-host-id": hostId,
+    "data-app-action-sidebar-thread-kind": "local",
+  }, { conversationId: uRemoteCollapsed, hostId });
+  // 星期日全是组外对话且无筛选按钮 -> 整块日期标题和尾部间隔自动收起！
+  const rSunOther = makeActivityRow("k-sun-1", {
+    "data-app-action-sidebar-thread-id": `local:${uOtherLocal}`,
+    "data-app-action-sidebar-thread-host-id": "local",
+    "data-app-action-sidebar-thread-kind": "local",
+  }, { conversationId: uOtherLocal, displayCwd: "/work/codex-ext" });
+
+  const secPriority = makeSection("activity:codex:priority", [rPrioOther], true);
+  const secYesterday = makeSection("activity:codex:yesterday:1", [rYestCollapsed, rYestSubdir, rYestRemote], false);
+  const secSunday = makeSection("activity:codex:weekday:2", [rSunOther], false);
+  h.rows.push(rPrioOther.row, rYestCollapsed.row, rYestSubdir.row, rYestRemote.row, rSunOther.row);
+  h.scans.forEach((scan) => scan());
+
+  assert.equal(rYestCollapsed.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(rYestSubdir.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(rYestRemote.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(rPrioOther.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(rSunOther.wrapper.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(secPriority.section.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(secYesterday.section.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(secSunday.section.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(secSunday.spacer.hasAttribute("data-codex-plus-env-hidden"), true);
+  assert.equal(h.nodesById.has("codex-plus-sidebar-env-empty"), false);
+
+  // 切回「全部环境」：所有行和之前收起的「星期日」分区及间隔全部恢复显示。
+  const root = h.nodesById.get("codex-plus-sidebar-env-switcher");
+  root.dispatch("click", { target: fakeTarget({ "data-codex-env-toggle": "true" }), preventDefault() {}, stopPropagation() {} });
+  h.nodesById.get("codex-plus-sidebar-env-menu-portal").dispatch("click", {
+    target: fakeTarget({ "data-codex-env-pick": "all" }),
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.equal(secSunday.section.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(secSunday.spacer.hasAttribute("data-codex-plus-env-hidden"), false);
+  assert.equal(rSunOther.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
   h.dispose();
 });
