@@ -689,14 +689,11 @@ function installSidebarEnvStyle() {
 
   function normalizeCodexPlusSidebarThreadProjectMap(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-    const entries = Object.entries(value);
     const out = {};
-    const start = entries.length > 2000 ? entries.length - 2000 : 0;
-    for (let i = start; i < entries.length; i += 1) {
-      const [rawKey, rawProj] = entries[i];
-      const k = typeof rawKey === "string" ? rawKey.trim() : "";
-      const p = typeof rawProj === "string" ? rawProj.trim() : "";
-      if (k && p) out[k] = p;
+    // 值为空字符串表示对话已移出所有项目。
+    for (const [rawKey, rawProj] of Object.entries(value).slice(0, 2000)) {
+      const k = rawKey.trim();
+      if (k && typeof rawProj === "string") out[k] = rawProj.trim();
     }
     return out;
   }
@@ -933,7 +930,14 @@ function installSidebarEnvStyle() {
     for (const tn of domThreadNodes) {
       addThreadKey(tn.getAttribute?.("data-app-action-sidebar-thread-id"));
     }
-    return { projectKey, name: attrLabel || domLabel || fiberLabel || projectKey, path, aliases, threadKeys };
+    return {
+      projectKey,
+      name: attrLabel || domLabel || fiberLabel || projectKey,
+      path,
+      aliases,
+      threadKeys,
+      hasMemberList: Array.isArray(group?.threadKeys),
+    };
   }
 
   function codexPlusParseScopedThreadId(raw) {
@@ -950,7 +954,7 @@ function installSidebarEnvStyle() {
   }
 
   function readCodexSidebarThreadProjectMeta(row) {
-    const empty = { inProjectContainer: false, listId: "", threadKeys: [], projectIds: [], cwds: [], projectLabels: [], hostId: "", isRemote: false };
+    const empty = { inProjectContainer: false, inChatsSection: false, listId: "", threadKeys: [], projectIds: [], cwds: [], projectLabels: [], hostId: "", isRemote: false };
     if (!row) return empty;
     const parentContainer = row.closest?.("[data-sidebar-project-container-id]");
     const containerCid = (parentContainer?.getAttribute?.("data-sidebar-project-container-id") || "").trim();
@@ -1003,6 +1007,8 @@ function installSidebarEnvStyle() {
       || ""
     ).trim();
     if (!hostId && parsedRowId.hostId && parsedRowId.hostId !== "local") hostId = parsedRowId.hostId;
+    // Codex 已在行上写明主机时以它为准，不让外层组件的 hostId 把本机对话改判成远程。
+    const hostFromRow = Boolean(hostId);
     const domKind = (
       row.getAttribute?.("data-app-action-sidebar-thread-kind")
       || threadIdNode?.getAttribute?.("data-app-action-sidebar-thread-kind")
@@ -1099,8 +1105,9 @@ function installSidebarEnvStyle() {
             addProjectLabel(group?.name);
           }
 
+          if (hostFromRow) continue;
           const fiberHost = [
-            props.hostId,
+            isMatchedThreadFrame ? props.hostId : null,
             summary?.hostId,
             source?.hostId,
             thread?.hostId,
@@ -1111,7 +1118,7 @@ function installSidebarEnvStyle() {
           if (!hostId && fiberHost) hostId = fiberHost.trim();
           if (
             fiberHost
-            || props.projectKind === "remote"
+            || (isMatchedThreadFrame && props.projectKind === "remote")
             || source?.projectKind === "remote"
             || summary?.projectKind === "remote"
           ) {
@@ -1123,6 +1130,7 @@ function installSidebarEnvStyle() {
 
     return {
       inProjectContainer,
+      inChatsSection: containerCid === "chats",
       listId,
       threadKeys: [...threadKeySet],
       projectIds: [...projectIdSet],
@@ -1136,27 +1144,36 @@ function installSidebarEnvStyle() {
   function resolveCodexSidebarThreadProjectKey(threadMeta, lookup) {
     if (!threadMeta || !lookup) return "";
     const {
+      scannedThreadProjects,
       threadProjectMap,
-      aliasToProjectKey,
+      projectsByAlias,
       projectPaths,
-      uniqueNameToProjectKey,
-      projectGroups,
+      projectsByName,
     } = lookup;
+    // 不同服务器常有相同的路径和项目名：先排除其他主机的项目，剩下唯一一个才算匹配。
+    const onlyProjectOnThreadHost = (projects = []) => {
+      const host = threadMeta.hostId;
+      const keys = new Set(projects.filter((project) => {
+        if (!host) return true;
+        if (host === "local") return project.kind !== "remote";
+        return project.kind === "remote" && (!project.hostId || project.hostId === host);
+      }).map((project) => project.projectKey));
+      return keys.size === 1 ? [...keys][0] : "";
+    };
 
     // 1. 优先按线程键 / UUID 查原生项目成员表（来自 group.threadKeys，覆盖所有已移入/折叠/worktree 对话）。
-    if (threadProjectMap) {
-      for (const tk of threadMeta.threadKeys || []) {
-        if (Object.prototype.hasOwnProperty.call(threadProjectMap, tk)) {
-          return threadProjectMap[tk];
-        }
-      }
+    for (const tk of threadMeta.threadKeys || []) {
+      const key = scannedThreadProjects?.[tk] ?? threadProjectMap?.[tk];
+      if (key !== undefined) return key;
     }
 
-    // 2. 按项目 ID、listId 与精确 cwd 路径查别名表。
+    // 2. 按项目 ID、listId 与精确 cwd 路径查别名表；项目 ID 本身唯一，只有路径需要区分主机。
     for (const rawId of threadMeta.projectIds || []) {
       for (const variant of codexPlusSidebarProjectAliasVariants(rawId)) {
-        if (aliasToProjectKey?.has(variant)) return aliasToProjectKey.get(variant);
-        if (projectGroups && Object.prototype.hasOwnProperty.call(projectGroups, variant)) return variant;
+        const projects = projectsByAlias?.get(variant);
+        if (!projects) continue;
+        const key = isCodexPlusSidebarAbsolutePath(variant) ? onlyProjectOnThreadHost(projects) : projects[0].projectKey;
+        if (key) return key;
       }
     }
 
@@ -1185,11 +1202,9 @@ function installSidebarEnvStyle() {
     }
 
     // 4. 兜底按唯一项目名称匹配。
-    for (const rawLabel of threadMeta.projectLabels || []) {
-      const clean = typeof rawLabel === "string" ? rawLabel.trim() : "";
-      if (clean && uniqueNameToProjectKey?.has(clean)) {
-        return uniqueNameToProjectKey.get(clean);
-      }
+    for (const label of threadMeta.projectLabels || []) {
+      const key = onlyProjectOnThreadHost(projectsByName?.get(label));
+      if (key) return key;
     }
     return "";
   }
@@ -2250,7 +2265,8 @@ function installSidebarEnvStyle() {
       const projectContainerSelector =
         '[data-sidebar-project-container-id]:not([data-sidebar-project-drop-zone]):not([data-sidebar-project-container-id="pinned"]):not([data-sidebar-project-container-id="chats"]):not([data-sidebar-project-container-id^="sidebar-section:"])';
       const projectNodes = scroll.querySelectorAll(projectContainerSelector);
-      let threadMapDirty = false;
+      const scannedThreadProjects = {};
+      const projectsWithMemberList = new Set();
       projectNodes.forEach((node) => {
         // Codex 每个项目外层和内部对话列表容器都带 data-sidebar-project-container-id="project:..."；
         // 只按最外层项目容器显隐，绝不把内部对话列表当独立项目误藏。
@@ -2293,13 +2309,9 @@ function installSidebarEnvStyle() {
               path: identity.path || null,
               aliases: identity.aliases || [],
             });
+            if (identity.hasMemberList) projectsWithMemberList.add(projectKey);
             for (const tk of identity.threadKeys || []) {
-              const parsed = codexPlusParseScopedThreadId(tk);
-              const canonicalKey = parsed.uuid || tk;
-              if (threadProjectMap[canonicalKey] !== projectKey) {
-                threadProjectMap[canonicalKey] = projectKey;
-                threadMapDirty = true;
-              }
+              scannedThreadProjects[codexPlusParseScopedThreadId(tk).uuid || tk] = projectKey;
             }
             if (assignedGroupId) {
               const prevLabel = projectLabels[projectKey];
@@ -2351,27 +2363,28 @@ function installSidebarEnvStyle() {
           ctx.storage.set("knownProjects", knownProjects);
         }
       }
-      if (threadMapDirty) {
-        threadProjectMap = normalizeCodexPlusSidebarThreadProjectMap(threadProjectMap);
-        ctx.storage.set("threadProjectMap", threadProjectMap);
-      }
       if (labelsDirty) ctx.storage.set("projectLabels", projectLabels);
 
       // 建立跨视图的项目索引：在「查看活动（小铃铛）」或同级列表布局下也能把对话行准确归到对应项目与分组。
       const projectInfoByKey = new Map();
-      const aliasToProjectKey = new Map();
+      const projectsByAlias = new Map();
       const projectPaths = [];
       const seenPathKeys = new Set();
-      const nameBuckets = new Map();
+      const projectsByName = new Map();
+      const addProjectTo = (index, name, project) => {
+        if (index.has(name)) index.get(name).push(project);
+        else index.set(name, [project]);
+      };
       const indexProjectRecord = (record) => {
         if (!record?.projectKey) return;
         const key = record.projectKey;
         if (!projectInfoByKey.has(key)) projectInfoByKey.set(key, record);
         const recordKind = record.kind === "remote" ? "remote" : "local";
         const recordHostId = record.hostId || null;
+        const project = { projectKey: key, kind: recordKind, hostId: recordHostId };
         for (const rawAlias of [key, record.path, ...(record.aliases || [])]) {
           for (const variant of codexPlusSidebarProjectAliasVariants(rawAlias)) {
-            if (!aliasToProjectKey.has(variant)) aliasToProjectKey.set(variant, key);
+            addProjectTo(projectsByAlias, variant, project);
             if (isCodexPlusSidebarAbsolutePath(variant)) {
               const normPath = normalizeCodexPlusSidebarPath(variant);
               if (normPath && !seenPathKeys.has(`${key}|${normPath}`)) {
@@ -2387,10 +2400,7 @@ function installSidebarEnvStyle() {
           }
         }
         const cleanName = typeof record.name === "string" ? record.name.trim() : "";
-        if (cleanName) {
-          if (!nameBuckets.has(cleanName)) nameBuckets.set(cleanName, new Set());
-          nameBuckets.get(cleanName).add(key);
-        }
+        if (cleanName) addProjectTo(projectsByName, cleanName, project);
       };
       for (const proj of scannedProjects) indexProjectRecord(proj);
       for (const proj of knownProjects) indexProjectRecord(proj);
@@ -2400,16 +2410,12 @@ function installSidebarEnvStyle() {
       for (const key of Object.keys(projectGroups)) {
         if (!projectInfoByKey.has(key)) indexProjectRecord({ projectKey: key, name: key, kind: "local", aliases: [] });
       }
-      const uniqueNameToProjectKey = new Map();
-      for (const [name, keySet] of nameBuckets.entries()) {
-        if (keySet.size === 1) uniqueNameToProjectKey.set(name, [...keySet][0]);
-      }
       const threadLookup = {
+        scannedThreadProjects,
         threadProjectMap,
-        aliasToProjectKey,
+        projectsByAlias,
         projectPaths,
-        uniqueNameToProjectKey,
-        projectGroups,
+        projectsByName,
       };
 
       // 2. 扫描项目外部的对话行（「查看活动」小铃铛、置顶、最近，以及与项目标题同级的对话列表）。
@@ -2420,7 +2426,18 @@ function installSidebarEnvStyle() {
         if (wrapper !== row && wrapper.querySelector?.(projectContainerSelector)) {
           return;
         }
-        const resolvedProjectKey = resolveCodexSidebarThreadProjectKey(threadMeta, threadLookup);
+        let resolvedProjectKey = resolveCodexSidebarThreadProjectKey(threadMeta, threadLookup);
+        // 列表里没有的对话可能只是置顶、放进分区或尚未加载。Codex 把它放在「对话」区，而项目列表已读到且不含它，才算移出。
+        const threadUuid = threadMeta.threadKeys.map((key) => codexPlusParseScopedThreadId(key).uuid).find(Boolean);
+        if (
+          threadMeta.inChatsSection
+          && threadUuid
+          && projectsWithMemberList.has(resolvedProjectKey)
+          && scannedThreadProjects[threadUuid] !== resolvedProjectKey
+        ) {
+          resolvedProjectKey = "";
+          scannedThreadProjects[threadUuid] = "";
+        }
         const projectRecord = resolvedProjectKey ? projectInfoByKey.get(resolvedProjectKey) : null;
         let info = classifyCodexSidebarThreadMeta(threadMeta);
         if (projectRecord && info.kind === "local" && projectRecord.kind === "remote") {
@@ -2448,6 +2465,18 @@ function installSidebarEnvStyle() {
           if (hs) hs.threadCount += 1;
         }
       });
+
+      if (Object.keys(scannedThreadProjects).some((id) => threadProjectMap[id] !== scannedThreadProjects[id])) {
+        // 本轮读到的排在前面，超出上限只丢旧记录；超限后每轮都会走到这里，结果没变就不写存储。
+        const nextThreadMap = normalizeCodexPlusSidebarThreadProjectMap({ ...scannedThreadProjects, ...threadProjectMap, ...scannedThreadProjects });
+        const nextIds = Object.keys(nextThreadMap);
+        const changed = nextIds.length !== Object.keys(threadProjectMap).length
+          || nextIds.some((id) => nextThreadMap[id] !== threadProjectMap[id]);
+        if (changed) {
+          threadProjectMap = nextThreadMap;
+          ctx.storage.set("threadProjectMap", threadProjectMap);
+        }
+      }
 
       // 3. 在筛选状态下，收起「查看活动」里对话已被全部过滤掉的空日期分组（保留带筛选按钮的「优先事项」标题）。
       if (currentEnv !== "all") {
@@ -2540,6 +2569,8 @@ function installSidebarEnvStyle() {
     const onKeyDown = (event) => {
       if (event.key === "Escape" && menuOpen) {
         event.stopPropagation();
+        // 组字时按 Esc 只取消拼音，不能关掉编辑页、丢掉草稿。
+        if (event.isComposing || composingInput?.isConnected) return;
         if (menuView === "edit") {
           resetEditDraft();
         } else {

@@ -902,13 +902,12 @@ test("嵌套项目列表容器不被误藏且活动视图通过深层 Fiber、th
   // 最长前缀路径匹配应区分本机与远程同名路径 /app。
   const lookup = {
     threadProjectMap: {},
-    aliasToProjectKey: new Map(),
+    projectsByAlias: new Map(),
     projectPaths: [
       { projectKey: "p-local-app", path: "/app", kind: "local", hostId: "local" },
       { projectKey: "p-remote-app", path: "/app", kind: "remote", hostId },
     ],
-    uniqueNameToProjectKey: new Map(),
-    projectGroups: {},
+    projectsByName: new Map(),
   };
   assert.equal(
     resolveThreadProjectKey({ threadKeys: [], projectIds: [], cwds: ["/app/sub"], projectLabels: [], hostId, isRemote: true }, lookup),
@@ -1082,4 +1081,171 @@ test("嵌套项目列表容器不被误藏且活动视图通过深层 Fiber、th
   assert.equal(secSunday.spacer.hasAttribute("data-codex-plus-env-hidden"), false);
   assert.equal(rSunOther.wrapper.hasAttribute("data-codex-plus-env-hidden"), false);
   h.dispose();
+});
+
+const gpuA = "remote-ssh-discovered:gpu-a";
+const gpuB = "remote-ssh-discovered:gpu-b";
+const uuidOf = (n: number) => `019e0000-0000-7000-8000-${String(n).padStart(12, "0")}`;
+
+function groupedSidebar(storage: Record<string, any>) {
+  const h = lifecycleHarness({ customGroups: [{ id: "g", name: "分组", color: "#dc2626" }], ...storage }, { withTopbar: true, withBody: true });
+  const wrapperOf = (key: string) => {
+    const wrapper: any = {
+      attrs: new Map<string, string>([["data-sidebar-archive-key", key]]),
+      setAttribute(k: string, v: string) { this.attrs.set(k, v); },
+      getAttribute(k: string) { return this.attrs.get(k) ?? null; },
+      removeAttribute(k: string) { this.attrs.delete(k); },
+      hasAttribute(k: string) { return this.attrs.has(k); },
+      querySelector: () => null,
+    };
+    h.marked.push(wrapper);
+    return wrapper;
+  };
+  return {
+    h,
+    addThread(n: number, host: string, props: Record<string, any> = {}, { section = "", parentProps = null as any } = {}) {
+      const wrapper = wrapperOf(`t-${n}`);
+      const row: any = fakeTarget({
+        "data-app-action-sidebar-thread-id": `local:${uuidOf(n)}`,
+        ...(host ? { "data-app-action-sidebar-thread-host-id": host } : {}),
+      });
+      row.closest = (sel: string) => {
+        if (sel === "[data-sidebar-archive-key]") return wrapper;
+        if (sel === "[data-sidebar-project-container-id]" && section) return fakeTarget({ "data-sidebar-project-container-id": section });
+        return null;
+      };
+      row.__reactFiber$test = {
+        memoizedProps: { threadKey: `local:${uuidOf(n)}`, ...props },
+        return: parentProps ? { memoizedProps: parentProps, return: null } : null,
+      };
+      h.rows.push(row);
+      return { visible: () => !wrapper.hasAttribute("data-codex-plus-env-hidden") };
+    },
+    addProject(id: string, path: string, threadKeys: string[]) {
+      const wrapper = wrapperOf(`p-${id}`);
+      const node: any = fakeTarget({ "data-sidebar-project-container-id": `project:${id}`, "data-sidebar-project-kind": "local" });
+      node.querySelector = () => null;
+      node.querySelectorAll = () => [];
+      node.closest = (sel: string) => sel === "[data-sidebar-archive-key]" ? wrapper : null;
+      const group = { projectId: id, projectKind: "local", label: id, path, threadKeys };
+      node.__reactFiber$test = { memoizedProps: { group }, return: null };
+      h.projects.push(node);
+      return group;
+    },
+    pick(env: string) {
+      const click = (el: any, attrs: Record<string, string>) =>
+        el.dispatch("click", { target: fakeTarget(attrs), preventDefault() {}, stopPropagation() {} });
+      click(h.nodesById.get("codex-plus-sidebar-env-switcher"), { "data-codex-env-toggle": "true" });
+      click(h.nodesById.get("codex-plus-sidebar-env-menu-portal"), { "data-codex-env-pick": env });
+    },
+    scan() { [...h.scans].forEach((fn) => fn()); },
+    connect() {
+      h.publish({ ready: true, hosts: { [gpuA]: { displayName: "gpu-a", state: "connected" }, [gpuB]: { displayName: "gpu-b", state: "connected" } } });
+    },
+  };
+}
+
+test("两台服务器的项目路径和名称相同时，对话只归到所在服务器的分组", () => {
+  const path = "/root/autodl-tmp";
+  const project = (key: string, kind: string, hostId: string) => ({ projectKey: key, name: "autodl-tmp", kind, hostId, path, aliases: [key, path] });
+  const s = groupedSidebar({
+    projectGroups: { "proj-a": "g" },
+    knownProjects: [project("proj-a", "remote", gpuA), project("proj-b", "remote", gpuB), project("proj-local", "local", "local")],
+    filter: "group:g",
+  });
+  const onA = s.addThread(1, gpuA, { displayCwd: path });
+  const onB = s.addThread(2, gpuB, { displayCwd: path });
+  const onLocal = s.addThread(3, "local", { displayCwd: path });
+  const namedA = s.addThread(4, gpuA, { hoverCardProjectLabel: "autodl-tmp" });
+  const namedB = s.addThread(5, gpuB, { hoverCardProjectLabel: "autodl-tmp" });
+  s.connect();
+  assert.deepEqual([onA, onB, onLocal, namedA, namedB].map((t) => t.visible()), [true, false, false, true, false]);
+
+  s.pick(`host:${gpuB}`);
+  assert.deepEqual([onA, onB, onLocal, namedA, namedB].map((t) => t.visible()), [false, true, false, false, true]);
+  s.h.dispose();
+
+  // B 的项目还没被扫描到时，也不能借同名同路径混进 A 的分组。
+  const onlyA = groupedSidebar({ projectGroups: { "proj-a": "g" }, knownProjects: [project("proj-a", "remote", gpuA)], filter: "group:g" });
+  const stranger = onlyA.addThread(6, gpuB, { displayCwd: path, hoverCardProjectLabel: "autodl-tmp" });
+  onlyA.connect();
+  assert.equal(stranger.visible(), false);
+  onlyA.h.dispose();
+});
+
+test("对话移出已分组项目后回到本机，置顶和分区里的对话仍属于原项目", () => {
+  const s = groupedSidebar({
+    projectGroups: { "proj-l": "g" },
+    threadProjectMap: { [uuidOf(1)]: "proj-l", [uuidOf(2)]: "proj-l", [uuidOf(3)]: "proj-l" },
+    filter: "local",
+  });
+  const group = s.addProject("proj-l", "/work/l", [`local:${uuidOf(9)}`]);
+  // 移出后工作目录往往不变，不能再按路径归回去。
+  const movedOut = s.addThread(1, "local", { displayCwd: "/work/l" }, { section: "chats" });
+  const pinned = s.addThread(2, "local", { displayCwd: "/work/l" }, { section: "pinned" });
+  const inSection = s.addThread(3, "local", { displayCwd: "/work/l" }, { section: "sidebar-section:s1" });
+  s.connect();
+  assert.deepEqual([movedOut, pinned, inSection].map((t) => t.visible()), [true, false, false]);
+
+  // 活动视图没有项目列表，仍记得它已移出。
+  const [project] = s.h.projects.splice(0);
+  s.h.rows.length = 0;
+  const inActivity = s.addThread(1, "local", { displayCwd: "/work/l" });
+  s.scan();
+  assert.equal(inActivity.visible(), true);
+
+  // 重新移入项目后恢复归属。
+  s.h.projects.push(project);
+  group.threadKeys.push(`local:${uuidOf(1)}`);
+  s.scan();
+  assert.equal(inActivity.visible(), false);
+  assert.equal(s.h.storage.get("threadProjectMap")[uuidOf(1)], "proj-l");
+  s.h.dispose();
+});
+
+test("项目对话超过缓存上限时，内容不变就不重复写入存储", () => {
+  const s = groupedSidebar({ threadProjectMap: { [uuidOf(9001)]: "proj-old" } });
+  const group = s.addProject("proj-big", "/work/big", Array.from({ length: 2100 }, (_, i) => `local:${uuidOf(i)}`));
+  s.connect();
+  const writes = () => s.h.settingsWrites.filter(([key]) => key === "threadProjectMap").length;
+  const before = writes();
+  for (let i = 0; i < 5; i += 1) s.scan();
+  assert.equal(writes(), before);
+  assert.equal(Object.keys(s.h.storage.get("threadProjectMap")).length, 2000);
+
+  group.threadKeys.unshift(`local:${uuidOf(5000)}`);
+  s.scan();
+  assert.equal(writes(), before + 1);
+  assert.equal(s.h.storage.get("threadProjectMap")[uuidOf(5000)], "proj-big");
+  s.h.dispose();
+});
+
+test("拼音组字时按 Esc 只取消组字，不关闭分组编辑页", () => {
+  const s = groupedSidebar({});
+  s.connect();
+  const click = (el: any, attrs: Record<string, string>) =>
+    el.dispatch("click", { target: fakeTarget(attrs), preventDefault() {}, stopPropagation() {} });
+  click(s.h.nodesById.get("codex-plus-sidebar-env-switcher"), { "data-codex-env-toggle": "true" });
+  const portal = s.h.nodesById.get("codex-plus-sidebar-env-menu-portal");
+  click(portal, { "data-codex-env-new-group": "true" });
+  let stopped = 0;
+  const pressEscape = (isComposing: boolean) =>
+    s.h.listeners.get("keydown")!.forEach((fn) => fn({ key: "Escape", isComposing, stopPropagation() { stopped += 1; } }));
+  pressEscape(true);
+  assert.match(portal.innerHTML, /data-codex-env-group-save/);
+  assert.equal(stopped, 1, "组字时也不能让 Esc 传给 Codex");
+  pressEscape(false);
+  assert.doesNotMatch(portal.innerHTML, /data-codex-env-group-save/);
+  s.h.dispose();
+});
+
+test("外层组件带有远程主机时，本机对话仍算本机", () => {
+  const s = groupedSidebar({ filter: "local" });
+  const local = s.addThread(1, "local", {}, { parentProps: { hostId: gpuA, projectKind: "remote" } });
+  const unlabeled = s.addThread(2, "", {}, { parentProps: { hostId: gpuA, projectKind: "remote" } });
+  // 行上没写主机时，仍可从对话自己的组件读取。
+  const ownHost = s.addThread(3, "", { hostId: gpuA });
+  s.connect();
+  assert.deepEqual([local, unlabeled, ownHost].map((t) => t.visible()), [true, true, false]);
+  s.h.dispose();
 });
