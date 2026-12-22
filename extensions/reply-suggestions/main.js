@@ -663,6 +663,13 @@ codexPlus.extension((ctx) => {
       ) || null;
     };
 
+    // 流式输出中的回复还不会显示建议，正文变化不必每帧量一次布局；完成时 data-final-response 变化会触发刷新。
+    const isStreamingReply = (node) => {
+      const element = node?.nodeType === 1 ? node : node?.parentElement;
+      const reply = element?.closest?.("[data-response-annotation-target]");
+      return !!reply && !codexPlusReplySuggestionsShouldShow(reply);
+    };
+
     const scheduleRefresh = () => {
       if (refreshFrame) return;
       const schedule = typeof requestAnimationFrame === "function"
@@ -704,12 +711,13 @@ codexPlus.extension((ctx) => {
           if (mutation.type === "characterData") {
             const scope = messageScope(mutation.target);
             if (scope) dirty.add(scope);
-            relevant = true;
+            relevant ||= !isStreamingReply(mutation.target);
             continue;
           }
+          const streaming = isStreamingReply(mutation.target);
           for (const added of mutation.addedNodes || []) {
             if (isOwnNode(added)) continue;
-            relevant = true;
+            relevant ||= !streaming;
             if (added?.nodeType === 1) {
               dirty.add(messageScope(added) || added);
             } else if (added?.nodeType === 3) {
@@ -717,7 +725,11 @@ codexPlus.extension((ctx) => {
               if (scope) dirty.add(scope);
             }
           }
-          if (mutation.removedNodes?.length) relevant = true;
+          if (mutation.removedNodes?.length) {
+            const scope = messageScope(mutation.target);
+            if (scope) dirty.add(scope);
+            relevant ||= !streaming;
+          }
         }
         // 一次流式更新可能包含同一气泡的多条变更。绘制前只清理一次。
         for (const scope of dirty) codexPlusReplySuggestionsHideMarkers(scope);

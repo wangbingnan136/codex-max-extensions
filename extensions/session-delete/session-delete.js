@@ -10,8 +10,8 @@
   let releaseDeleteFocus;
   let confirmDelete;
   let sessionDeleteSkipsConfirm;
-  let hideDeletedSessionRows;
-  let unhideDeletedSessionRows;
+  const hiddenLocalIds = new Set();
+  const hiddenRowMarker = "data-codex-local-delete-hidden";
   let refreshRecentConversationsForHost;
   let sendCodexPlusDiagnostic;
   let postJson;
@@ -41,6 +41,75 @@
     return !!left?.session_id && !!left?.host_id && left.session_id === right?.session_id && left.host_id === right?.host_id;
   }
 
+  // 26.1215 的正式会话可能仍用临时行号，第 22 层才有 conversationId。不能跨到列表取别行的身份。
+  function* temporaryRowProps(row, rawId) {
+    const key = Object.getOwnPropertyNames(row).find((key) => key.startsWith("__reactFiber$"));
+    let fiber = key ? row[key] : null;
+    for (let depth = 0; fiber && depth < 40; depth++, fiber = fiber.return) {
+      const props = fiber.memoizedProps || fiber.pendingProps;
+      if (!props || typeof props !== "object") continue;
+      if ("data-sidebar-archive-list" in props || "data-sidebar-nav-list" in props || "archiveListId" in props
+          || "orderedItemIds" in props || "displayedRecentKeys" in props || "conversationByKey" in props || Array.isArray(props.keys)) break;
+      const keys = [props.dataAttributes?.["data-app-action-sidebar-thread-id"], props.sidebarThreadKey, props.threadKey, props.entry?.key];
+      if (keys.some(id => id && id !== rawId)) { yield null; return; }
+      yield props;
+    }
+  }
+
+  function deleteSessionRefFromRow(row, ref = sessionRefFromRow(row)) {
+    const rawId = row.getAttribute("data-app-action-sidebar-thread-id");
+    if (!isClientNewThreadId(rawId)) return ref;
+    const id = row.getAttribute("data-sidebar-archive-thread-id") || ref.session_id;
+    if (!id) return ref;
+    // 绝不把临时编号的 UUID 后缀当正式会话号，也不让旧链接覆盖新行的身份。
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+        || rawId.toLowerCase().endsWith(`:${id.toLowerCase()}`) || (ref.session_id && ref.session_id !== id)) return null;
+    const hostId = row.getAttribute("data-app-action-sidebar-thread-host-id");
+    if ((!hostId && !ref.session_id) || (hostId && hostId !== ref.host_id)) return null;
+
+    let matched = !!ref.session_id;
+    for (const props of temporaryRowProps(row, rawId)) {
+      if (!props || props.pending || props.task?.clientThreadId || (props.entry?.pendingThreadStart && !props.entry.conversationId)) return null;
+      const attrs = props.dataAttributes;
+      const bound = attrs?.["data-app-action-sidebar-thread-id"] === rawId;
+      if (!bound && !props.threadKey && !props.sidebarThreadKey && !props.entry?.key) continue;
+      const archiveId = attrs?.["data-sidebar-archive-thread-id"];
+      const rowHost = attrs?.["data-app-action-sidebar-thread-host-id"];
+      if ([archiveId, props.conversationId, props.entry?.conversationId].some(value => value && value !== id)) return null;
+      if ([rowHost, props.hostId, props.entry?.hostId].some(value => value && value !== ref.host_id)) return null;
+      // 宿主没认出编号时，必须由同一行组件同时证实归档编号、会话编号和主机。
+      if (bound && archiveId === id && props.conversationId === id && rowHost === hostId && props.hostId === hostId) matched = true;
+    }
+    return matched ? { ...ref, session_id: id } : null;
+  }
+
+  // 宿主隐藏表只看 UUID，克隆的 SSH 主机可能有同号会话。只隐藏核对过的本机行。
+  function syncDeletedRow(row) {
+    if (!row) return;
+    const marked = row.getAttribute(hiddenRowMarker) === "true";
+    const ref = hiddenLocalIds.size && deleteSessionRefFromRow(row);
+    const hide = ref?.host_id === "local" && hiddenLocalIds.has(ref.session_id);
+    if (hide && !marked) row.setAttribute(hiddenRowMarker, "true");
+    else if (!hide && marked) row.removeAttribute(hiddenRowMarker);
+  }
+
+  function syncDeletedRowsInMutations(mutations) {
+    if (!hiddenLocalIds.size) return;
+    const selector = "[data-app-action-sidebar-thread-id]";
+    for (const { type, attributeName, target, addedNodes } of mutations) {
+      if (type === "attributes") {
+        if (attributeName === "data-app-action-sidebar-thread-id") syncDeletedRow(target);
+        else if (attributeName === "href") syncDeletedRow(target.closest(selector));
+      } else if (addedNodes?.length && !target.closest?.(".thread-scroll-container")) {
+        for (const node of addedNodes) {
+          if (node.nodeType !== 1) continue;
+          if (node.matches(selector)) syncDeletedRow(node);
+          else node.querySelectorAll(selector).forEach(syncDeletedRow);
+        }
+      }
+    }
+  }
+
   /**
    * 从多个原生「新聊天」按钮里确定地挑一个（#2671）。
    *
@@ -66,10 +135,10 @@
 
   function removeDeletedRow(row, button, ref, requestContext) {
     // 删除响应期间，React 可能复用或替换 sidebar 行；不能删除其新身份的 DOM。
-    if (!row.isConnected || !sameDeletedSessionRef(sessionRefFromRow(row), ref)) return null;
+    if (!row.isConnected || !sameDeletedSessionRef(deleteSessionRefFromRow(row), ref)) return null;
     releaseDeleteFocus(row, button);
-    const activeRefs = sessionRows().map((candidate) => ({ row: candidate, ref: sessionRefFromRow(candidate) }))
-      .filter((candidate) => isCurrentSessionRow(candidate.row, candidate.ref)).map((candidate) => candidate.ref);
+    const activeRefs = sessionRows().map((candidate) => ({ row: candidate, ref: deleteSessionRefFromRow(candidate) }))
+      .filter((candidate) => candidate.ref && isCurrentSessionRow(candidate.row, candidate.ref)).map((candidate) => candidate.ref);
     const shouldLeave = requestContext?.wasCurrent && requestContext.locationHref === window.location.href
       && activeRefs.length > 0 && activeRefs.every((active) => sameDeletedSessionRef(active, ref));
     let navigated = false;
@@ -106,15 +175,23 @@
       }
     }
     // 原生导航也可能同步重建行，移除前再确认一次，保护被复用的节点。
-    if (row.isConnected && sameDeletedSessionRef(sessionRefFromRow(row), ref)) row.remove();
+    if (row.isConnected && sameDeletedSessionRef(deleteSessionRefFromRow(row), ref)) row.remove();
     return shouldLeave && !navigated ? "会话已删除，请点击新聊天继续" : null;
   }
+
+  const pendingDeletes = new Map();
+  let disposed = false;
 
   function openDeleteConfirmForRow(row, button, ref, event) {
     event?.preventDefault();
     event?.stopPropagation();
     event?.stopImmediatePropagation?.();
     releaseDeleteFocus(row, button);
+    ref = deleteSessionRefFromRow(row, ref);
+    if (!ref) {
+      showToast("无法核对会话编号和主机，已取消删除", null);
+      return;
+    }
     if (!ref.session_id) {
       if (isClientNewThreadId(row.getAttribute("data-app-action-sidebar-thread-id"))) {
         return deleteUncreatedSession(row, button);
@@ -131,72 +208,88 @@
       return;
     }
     ref = { session_id: ref.session_id, title: ref.title, host_id: ref.host_id };
-    const confirmation = sessionDeleteSkipsConfirm(ref.host_id) ? Promise.resolve(true) : confirmDelete(ref.title, ref.host_id);
+    const local = ref.host_id === "local";
+    const key = JSON.stringify([ref.host_id, ref.session_id]);
+    if (pendingDeletes.has(key)) return;
+    const confirmation = local && sessionDeleteSkipsConfirm(ref.host_id) ? Promise.resolve(true) : confirmDelete(ref.title, ref.host_id);
     return confirmation.then(async (confirmed) => {
-      if (!confirmed) return;
-      if (!row.isConnected || !sameDeletedSessionRef(sessionRefFromRow(row), ref)) {
+      if (!confirmed || disposed || pendingDeletes.has(key)) return;
+      if (!row.isConnected || !sameDeletedSessionRef(deleteSessionRefFromRow(row), ref)) {
         showToast("会话已变化，请重新选择后删除", null);
         return;
       }
       releaseDeleteFocus(row, button);
       const requestContext = { wasCurrent: isCurrentSessionRow(row, ref), locationHref: window.location.href };
-      const result = await postJson("/delete", ref);
-      if (result.status === "server_deleted" || result.status === "local_deleted") {
-        if (result.session_id && result.session_id !== ref.session_id) {
-          showToast("删除结果与请求会话不一致，未更新界面", null);
-          return;
-        }
-        // 远端由原生同主机 thread/deleted 通知更新，不能移除可能已重用的本地 DOM。
-        let navigationNotice = null;
-        let hiddenRowIds = [];
-        if (ref.host_id === "local") {
-          // 在移除前读原始 id：行可能带 host 前缀，与规范化后的 session_id 不同。
-          const rawThreadId = row.isConnected && sameDeletedSessionRef(sessionRefFromRow(row), ref)
-            ? row.getAttribute("data-app-action-sidebar-thread-id") || ""
-            : "";
-          navigationNotice = removeDeletedRow(row, button, ref, requestContext);
-          // 后端已确认删除 ref.session_id：即便行在请求期间被 React 换掉、读不到原始 id，
-          // 也按规范 uuid 记下，侧栏重建出的同一会话照样隐藏（#2671）。
-          hiddenRowIds = hideDeletedSessionRows(rawThreadId, ref.session_id);
-          globalThis.__codexPlusSideChatOnDeleted?.(ref.session_id);
-        }
-        showToast(navigationNotice || result.message || "删除成功", {
-          undoToken: result.undo_token,
-          onUndone: () => {
-            unhideDeletedSessionRows(hiddenRowIds);
-            globalThis.__codexPlusSideChatOnUndone?.(ref.session_id);
-          },
-        });
-        if (ref.host_id === "local") {
-          let refreshed = false, failed = false;
-          try {
-            refreshed = await refreshRecentConversationsForHost();
-          } catch {
-            failed = true;
-            sendCodexPlusDiagnostic("delete_session_list_refresh_failed", {});
-          }
-          // 新版 Codex 已没有重读列表的请求，缓存里仍留着这条会话，只能靠上面的隐藏兜底。
-          if (!failed && !refreshed) sendCodexPlusDiagnostic("delete_session_list_refresh_unavailable", {});
-        }
+      // 本机检查引用可能耗时数秒，先隐藏；远端只变淡，移除交给同主机的 thread/deleted。
+      const opacity = row.style.opacity || "";
+      if (local) {
+        hiddenLocalIds.add(ref.session_id);
+        sessionRows(true).forEach(syncDeletedRow);
       } else {
-        showToast(result.message || "删除失败", null);
+        row.style.opacity = "0.4";
+      }
+      const restore = () => {
+        if (local) {
+          hiddenLocalIds.delete(ref.session_id);
+          sessionRows(true).forEach(syncDeletedRow);
+        } else if (row.style.opacity === "0.4") row.style.opacity = opacity;
+      };
+      pendingDeletes.set(key, restore);
+      let result;
+      try {
+        result = await postJson("/delete", ref);
+      } catch (error) {
+        result = { status: "failed", message: `删除失败：${error?.message || error}` };
+      } finally {
+        pendingDeletes.delete(key);
+      }
+      if (disposed) return;
+      const deleted = result?.status === "server_deleted" || result?.status === "local_deleted";
+      const matches = result?.session_id === ref.session_id && (result.host_id == null || result.host_id === ref.host_id);
+      if (!local || !deleted || !matches) restore();
+      if (deleted && !matches) {
+        showToast("删除结果与请求会话不一致，未更新界面", null);
+        return;
+      }
+      if (!deleted) {
+        // 多库清理可能只完成了一部分，后端仍会给已删除的记录留备份。
+        const undo = local && matches && result.undo_token ? { undoToken: result.undo_token } : null;
+        showToast(result?.message || "删除失败", undo);
+        return;
+      }
+      if (!local) {
+        showToast(result.message || "远端会话已永久删除，无法撤销", null);
+        return;
+      }
+      const notice = removeDeletedRow(row, button, ref, requestContext);
+      globalThis.__codexPlusSideChatOnDeleted?.(ref.session_id);
+      showToast(notice || result.message || "删除成功", {
+        undoToken: result.undo_token,
+        onUndone: () => {
+          restore();
+          globalThis.__codexPlusSideChatOnUndone?.(ref.session_id);
+        },
+      });
+      try {
+        if (!await refreshRecentConversationsForHost()) sendCodexPlusDiagnostic("delete_session_list_refresh_unavailable", {});
+      } catch {
+        sendCodexPlusDiagnostic("delete_session_list_refresh_failed", {});
       }
     });
   }
 
   function uncreatedSessionActionFromRow(row) {
     const rawId = row.getAttribute("data-app-action-sidebar-thread-id") || "";
-    if (!isClientNewThreadId(rawId) || sessionRefFromRow(row).session_id) return null;
+    if (!isClientNewThreadId(rawId) || row.getAttribute("data-sidebar-archive-thread-id")
+        || sessionRefFromRow(row).session_id) return null;
     const clientId = rawId.replace(/^local:/i, "");
-    const fiberKey = Object.getOwnPropertyNames(row).find((key) => key.startsWith("__reactFiber$"));
-    let fiber = fiberKey ? row[fiberKey] : null;
     let onArchive = null;
-    for (let depth = 0; fiber && depth < 16; depth += 1, fiber = fiber.return) {
-      const props = fiber.memoizedProps || fiber.pendingProps;
+    for (const props of temporaryRowProps(row, rawId)) {
+      if (!props || props.conversationId || props.entry?.conversationId || props.dataAttributes?.["data-sidebar-archive-thread-id"]) return null;
       // 原生 pending 行把清理回调和同一行的 dataAttributes 一起传给行组件。
-      if (props?.dataAttributes?.["data-app-action-sidebar-thread-id"] === rawId
+      if (props.dataAttributes?.["data-app-action-sidebar-thread-id"] === rawId
           && typeof props.onArchive === "function") onArchive = props.onArchive;
-      const pending = props?.pending;
+      const pending = props.pending || (props.task?.clientThreadId ? props.task : null);
       if (!pending) continue;
       const hostId = row.getAttribute("data-app-action-sidebar-thread-host-id");
       if (pending.clientThreadId !== clientId || !pending.hostId
@@ -213,7 +306,7 @@
       return;
     }
     const title = sessionRefFromRow(row).title;
-    if (!await confirmDelete(title, action.pending.hostId, true)) return;
+    if (!await confirmDelete(title, action.pending.hostId, true) || disposed) return;
     const current = row.isConnected ? uncreatedSessionActionFromRow(row) : null;
     if (!current || current.rawId !== action.rawId || current.pending !== action.pending) {
       showToast("会话已变化，请重新选择后删除", null);
