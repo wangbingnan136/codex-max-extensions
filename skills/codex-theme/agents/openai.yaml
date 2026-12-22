@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex 配色主题"
+  short_description: "为 codex-max 生成带对比度检查、可在扩展中点选的完整配色主题"
+  default_prompt: "用 $codex-theme 和我确认配色风格，生成一套能在 codex-max 里点选的主题。"

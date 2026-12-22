@@ -376,3 +376,112 @@ test("壁纸删除失败时保留记录与选中状态，事务完成后才提�
   assert.match(toasts[1].message, /已清除壁纸/);
   assert.equal(toasts[1].options.type, "success");
 });
+
+const fog = JSON.parse(readFileSync(new URL("../skills/codex-theme/examples/mist-harbor.json", import.meta.url), "utf8"));
+function mountGallery(entries: string[]) {
+  const themes = new Map<string, any>();
+  const selections: unknown[] = [];
+  let render: any, update: any, click: any, reads = 0, writes = 0, dbReads = 0;
+  const undo = { disabled: true };
+  const container = {
+    isConnected: true, innerHTML: "",
+    querySelector: (key: string) => key === "[data-ctg-undo]" ? undo : null,
+    querySelectorAll: () => [],
+    addEventListener(name: string, handler: any) { if (name === "click") click = handler; },
+  };
+  const doc = {
+    documentElement: { getAttribute: () => "light" },
+    querySelectorAll: () => [], getElementById() { return null; }, createElement() { return { setAttribute() {} }; },
+    head: { appendChild() {} },
+  };
+  class Target {
+    constructorKey = "";
+    closest(name: string) {
+      if (name === "[data-ctg-key]" && this.constructorKey !== "undo") return this;
+      if (name === "[data-ctg-undo]" && this.constructorKey === "undo") return this;
+      return null;
+    }
+    getAttribute() { return this.constructorKey; }
+  }
+  Object.assign(container, { contains: () => true });
+  const ctx = {
+    config: { customThemes: entries }, themes: { current: null, apply: (id: unknown) => selections.push(id) },
+    registerTheme(t: any) {
+      assert.ok(!themes.has(t.id));
+      writes++;
+      themes.set(t.id, t);
+      return () => themes.delete(t.id);
+    },
+    registerSettingsSection(section: any) { render = section.render; },
+    onConfigUpdate(handler: any) { update = handler; },
+    effect() {}, listen() {}, on() {}, toast() {}, fail() {},
+    call(path: string) {
+      reads++;
+      assert.equal(path, "/user-scripts/list");
+      return Promise.resolve({ scripts: [{ key: "installed:color-themes", package: { config: { customThemes: entries } } }] });
+    },
+  };
+  const idb = { open() { dbReads++; throw Error("test: no image"); } };
+  new Function("codexPlus", "document", "window", "indexedDB", "Element", [tools, palettes, main].join("\n"))(
+    { extension: (init: any) => init(ctx) }, doc, {}, idb, Target,
+  );
+  return {
+    themes, selections, container, undo, counts: () => [reads, writes, dbReads],
+    open: () => render({ container }), update: (list: string[]) => update({ customThemes: list }),
+    select: (id: string) => click({ target: Object.assign(new Target(), { constructorKey: id }) }),
+  };
+}
+
+test("Skill 主题随配置注册，颜色、按钮交互与代码变量齐全，单模式不写另一版", () => {
+  const light = { ...fog, id: "light", dark: undefined };
+  const gallery = mountGallery([JSON.stringify(fog), JSON.stringify(light)]);
+  assert.deepEqual(gallery.counts(), [0, 7, 0], "启动不扫清单或打开壁纸数据库");
+  assert.deepEqual(gallery.selections, []);
+  assert.doesNotMatch(gallery.themes.get("color-theme-user-light").css, /:root\[data-theme="dark"\]/);
+  const css = gallery.themes.get("color-theme-user-mist-harbor").css;
+  for (const p of [fog.light, fog.dark]) {
+    for (const [token, role] of Object.entries({
+      "color-background-primary-solid": "accent", "color-text-accent-solid": "accentFg",
+      "app-color-background-button-primary-hover": "buttonHover", "color-button-accent-active": "buttonActive",
+      "color-codex-syntax-comment": "comment", "color-codex-syntax-string": "string", "color-codex-diff-added": "added",
+      "color-token-side-bar-background": "sidebar", "codeblock-background-color": "code",
+    })) assert.ok(css.includes("--" + token + ":" + p[role] + ";"), token);
+  }
+});
+
+test("坏包、CSS、HTML、重复 ID 和低对比度被隔离，原有主题可选", () => {
+  const bad = [
+    "}", "null", JSON.stringify({ ...fog, id: "bad", name: "<img onerror=0>" }),
+    JSON.stringify({ ...fog, id: "bad", light: { ...fog.light, bg: "url(test)" } }),
+    JSON.stringify({ ...fog, id: "bad", dark: { ...fog.dark, accentFg: fog.dark.buttonHover } }),
+    JSON.stringify({ ...fog, id: "bad", light: { ...fog.light, comment: fog.light.code } }),
+    JSON.stringify({ ...fog, id: "bad", light: { ...fog.light, panelBg: "url(test)" } }),
+  ];
+  const gallery = mountGallery([...bad, JSON.stringify(fog), JSON.stringify(fog)]);
+  assert.deepEqual(gallery.counts(), [0, 6, 0]);
+  assert.ok(gallery.themes.has("color-theme-aurora"));
+  assert.ok(gallery.themes.has("color-theme-user-mist-harbor"));
+  assert.equal(gallery.update([]), true);
+  assert.equal(gallery.themes.size, 5);
+});
+
+test("打开画廊发现新卡片，不自动选中，切换和恢复上次均通过宿主", async () => {
+  const list: string[] = [];
+  const g = mountGallery(list);
+  list.push(JSON.stringify(fog));
+  g.open();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.match(g.container.innerHTML, /雾港蓝/);
+  assert.deepEqual(g.selections, []);
+  assert.deepEqual(g.counts(), [1, 6, 1]);
+  g.select("color-theme-user-mist-harbor");
+  assert.equal(g.undo.disabled, false);
+  g.select("undo");
+  g.select("color-theme-aurora");
+  g.select("color-theme-user-mist-harbor");
+  g.select("undo");
+  g.select("");
+  assert.deepEqual(g.selections, ["color-theme-user-mist-harbor", null, "color-theme-aurora", "color-theme-user-mist-harbor", "color-theme-aurora", null]);
+  g.update(list);
+  assert.deepEqual(g.counts(), [1, 6, 1], "同一份主题不重新注册");
+});
