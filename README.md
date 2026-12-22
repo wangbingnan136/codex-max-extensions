@@ -147,7 +147,7 @@ python3 build.py --out "dist/<tag>" --previous-catalog "dist/<上一版>/catalog
 - 每个 PR 和 `main` 的每次推送都会由 GitHub Actions 自动执行以上测试、目录核对和试打包，见 [`test.yml`](.github/workflows/test.yml)。它不比对上一版的版本号，发布前仍要在本地核对。
 - 发布前用上一版的 `catalog.json` 校验各包版本。内容发生变化的 ZIP 必须提高版本号。输出目录须为空或尚未创建。首次在本地试打包可省略 `--previous-catalog`。
 - 试装：在 codex-max 管理器里打开 **功能增强 → 官方目录与导入**，导入单个 ZIP。要预览整份目录，就在启动管理器时把 `CODEX_MAX_EXTENSION_CATALOG` 设为 `dist/<tag>` 的绝对路径。
-- 发布：提交并推送后，把 `dist/<tag>/catalog.json` 和全部 ZIP 作为 GitHub Release 附件，命令是 `gh release create <tag> --latest dist/<tag>/catalog.json dist/<tag>/*.zip`。构建本身不会上传。
+- 发布：`main` 只接受测试通过的提交，不能直接推送，先开 PR 合并。然后把 `dist/<tag>/catalog.json` 和全部 ZIP 作为 GitHub Release 附件，命令是 `gh release create <tag> --latest dist/<tag>/catalog.json dist/<tag>/*.zip`。构建本身不会上传。
 
 ### 7. 维护介绍页
 
