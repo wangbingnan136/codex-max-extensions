@@ -302,6 +302,53 @@ function codexPlusColorThemeCss(theme) {
   ].filter(Boolean).join("\n");
 }
 
+// 只在主题有图片时使用。黑白两端覆盖了任意 sRGB 像素与纯色遮罩混合后的亮度范围。
+// 正文与主按钮保留设计色，较浅的辅助文字和链接仅在阅读区加强对比度。
+function codexPlusPhotoSurface(p, mode) {
+  const extreme = mode === "dark" ? "#FFFFFF" : "#000000";
+  let percent = mode === "dark" ? 26 : 30;
+  while (percent > 0) {
+    const worst = codexPlusMixHex(p.bg, extreme, percent / 100);
+    if (codexPlusContrast(p.fg, worst) >= 4.6 && codexPlusContrast(p.accent, worst) >= 3.1) break;
+    percent--;
+  }
+  const surfaces = [p.bg, p.card, p.sidebar, p.popover, p.code,
+    ...["#000000", "#FFFFFF"].map((c) => codexPlusMixHex(p.bg, c, percent / 100))];
+  const adjust = (color) => codexPlusEnsureContrast(color, surfaces, 4.55, mode);
+  return {
+    percent,
+    muted: adjust(p.muted),
+    link: adjust(p.accentText),
+    added: adjust(p.added),
+    removed: adjust(p.removed),
+    skill: adjust(p.skill),
+  };
+}
+
+// 只在当前主题对应的工作区绘制一次静态背景。浮层、输入框、代码块和侧栏保留自己的实色。
+function codexPlusPhotoCss(key, p, mode, url) {
+  const colors = codexPlusPhotoSurface(p, mode);
+  const root = ':root[data-codex-plus-theme="' + key + '"]';
+  const surface = root + ' :is([data-app-shell-main-surface],main.main-surface:not([data-app-shell-main-surface] *))';
+  const { r, g, b } = codexPlusHexToRgb(p.bg);
+  const veil = "rgba(" + [r, g, b, 1 - colors.percent / 100].join(",") + ")";
+  const vars = codexPlusColorThemeVariables({ [mode]: { ...p, muted: colors.muted, accentText: colors.link,
+    added: colors.added, removed: colors.removed, skill: colors.skill } }, mode);
+  const original = codexPlusColorThemeVariables({ [mode]: p }, mode);
+  const text = Object.entries(vars).filter(([k, v]) => original[k] !== v)
+    .map(([k, v]) => k + ":" + v + ";").join("");
+  return surface + "{background:" + "linear-gradient(" + veil + "," + veil + "),url(" +
+    JSON.stringify(url) + ") center 42% / cover no-repeat " + p.bg + " !important;" +
+    "--chat-background-color:transparent;--color-token-main-surface-primary:transparent;" +
+    "--app-shell-panel-background:transparent;--color-surface:transparent;" +
+    "--color-background-surface:transparent;--app-color-background-surface:transparent;" + text + "}\n" +
+    surface + " [data-new-tab-scroll-root]{background-color:transparent!important;}\n" +
+    surface + " :is(.composer-surface-chrome,[role=dialog],[role=menu],[role=listbox]){--color-surface:" +
+    p.card + ";--app-color-background-surface:" + p.card + ";--color-background-surface:" + p.card + ";}\n" +
+    surface + " .composer-surface-chrome{background-color:" + p.card + "!important;}\n" +
+    surface + " pre{background-color:" + p.code + ";}";
+}
+
 // 壁纸主题：表面色随显影度变化，真实值由 main.js 取色后写到 --ct-wp-<模式>-<角色> 上。
 // 这里的兜底值只在图片还没读出来时顶一下，避免变量落空。
 const codexPlusWallpaperFallback = {

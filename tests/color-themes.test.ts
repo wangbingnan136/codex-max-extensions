@@ -483,5 +483,73 @@ test("打开画廊发现新卡片，不自动选中，切换和恢复上次均�
   g.select("");
   assert.deepEqual(g.selections, ["color-theme-user-mist-harbor", null, "color-theme-aurora", "color-theme-user-mist-harbor", "color-theme-aurora", null]);
   g.update(list);
-  assert.deepEqual(g.counts(), [1, 6, 1], "同一份主题不重新注册");
+  assert.deepEqual(g.counts(), [1, 6, 2], "选中时查一次专属背景图，期间不重新注册主题");
+});
+
+test("独立背景按图像两端核算遮罩，按钮和代码保留实色，作用域限于该卡片", () => {
+  const photo = new Function([tools, palettes, "return {codexPlusPhotoSurface,codexPlusPhotoCss,codexPlusMixHex}"].join("\n"))();
+  for (const mode of ["dark", "light"]) {
+    const p = fog[mode];
+    const s = photo.codexPlusPhotoSurface(p, mode);
+    assert.ok(s.percent > 0 && s.percent <= 30);
+    for (const pixel of ["#000000", "#FFFFFF", "#DD9D64", "#A4D0FF"]) {
+      const behind = photo.codexPlusMixHex(p.bg, pixel, s.percent / 100);
+      for (const color of [p.fg, s.muted, s.link, s.skill, s.added, s.removed]) {
+        assert.ok(contrast(color, behind) >= 4.5);
+      }
+      assert.ok(contrast(p.accent, behind) >= 3);
+    }
+    const css = photo.codexPlusPhotoCss("color-theme-user-fog", p, mode, "blob:test");
+    assert.match(css, /url\("blob:test"\)/);
+    assert.match(css, /data-app-shell-main-surface/);
+    assert.ok(css.split("\n").every((line: string) => line.startsWith(':root[data-codex-plus-theme="color-theme-user-fog"]')));
+    assert.ok(css.includes(p.code) && css.includes(p.card));
+    assert.doesNotMatch(css, /blur\(|animation:|backdrop-filter|https?:/);
+  }
+});
+
+test("未选中的主题不加载背景；异步图片迟到不能污染已切回的原生界面", async () => {
+  const requests: any[] = [], keys: string[] = [], mounted: any[] = [];
+  let change: any;
+  const mock = {
+    config: { customThemes: [JSON.stringify(fog)] },
+    themes: { current: null },
+    registerTheme() {}, registerSettingsSection() {}, effect() {}, listen() {},
+    on(name: string, callback: any) { if (name === "theme/change") change = callback; },
+  };
+  const doc = {
+    documentElement: { getAttribute: () => "dark" }, querySelectorAll: () => [], getElementById: () => null,
+    head: { appendChild(node: any) { mounted.push(node); } },
+    createElement() { return { setAttribute() {}, remove() { mounted.splice(mounted.indexOf(this), 1); } }; },
+  };
+  const db = {
+    open() {
+      const req: any = { result: { close() {}, transaction: () => ({ objectStore: () => ({
+        get(key: string) { keys.push(key); const get = { result: new Blob(["example"]) }; requests.push(get); return get; },
+      }) }) } };
+      queueMicrotask(() => req.onsuccess());
+      return req;
+    },
+  };
+  const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+  new Function("codexPlus", "document", "window", "indexedDB", [tools, palettes, main].join("\n"))(
+    { extension: (init: any) => init(mock) }, doc, {}, db,
+  );
+  const id = "color-theme-user-mist-harbor";
+  assert.equal(keys.length, 0);
+  change({ id });
+  await tick();
+  change({ id: null });
+  requests[0].onsuccess();
+  await tick();
+  assert.equal(mounted.length, 0);
+  change({ id });
+  await tick();
+  requests[1].onsuccess();
+  await tick();
+  assert.deepEqual(keys, ["theme:" + id, "theme:" + id]);
+  assert.equal(mounted.length, 1);
+  assert.match(mounted[0].textContent, /blob:/);
+  change({ id: "color-theme-aurora" });
+  assert.equal(mounted.length, 0);
 });

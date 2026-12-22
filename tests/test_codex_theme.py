@@ -91,3 +91,15 @@ class ThemeTests(unittest.TestCase):
             with self.assertRaises(BlockingIOError):
                 theme.add(self.sample)
         self.assertEqual(self.path.read_bytes(), original)
+
+    def test_portable_theme_does_not_change_gallery(self):
+        image = theme.ROOT / "original.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+        out = theme.ROOT / "fixture.zip"
+        theme.bundle(self.sample, image, out)
+        with theme.zipfile.ZipFile(out) as archive:
+            self.assertEqual(archive.read("background.png"), image.read_bytes())
+            self.assertEqual(json.loads(archive.read("mist-harbor.codex-theme.json")), self.sample)
+        with self.assertRaises(FileExistsError):
+            theme.bundle(self.sample, image, out)
+        self.assertEqual(json.loads(self.path.read_text()), self.before)

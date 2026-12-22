@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import zipfile
 from datetime import datetime
 
 ROOT = Path.home() / ".config" / "codex-max"
@@ -209,11 +210,39 @@ def add(theme):
         return {"status": "added", "package": str(package), "backup": str(snapshot)}
 
 
+def bundle(theme, source, output):
+    """Keep the original local artwork and palette together for transport."""
+    data = Path(source).read_bytes()
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        suffix = "png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        suffix = "jpg"
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        suffix = "webp"
+    else:
+        raise ValueError("请选择 PNG、JPEG 或 WebP 图片")
+    members = {theme["id"] + ".codex-theme.json": (dump(theme, True) + "\n").encode(),
+               "background." + suffix: data}
+    path = Path(output)
+    with path.open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        with zipfile.ZipFile(stream, "w") as archive:
+            for name, content in members.items():
+                archive.writestr(name, content)
+    with zipfile.ZipFile(path) as archive:
+        require(all(archive.read(k) == v for k, v in members.items()), "主题包回读校验失败")
+    return {"status": "bundled", "package": str(path.resolve())}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["list", "check", "add"])
+    parser.add_argument("action", choices=["list", "check", "add", "bundle"])
     parser.add_argument("file", nargs="?", help="UTF-8 JSON path, or - for stdin")
+    parser.add_argument("--image", help="Local background image for bundle")
+    parser.add_argument("--out", help="New theme ZIP for bundle")
     args = parser.parse_args()
+    if args.action != "bundle" and (args.image or args.out):
+        parser.error("--image 和 --out 只用于 bundle")
     if args.action == "list":
         cards = [load(raw) for raw in read_gallery()[3]]
         print(dump([{"id": item["id"], "name": item["name"]} for item in cards], True))
@@ -221,7 +250,13 @@ def main():
     require(args.file, "请指定 JSON 文件或 -")
     data = load(sys.stdin.buffer.read() if args.file == "-" else Path(args.file).read_bytes())
     theme, checks = build(data)
-    result = add(theme) if args.action == "add" else {"status": "checked", "theme": theme}
+    if args.action == "bundle":
+        require(args.image and args.out, "bundle 需要 --image 和 --out")
+        result = bundle(theme, args.image, args.out)
+    elif args.action == "add":
+        result = add(theme)
+    else:
+        result = {"status": "checked", "theme": theme}
     print(dump({**result, "id": theme["id"], "contrast": checks}, True))
 
 
