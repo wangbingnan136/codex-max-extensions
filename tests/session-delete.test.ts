@@ -178,6 +178,94 @@ function uncreatedFixture(prefix = "local:") {
   return { ...f, element, binding, owner, pending, calls, clientId, rawId };
 }
 
+// Codex 26.1215 保留临时行号，正式会话的 conversationId 在第 22 层。
+function createdWithTemporaryRow(hostId = "local") {
+  const f = deleteFixture();
+  const rawId = `local:client-new-thread:${otherUuid}`;
+  const element = row(rawId, hostId);
+  element.removeAttribute("href");
+  element.setAttribute("data-sidebar-archive-thread-id", uuid);
+  element.setAttribute("data-app-action-sidebar-thread-active", "true");
+  const dataAttributes = Object.fromEntries(element.attributes);
+  const binding = { dataAttributes, conversationId: uuid, hostId };
+  let fiber = element.__reactFiber$fixture;
+  for (let depth = 1; depth < 22; depth++) {
+    fiber = fiber.return = { memoizedProps: depth === 20 ? { dataAttributes, hostId } : {} };
+  }
+  fiber.return = { memoizedProps: binding, return: null };
+  f.rows[0] = element;
+  return { ...f, element, binding, rawId };
+}
+
+test("created conversation with a deep temporary row deletes only its confirmed canonical ID", async () => {
+  for (const host of ["local", "ssh:fixture"]) {
+    const f = createdWithTemporaryRow(host);
+    await f.begin();
+    assert.deepEqual(f.toasts, [], "正式会话不应提示未找到待创建会话的原生关闭入口");
+    assert.equal(f.confirmations.length, 1);
+    assert.equal(f.confirmations[0].hostId, host);
+    assert.ok(!f.confirmations[0].uncreated);
+    assert.deepEqual(f.routes, ["/delete"]);
+    assert.equal(f.requests[0].session_id, uuid);
+    assert.equal(f.requests[0].host_id, host);
+    await f.finish({ status: host === "local" ? "local_deleted" : "server_deleted", session_id: uuid, message: "deleted" });
+    assert.equal(f.element.removed, host === "local");
+    assert.equal(f.native.clicks, host === "local" ? 1 : 0);
+    if (host === "local") {
+      assert.deepEqual(f.hiddenCalls, [[f.rawId, uuid]]);
+      f.toasts.at(-1)!.options.onUndone();
+      assert.deepEqual(f.sideChat().undone, [uuid]);
+    }
+  }
+});
+
+test("temporary rows reject unmatched IDs, hosts, pending state and unbound ancestor metadata", async () => {
+  const changes: Array<(f: ReturnType<typeof createdWithTemporaryRow>) => void> = [
+    (f) => { f.binding.conversationId = otherUuid; },
+    (f) => { f.binding.hostId = "ssh:other"; },
+    (f) => { f.binding.dataAttributes["data-app-action-sidebar-thread-id"] = "local:client-new-thread:other"; },
+    (f) => { f.binding.dataAttributes["data-app-action-sidebar-thread-host-id"] = "ssh:other"; },
+    (f) => { f.binding.dataAttributes["data-sidebar-archive-thread-id"] = otherUuid; },
+    (f) => { f.element.setAttribute("href", `/thread/${otherUuid}`); },
+    (f) => { f.element.removeAttribute("data-app-action-sidebar-thread-host-id"); },
+    (f) => { f.element.removeAttribute("data-sidebar-archive-thread-id"); },
+    (f) => { f.element.__reactFiber$fixture.return = null; },
+    (f) => { f.element.__reactFiber$fixture.memoizedProps = { pending: {} }; },
+    (f) => {
+      f.element.setAttribute("data-sidebar-archive-thread-id", otherUuid);
+      f.binding.dataAttributes["data-sidebar-archive-thread-id"] = f.binding.conversationId = otherUuid;
+    },
+  ];
+  for (const change of changes) {
+    const f = createdWithTemporaryRow();
+    change(f);
+    await f.begin();
+    assert.equal(f.confirmations.length, 0);
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.element.removed, false);
+  }
+});
+
+test("temporary row cancellation and rebinding cannot delete the wrong conversation", async () => {
+  for (const phase of ["cancel", "confirm", "response"]) {
+    const f = createdWithTemporaryRow();
+    const confirmation = deferred<boolean>();
+    f.setConfirm(() => confirmation.promise);
+    await f.begin();
+    assert.equal(f.confirmations.length, 1);
+    if (phase === "confirm") f.binding.hostId = "ssh:other";
+    confirmation.resolve(phase !== "cancel");
+    await flush();
+    assert.equal(f.requests.length, phase === "response" ? 1 : 0);
+    if (phase === "response") {
+      f.element.setAttribute("data-sidebar-archive-thread-id", otherUuid);
+      await f.finish();
+    }
+    assert.equal(f.element.removed, false);
+    assert.equal(f.native.clicks, 0);
+  }
+});
+
 test("uncreated deletion invokes the native pending action without deleting its UUID suffix", async () => {
   for (const prefix of ["", "local:"]) {
     const f = uncreatedFixture(prefix);
@@ -191,6 +279,23 @@ test("uncreated deletion invokes the native pending action without deleting its 
     assert.equal(f.hiddenCalls.length, 0, "草稿不能写入按正式 UUID 匹配的隐藏表");
     assert.equal(f.element.removed, false, "清理交给原生状态操作，不直接移除 DOM");
     assert.match(f.toasts.map((entry) => entry.text).join(" "), /已关闭未创建成功/);
+  }
+});
+
+test("deep pending rows still use native dismissal and stop if creation completes during confirmation", async () => {
+  for (const created of [false, true]) {
+    const f = uncreatedFixture();
+    const fiber = f.element.__reactFiber$fixture;
+    for (let i = 0; i < 20; i++) fiber.return = { memoizedProps: {}, return: fiber.return };
+    const confirmation = deferred<boolean>();
+    f.setConfirm(() => confirmation.promise);
+    await f.begin();
+    assert.equal(f.confirmations[0]?.uncreated, true);
+    if (created) f.element.setAttribute("data-sidebar-archive-thread-id", otherUuid);
+    confirmation.resolve(true);
+    await flush();
+    assert.deepEqual(f.calls, created ? [] : [f.clientId]);
+    assert.equal(f.requests.length, 0);
   }
 });
 

@@ -41,6 +41,43 @@
     return !!left?.session_id && !!left?.host_id && left.session_id === right?.session_id && left.host_id === right?.host_id;
   }
 
+  const maxRowDepth = 40;
+
+  function sessionRowFiber(row) {
+    const key = Object.getOwnPropertyNames(row).find((key) => key.startsWith("__reactFiber$"));
+    return key ? row[key] : null;
+  }
+
+  // 26.1215 的已创建会话可能沿用临时行号，宿主在前 16 层找不到第 22 层的 conversationId。
+  // 只信任原生归档标记和同一行组件共同确认的正式编号与主机，绝不截取临时编号用于删除。
+  function deleteSessionRefFromRow(row, ref = sessionRefFromRow(row)) {
+    const rawId = row.getAttribute("data-app-action-sidebar-thread-id");
+    if (!isClientNewThreadId(rawId)) return ref;
+    const id = row.getAttribute("data-sidebar-archive-thread-id");
+    if (!id) return ref;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+        || rawId.toLowerCase().endsWith(`:${id.toLowerCase()}`)) return null;
+    if (ref.session_id) return ref.session_id === id ? ref : null;
+    const hostId = row.getAttribute("data-app-action-sidebar-thread-host-id");
+    if (!hostId || hostId !== ref.host_id) return null;
+
+    let fiber = sessionRowFiber(row);
+    let matched = false;
+    for (let depth = 0; fiber && depth < maxRowDepth; depth += 1, fiber = fiber.return) {
+      const props = fiber.memoizedProps || fiber.pendingProps;
+      if (props?.pending) return null;
+      const attrs = props?.dataAttributes;
+      if (!attrs?.["data-app-action-sidebar-thread-id"]) continue;
+      if (attrs["data-app-action-sidebar-thread-id"] !== rawId
+          || attrs["data-app-action-sidebar-thread-host-id"] !== hostId
+          || attrs["data-sidebar-archive-thread-id"] !== id) return null;
+      if (!props.conversationId) continue;
+      if (props.conversationId !== id || props.hostId !== hostId) return null;
+      matched = true;
+    }
+    return matched ? { ...ref, session_id: id } : null;
+  }
+
   /**
    * 从多个原生「新聊天」按钮里确定地挑一个（#2671）。
    *
@@ -66,10 +103,10 @@
 
   function removeDeletedRow(row, button, ref, requestContext) {
     // 删除响应期间，React 可能复用或替换 sidebar 行；不能删除其新身份的 DOM。
-    if (!row.isConnected || !sameDeletedSessionRef(sessionRefFromRow(row), ref)) return null;
+    if (!row.isConnected || !sameDeletedSessionRef(deleteSessionRefFromRow(row), ref)) return null;
     releaseDeleteFocus(row, button);
-    const activeRefs = sessionRows().map((candidate) => ({ row: candidate, ref: sessionRefFromRow(candidate) }))
-      .filter((candidate) => isCurrentSessionRow(candidate.row, candidate.ref)).map((candidate) => candidate.ref);
+    const activeRefs = sessionRows().map((candidate) => ({ row: candidate, ref: deleteSessionRefFromRow(candidate) }))
+      .filter((candidate) => candidate.ref && isCurrentSessionRow(candidate.row, candidate.ref)).map((candidate) => candidate.ref);
     const shouldLeave = requestContext?.wasCurrent && requestContext.locationHref === window.location.href
       && activeRefs.length > 0 && activeRefs.every((active) => sameDeletedSessionRef(active, ref));
     let navigated = false;
@@ -106,7 +143,7 @@
       }
     }
     // 原生导航也可能同步重建行，移除前再确认一次，保护被复用的节点。
-    if (row.isConnected && sameDeletedSessionRef(sessionRefFromRow(row), ref)) row.remove();
+    if (row.isConnected && sameDeletedSessionRef(deleteSessionRefFromRow(row), ref)) row.remove();
     return shouldLeave && !navigated ? "会话已删除，请点击新聊天继续" : null;
   }
 
@@ -115,6 +152,11 @@
     event?.stopPropagation();
     event?.stopImmediatePropagation?.();
     releaseDeleteFocus(row, button);
+    ref = deleteSessionRefFromRow(row, ref);
+    if (!ref) {
+      showToast("无法核对会话编号和主机，已取消删除", null);
+      return;
+    }
     if (!ref.session_id) {
       if (isClientNewThreadId(row.getAttribute("data-app-action-sidebar-thread-id"))) {
         return deleteUncreatedSession(row, button);
@@ -134,7 +176,7 @@
     const confirmation = sessionDeleteSkipsConfirm(ref.host_id) ? Promise.resolve(true) : confirmDelete(ref.title, ref.host_id);
     return confirmation.then(async (confirmed) => {
       if (!confirmed) return;
-      if (!row.isConnected || !sameDeletedSessionRef(sessionRefFromRow(row), ref)) {
+      if (!row.isConnected || !sameDeletedSessionRef(deleteSessionRefFromRow(row), ref)) {
         showToast("会话已变化，请重新选择后删除", null);
         return;
       }
@@ -151,7 +193,7 @@
         let hiddenRowIds = [];
         if (ref.host_id === "local") {
           // 在移除前读原始 id：行可能带 host 前缀，与规范化后的 session_id 不同。
-          const rawThreadId = row.isConnected && sameDeletedSessionRef(sessionRefFromRow(row), ref)
+          const rawThreadId = row.isConnected && sameDeletedSessionRef(deleteSessionRefFromRow(row), ref)
             ? row.getAttribute("data-app-action-sidebar-thread-id") || ""
             : "";
           navigationNotice = removeDeletedRow(row, button, ref, requestContext);
@@ -186,12 +228,12 @@
 
   function uncreatedSessionActionFromRow(row) {
     const rawId = row.getAttribute("data-app-action-sidebar-thread-id") || "";
-    if (!isClientNewThreadId(rawId) || sessionRefFromRow(row).session_id) return null;
+    if (!isClientNewThreadId(rawId) || row.getAttribute("data-sidebar-archive-thread-id")
+        || sessionRefFromRow(row).session_id) return null;
     const clientId = rawId.replace(/^local:/i, "");
-    const fiberKey = Object.getOwnPropertyNames(row).find((key) => key.startsWith("__reactFiber$"));
-    let fiber = fiberKey ? row[fiberKey] : null;
+    let fiber = sessionRowFiber(row);
     let onArchive = null;
-    for (let depth = 0; fiber && depth < 16; depth += 1, fiber = fiber.return) {
+    for (let depth = 0; fiber && depth < maxRowDepth; depth += 1, fiber = fiber.return) {
       const props = fiber.memoizedProps || fiber.pendingProps;
       // 原生 pending 行把清理回调和同一行的 dataAttributes 一起传给行组件。
       if (props?.dataAttributes?.["data-app-action-sidebar-thread-id"] === rawId
