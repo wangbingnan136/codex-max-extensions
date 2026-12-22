@@ -31,8 +31,7 @@
     releaseDeleteFocus = native.releaseDeleteFocus;
     confirmDelete = native.confirmDelete;
     sessionDeleteSkipsConfirm = native.sessionDeleteSkipsConfirm;
-    hideDeletedSessionRows = native.hideDeletedSessionRows;
-    unhideDeletedSessionRows = native.unhideDeletedSessionRows;
+    native.onMutations?.(syncDeletedRowsInMutations);
     refreshRecentConversationsForHost = native.refreshRecentConversations;
     sendCodexPlusDiagnostic = native.diagnostic;
     postJson = native.postJson;
@@ -41,8 +40,18 @@
 
     // 点击走文档级委托：行内按钮会被 React 克隆替换，直接挂监听会丢。
     ctx.effect(() => {
+      const style = document.createElement("style");
+      style.setAttribute("data-codex-plus-ext", "session-delete");
+      style.textContent = `[${hiddenRowMarker}="true"]:is([data-app-action-sidebar-thread-host-id="local"],:not([data-app-action-sidebar-thread-host-id])) {display:none!important}`;
+      document.head.appendChild(style);
       installDeleteButtonEventDelegation();
       return () => {
+        disposed = true;
+        style.remove();
+        for (const restore of pendingDeletes.values()) restore();
+        pendingDeletes.clear();
+        hiddenLocalIds.clear();
+        sessionRows(true).forEach(syncDeletedRow);
         document.removeEventListener("click", window.__codexSessionDeleteDocumentDeleteHandler, true);
         window.__codexSessionDeleteDocumentDeleteHandler = null;
       };
@@ -57,8 +66,9 @@
       icon: trashIconSvg(),
       className: buttonClass,
       order: 10,
-      onMount: ({ button }) => {
+      onMount: ({ button, row }) => {
         button.dataset.codexDeleteVersion = codexDeleteVersion;
+        syncDeletedRow(row);
       },
       onActivate: ({ row, button, event }) => openDeleteConfirmForRow(row, button, sessionRefFromRow(row), event),
     });
