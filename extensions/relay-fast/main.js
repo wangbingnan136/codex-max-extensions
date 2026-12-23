@@ -30,10 +30,146 @@ codexPlus.extension({
       return id === "home" || /^client-new-thread:/i.test(id) ? "" : id;
     }
 
+    function composerMarker(root) {
+      return String(root?.querySelector?.("[data-above-composer-conversation-id]")
+        ?.getAttribute?.("data-above-composer-conversation-id") || "").trim().replace(/^local:/i, "");
+    }
+
+    function isHome(root) {
+      const placement = root?.getAttribute?.("data-composer-placement");
+      return placement === "home" || (!placement && !!root?.querySelector?.('form[data-composer-placement="home"]'));
+    }
+
     function composerId(root) {
-      if (!root || root.getAttribute?.("data-composer-placement") === "home") return "";
-      return bareSessionId(root.querySelector?.("[data-above-composer-conversation-id]")
-        ?.getAttribute?.("data-above-composer-conversation-id"));
+      return isHome(root) ? "" : bareSessionId(composerMarker(root));
+    }
+
+    // 首页可能还带着上一段对话的 ID。草稿只跟输入框走，不读写全局或临时 ID 的档位。
+    const drafts = new WeakMap();
+    const openings = new Map();
+    let submitted = null;
+
+    function draftKey(root) {
+      const raw = composerMarker(root);
+      if (/^client-new-thread:.+/i.test(raw)) return raw;
+      return isHome(root) || raw === "home" ? "home" : "";
+    }
+
+    function draftTier(root) {
+      const saved = drafts.get(root);
+      return saved?.key === draftKey(root) ? saved.tier : relayFastNormalizeTier(runtimeConfig.defaultTier, "off");
+    }
+
+    // 提交后首页可能在 startConversation 到达前就被卸载。
+    function captureSend(event) {
+      const root = event.target?.closest?.("[data-codex-composer-root]");
+      if (!root) return;
+      const key = draftKey(root);
+      submitted = null;
+      if (!key || [...nativeSpeedContainers.values()].includes(root)) return;
+      const snapshot = { key, root, tier: draftTier(root), at: Date.now() };
+      submitted = snapshot;
+      ctx.setTimeout?.(() => { if (submitted === snapshot) submitted = null; }, 5000);
+    }
+    ctx.listen(document, "keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) captureSend(event);
+    }, true);
+    ctx.listen(document, "submit", captureSend, true);
+    ctx.listen(document, "click", (event) => {
+      if (event.target?.closest?.('button[type="submit"], button[aria-label="发送"], button[aria-label="Send"]')) captureSend(event);
+    }, true);
+
+    function openingDraft(params) {
+      const key = String(params.clientThreadId || params.threadId || params.conversationId || "").replace(/^local:/i, "");
+      if (submitted && Date.now() - submitted.at < 5000 && (!key || submitted.key === key)
+          && (submitted.root.isConnected === false || draftKey(submitted.root) === submitted.key)) {
+        return submitted;
+      }
+      const candidates = Array.from(document.querySelectorAll("[data-codex-composer-root]")).filter(root => {
+        const draft = draftKey(root);
+        return draft && (!key || draft === key) && root.isConnected !== false
+          && (root.getBoundingClientRect?.().width ?? 1) > 0;
+      });
+      const root = candidates.length === 1 ? candidates[0] : candidates.find(node => node.contains?.(document.activeElement));
+      return root ? { root, tier: draftTier(root) } : null;
+    }
+
+    function applyOpening(params) {
+      const message = params.clientUserMessageId;
+      if (typeof message !== "string" || !message || params.sideConversation || !Array.isArray(params.input) || !params.input.length
+          || (!params.cwd && !Array.isArray(params.workspaceRoots))) return params;
+      const model = params.collaborationMode?.settings?.model || params.model;
+      if (!model || !relayFastMatchesModel(model, runtimeConfig.modelPattern)) return params;
+      const previous = openings.get(message);
+      if (previous) {
+        if (previous.model !== model || Date.now() - previous.at > 120000) return params;
+        return relayFastApplyToTurnParams(params, previous.tier).params;
+      }
+      const draft = openingDraft(params);
+      if (!draft || [...nativeSpeedContainers.values()].includes(draft.root)) return params;
+      if (submitted?.root === draft.root) submitted = null;
+      drafts.delete(draft.root);
+      const { tier } = draft;
+      if (tier === "off" && relayFastNormalizeTier(runtimeConfig.defaultTier, "off") === "off") return params;
+      // 只凭同一条消息的编号认领正式会话。建会话字段不能带进 Ultra 降档重发。
+      const retry = tier === "ultrafast" ? {
+        model, input: params.input, collaborationMode: params.collaborationMode,
+        effort: params.effort, outputSchema: params.outputSchema, serviceTierForTurn: params.serviceTierForTurn,
+      } : null;
+      const cancel = ctx.setTimeout?.(() => openings.delete(message), 120000);
+      openings.set(message, { tier, model, retry, cancel, at: Date.now() });
+      if (openings.size > 32) {
+        const oldest = openings.keys().next().value;
+        openings.get(oldest).cancel?.();
+        openings.delete(oldest);
+      }
+      return relayFastApplyToTurnParams(params, tier).params;
+    }
+
+    function bindOpening(id, message, turnId) {
+      const opening = openings.get(message);
+      if (!id || !opening) return;
+      openings.delete(message);
+      opening.cancel?.();
+      if (Date.now() - opening.at > 120000) return;
+      const { tier, model, retry } = opening;
+      // 绑定前若用户已经在正式对话里改过档位，保留新选择，仍须记得撤回首轮注入。
+      if (ctx.storage.get("tier:" + id, null) != null) {
+        if (tier !== "off") ctx.storage.set("injected:" + id, true);
+        return;
+      }
+      ctx.storage.set("tier:" + id, tier);
+      rememberThreadModel(id, model);
+      if (tier !== "off") {
+        ctx.storage.set("injected:" + id, true);
+        if (retry) trackUltra(id, retry, model, relayFastScopeKey(model, currentProviderName()), turnId);
+        beginDelivery(id, model, tier === "fast" ? "priority" : "ultrafast", false, turnId, opening.at);
+        if (deliveries.has(id)) return;
+      }
+      slotHandle.refresh();
+    }
+
+    // 部分宿主只在首条消息组件上提供 clientUserMessageId，不能用“当前会话”猜归属。
+    let lastOpeningScan = 0;
+    function matchOpenings() {
+      if (!openings.size || Date.now() - lastOpeningScan < 100) return;
+      lastOpeningScan = Date.now();
+      for (const node of document.querySelectorAll("[data-local-conversation-user-anchor]")) {
+        const key = Object.keys(node).find(k => k.startsWith("__reactFiber$"));
+        let fiber = key && node[key];
+        let top = fiber;
+        for (let depth = 0; top?.return && depth < 250; depth++) top = top.return;
+        if (top?.alternate && top.stateNode?.current === top.alternate && fiber.alternate) fiber = fiber.alternate;
+        for (let i = 0; fiber && i < 80; i++, fiber = fiber.return) {
+          const props = fiber.memoizedProps;
+          const message = props?.clientUserMessageId || props?.mcpTurn?.params?.clientUserMessageId;
+          if (message && props.conversationId) {
+            bindOpening(bareSessionId(props.conversationId), message, props.mcpTurn?.id);
+            if (!openings.size) return;
+            break;
+          }
+        }
+      }
     }
 
     // 旧版的全局手动选择没有会话归属，不再用作其他会话的默认值。
@@ -153,11 +289,11 @@ codexPlus.extension({
       slotHandle.refresh();
     }
 
-    function beginDelivery(threadId, model, tier, historical = false, turnId = "") {
+    function beginDelivery(threadId, model, tier, historical = false, turnId = "", since = Date.now()) {
       if (currentProviderName().toLowerCase() !== "magpie") return forgetDelivery(threadId);
       const item = {
         threadId, model, tier, turnId, finished: historical, delivery: "pending",
-        since: Date.now() - (historical ? 24 * 3600000 : 0),
+        since: since - (historical ? 24 * 3600000 : 0),
       };
       rememberDelivery(threadId, item);
       if (historical) void checkDelivery(item);
@@ -250,9 +386,10 @@ codexPlus.extension({
         const row = container.parentElement?.closest?.("div.flex") || container.parentElement;
         const root = container.closest?.("[data-codex-composer-root]");
         const threadId = composerId(root);
-        if (!threadId) return;
+        const draft = draftKey(root);
+        if (!threadId && !draft) return;
         if (hasNativeSpeedButton(row)) {
-          nativeSpeedContainers.set(container, threadId);
+          nativeSpeedContainers.set(container, threadId || root);
           return () => nativeSpeedContainers.delete(container);
         }
 
@@ -293,8 +430,8 @@ codexPlus.extension({
 
         const scopeKey = relayFastScopeKey(uiModel, currentProviderName());
         const { effectiveTier, downgraded } = relayFastResolveEffectiveTier({
-          desiredTier: tierForThread(threadId),
-          downgradedMap: downgradesForThread(threadId),
+          desiredTier: draft ? draftTier(root) : tierForThread(threadId),
+          downgradedMap: draft ? {} : downgradesForThread(threadId),
           scopeKey,
           autoDowngrade: runtimeConfig.autoDowngradeToFast !== false,
         });
@@ -310,7 +447,7 @@ codexPlus.extension({
         const wantLabel = effectiveTier === "ultrafast" ? "Ultra" : "Fast";
         const active = effectiveTier !== "off";
         const provider = currentProviderName().toLowerCase();
-        if (active && provider === "magpie" && !deliveries.has(threadId)
+        if (threadId && active && provider === "magpie" && !deliveries.has(threadId)
             && ctx.storage.get("injected:" + threadId, false) === true && uiModel.includes("/")) {
           beginDelivery(threadId, uiModel, requested, true);
         }
@@ -353,19 +490,25 @@ codexPlus.extension({
         button.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
-          if (container.isConnected === false || composerId(container.closest?.("[data-codex-composer-root]")) !== threadId) {
+          if (container.isConnected === false || container.closest?.("[data-codex-composer-root]") !== root
+              || composerId(root) !== threadId || draftKey(root) !== draft) {
             slotHandle.refresh();
             return;
           }
-          const nextTier = downgraded ? "off" : relayFastNextTier(tierForThread(threadId));
-          ctx.storage.set("tier:" + threadId, nextTier);
-          // 手动改档后不再恢复上一轮的回执。
-          rememberDelivery(threadId, { delivery: "selected" });
-          clearPendingProbe(threadId);
-          const scopes = downgradesForThread(threadId);
-          if (nextTier === "ultrafast" && scopes[scopeKey]) {
-            delete scopes[scopeKey];
-            ctx.storage.set("downgradedScopes:" + threadId, scopes);
+          const nextTier = downgraded ? "off" : relayFastNextTier(draft ? draftTier(root) : tierForThread(threadId));
+          if (draft) {
+            drafts.set(root, { key: draft, tier: nextTier });
+            if (submitted?.root === root) submitted = null;
+          } else {
+            ctx.storage.set("tier:" + threadId, nextTier);
+            // 手动改档后不再恢复上一轮的回执。
+            rememberDelivery(threadId, { delivery: "selected" });
+            clearPendingProbe(threadId);
+            const scopes = downgradesForThread(threadId);
+            if (nextTier === "ultrafast" && scopes[scopeKey]) {
+              delete scopes[scopeKey];
+              ctx.storage.set("downgradedScopes:" + threadId, scopes);
+            }
           }
           slotHandle.refresh();
           const notice =
@@ -398,6 +541,7 @@ codexPlus.extension({
     }
 
     ctx.onScan(() => {
+      matchOpenings();
       slotHandle.refresh();
     });
 
@@ -418,7 +562,11 @@ codexPlus.extension({
 
       // 无 ID 的首轮可能来自新标签，不能借用侧栏仍选中的会话。
       const threadId = bareSessionId(params.threadId || params.conversationId);
-      if (!threadId) return next(value);
+      if (!threadId) {
+        const first = method === "turn/start" ? applyOpening(params) : params;
+        return next(first === params ? value : { ...value, params: first });
+      }
+      if (method === "turn/start" && params.clientUserMessageId) bindOpening(threadId, params.clientUserMessageId, params.turnId);
       const model = modelFromTurnParams(params, threadId);
       if (model) rememberThreadModel(threadId, model);
 
@@ -464,26 +612,30 @@ codexPlus.extension({
         } else forgetDelivery(threadId);
       }
       if (method === "turn/start" && effectiveTier === "ultrafast" && Array.isArray(params.input) && params.input.length > 0) {
-        const cleanInput = relayFastCleanInputForRetry(params.input);
-        if (cleanInput.length > 0) {
-          pendingProbes.set(threadId, {
-            threadId,
-            turnId: params.turnId || "",
-            scopeKey,
-            input: cleanInput,
-            // 重发只降档，其余参数（含 outputSchema）原样带回。
-            options: relayFastRetryOptions({ ...params, model }),
-            sentAt: Date.now(),
-          });
-          if (pendingProbes.size > 64) {
-            const oldest = pendingProbes.keys().next().value;
-            if (oldest !== undefined) pendingProbes.delete(oldest);
-          }
-        }
+        trackUltra(threadId, params, model, scopeKey);
       }
 
       return applied.params === params ? next(value) : next({ ...value, params: applied.params });
     });
+
+    function trackUltra(threadId, params, model, scopeKey, turnId = params.turnId) {
+      const cleanInput = relayFastCleanInputForRetry(params.input);
+      if (cleanInput.length > 0) {
+        pendingProbes.set(threadId, {
+          threadId,
+          turnId: turnId || "",
+          scopeKey,
+          input: cleanInput,
+          // 重发只降档，其余参数（含 outputSchema）原样带回。
+          options: relayFastRetryOptions({ ...params, model }),
+          sentAt: Date.now(),
+        });
+        if (pendingProbes.size > 64) {
+          const oldest = pendingProbes.keys().next().value;
+          if (oldest !== undefined) pendingProbes.delete(oldest);
+        }
+      }
+    }
 
     function matchingProbe(threadId, turnId) {
       const id = bareSessionId(threadId);
@@ -571,7 +723,10 @@ codexPlus.extension({
       const id = bareSessionId(meta?.sessionId || event?.sessionId);
       if (!id) return;
       const turn = event?.data?.turn || event?.turnId || meta?.turnId;
-      if (event?.type === "turn/start") return bindTurn(id, turn);
+      if (event?.type === "turn/start") {
+        bindOpening(id, event.data?.clientUserMessageId, turn);
+        return bindTurn(id, turn);
+      }
       if (!["assistant/message", "turn/complete", "turn/aborted"].includes(event?.type)) return;
       if (event.type === "turn/complete") finishDelivery(id, turn);
       if (event.type === "turn/aborted") {
