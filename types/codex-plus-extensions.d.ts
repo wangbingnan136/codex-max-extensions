@@ -676,7 +676,7 @@ interface CodexPlusNativeAccess {
 }
 
 interface CodexPlusExtensionContext {
-  /** 按清单中的 /connections/catalog、/connections/pause、/connections/project 分开授权。 */
+  /** 按清单中的 /connections/catalog、/connections/connect、/connections/pause、/connections/project 分开授权。 */
   readonly connections: {
     readonly ready: boolean;
     readonly failureLimit: number;
@@ -684,6 +684,7 @@ interface CodexPlusExtensionContext {
     subscribe(listener: (state: CodexPlusConnectionsSnapshot, event: {type: "catalog" | "state" | "progress"; hostId?: string; state?: string | null}) => void, onError?: (error: unknown) => void): CodexPlusDispose;
     openSettings(): void;
     state(hostId: string): Promise<{state: string | null}>;
+    connect?(hostId: string): Promise<boolean>;
     pause(hostId: string): Promise<boolean>;
     reportFailures(counts: Record<string, number>): void;
     ensureProject(hostId: string): Promise<{id: string; hostId: string; remotePath: string; label: string} | null>;
