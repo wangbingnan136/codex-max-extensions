@@ -1,8 +1,8 @@
 {
   "id": "ssh-connection-guard",
   "name": "SSH 连接守护",
-  "version": "1.0.0",
-  "description": "连续失败达到阈值后暂停已保存主机的自动连接。首次连通且没有远程项目时添加默认项目。停用后停止监控，已有项目和暂停状态保留。",
+  "version": "1.1.0",
+  "description": "重启 Codex 后自动恢复已开启自动连接的 SSH 主机；连续失败达到阈值后暂停自动连接；首次连通且没有远程项目时添加默认项目。停用后停止监控，已有项目和暂停状态保留。",
   "engines": {
     "codexpp": 1
   },
@@ -13,6 +13,7 @@
   "permissions": {
     "routes": [
       "/connections/catalog",
+      "/connections/connect",
       "/connections/pause",
       "/connections/project"
     ]

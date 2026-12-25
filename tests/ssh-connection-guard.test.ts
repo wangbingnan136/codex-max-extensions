@@ -251,3 +251,102 @@ test("真实包只在设置加载后启动，关闭与卸载释放窗口锁、�
   emit("connecting");emit("error");
   assert.equal(pauses,1);assert.equal(released,2);assert.equal(unlocks,2);assert.deepEqual(errors,[]);
 });
+
+test("重启 Codex 后仅对初始未连接且开启自动连接的主机唤醒一次，失败或手动关闭不循环", async () => {
+  const woken: string[] = [];
+  const bootReconnected = new Set<string>();
+  const guard = create({
+    failures: new Map(),
+    bootReconnected,
+    getState: async () => ({ state: "disconnected" }),
+    setAutoConnect: async (request: any) => ({ remoteConnections: [host(request.hostId, false)] }),
+    onPaused: () => {},
+    onAutoConnect: (id: string) => woken.push(id),
+    onError: () => {},
+  });
+  guard.catalog({ ssh: [host(A, true), host(B, false)] });
+  // 初始观察到 A 为 disconnected → 触发一次启动自动重连；B 为手动主机 → 不唤醒。
+  guard.state(A, { state: "disconnected" });
+  guard.state(B, { state: "disconnected" });
+  assert.deepEqual(woken, [A]);
+  // 重复 disconnected 或连接失败后再 disconnected，都不能再次触发启动重连。
+  guard.state(A, { state: "disconnected" });
+  guard.state(A, { state: "connecting" });
+  guard.state(A, { state: "error" });
+  guard.state(A, { state: "disconnected" });
+  assert.deepEqual(woken, [A]);
+
+  // 热重载复用同一个 bootReconnected 集合时，不再重复拨号。
+  guard.dispose();
+  const reloaded = create({
+    failures: new Map(),
+    bootReconnected,
+    getState: async () => ({ state: "disconnected" }),
+    setAutoConnect: async () => ({ remoteConnections: [] }),
+    onPaused: () => {},
+    onAutoConnect: (id: string) => woken.push(id),
+    onError: () => {},
+  });
+  reloaded.catalog({ ssh: [host(A, true)] });
+  reloaded.state(A, { state: "disconnected" });
+  assert.deepEqual(woken, [A]);
+  reloaded.dispose();
+
+  // state 先到、catalog 后到的顺序也能正确唤醒；已连接的主机不重复唤醒。
+  const woken2: string[] = [];
+  const g2 = create({
+    failures: new Map(),
+    getState: async () => ({ state: "disconnected" }),
+    setAutoConnect: async () => ({ remoteConnections: [] }),
+    onPaused: () => {},
+    onAutoConnect: (id: string) => woken2.push(id),
+    onError: () => {},
+  });
+  g2.state(A, { state: "disconnected" });
+  g2.state(B, { state: "connected" });
+  g2.catalog({ ssh: [host(A, true), host(B, true)] });
+  assert.deepEqual(woken2, [A]);
+});
+
+test("真实包启动时通过 connections.connect 自动恢复断开主机，远端离线不误报拓展故障", async () => {
+  const main = readFileSync(new URL("../extensions/ssh-connection-guard/main.js", import.meta.url), "utf8");
+  const handlers = new Map<string, Function>();
+  const cleanup: Function[] = [];
+  const errors: any[] = [];
+  const connectedCalls: string[] = [];
+  let update: Function = () => {};
+  const scope = {
+    enhancementsEnabled: true,
+    connections: {
+      ready: true,
+      failureLimit: 3,
+      subscribe(fn: Function) {
+        update = fn;
+        fn({ hosts: { [A]: { ...host(A, true), state: "disconnected" }, [B]: { ...host(B, false), state: "disconnected" } } }, { type: "catalog" });
+        return () => {};
+      },
+      reportFailures() {},
+      state: async () => ({ state: "disconnected" }),
+      connect: async (id: string) => {
+        connectedCalls.push(id);
+        throw new Error("remote offline");
+      },
+      pause: async () => true,
+      ensureProject: async () => null,
+    },
+    toast() {},
+    fail(e: any) { errors.push(e); },
+    on(event: string, fn: Function) { handlers.set(event, fn); },
+    effect(fn: Function) { cleanup.push(fn()); },
+  };
+  const navigator = { locks: { request: async (_id: string, _args: any, fn: Function) => { await fn(); } } };
+  new Function("codexPlus", "navigator", source + "\n" + main)({ extension: (fn: Function) => fn(scope) }, navigator);
+  await flush();
+  assert.deepEqual(connectedCalls, [A]);
+  assert.deepEqual(errors, []);
+  // 二次断开事件不重复自动唤醒
+  update({ hosts: { [A]: { ...host(A, true), state: "disconnected" } } }, { type: "state", hostId: A, state: "disconnected" });
+  await flush();
+  assert.deepEqual(connectedCalls, [A]);
+  cleanup.forEach((fn) => fn());
+});

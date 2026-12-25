@@ -17,6 +17,7 @@ class Element {
   visible = true;
   disabled = false;
   removed = false;
+  style: Record<string, string> = {};
   clicks = 0;
   textContent = "";
   __reactFiber$fixture: any = null;
@@ -83,7 +84,7 @@ function deleteFixture() {
   const request = deferred<any>();
   const confirmations: any[] = [], requests: any[] = [], routes: string[] = [], diagnostics: any[] = [];
   const toasts: Array<{ text: string; options: any }> = [], refreshes: any[] = [];
-  const hiddenCalls: any[] = [], unhiddenCalls: any[] = [];
+  const hidden = (element = rows[0]) => element.getAttribute("data-codex-local-delete-hidden") === "true";
   let reloads = 0;
   let confirmHandler: (title: string, hostId: string, uncreated: boolean) => Promise<boolean>
     = () => Promise.resolve(true);
@@ -118,11 +119,6 @@ function deleteFixture() {
       return confirmHandler(title, hostId, uncreated);
     },
     sessionDeleteSkipsConfirm: (hostId: string) => hostId === "local" && settings.sessionDeleteSkipConfirm === true,
-    hideDeletedSessionRows: (raw: string, sessionId: string) => {
-      hiddenCalls.push([raw, sessionId]);
-      return [raw, sessionId].filter(Boolean);
-    },
-    unhideDeletedSessionRows: (ids: string[]) => { unhiddenCalls.push(ids); },
     refreshRecentConversations: () => { refreshes.push(true); return Promise.resolve({}); },
     diagnostic: (event: string, details: any) => { diagnostics.push({ event, details }); },
     postJson: (route: string, ref: any) => { routes.push(route); requests.push(ref); return request.promise; },
@@ -143,8 +139,6 @@ function deleteFixture() {
     releaseDeleteFocus = __stubs.releaseDeleteFocus;
     confirmDelete = __stubs.confirmDelete;
     sessionDeleteSkipsConfirm = __stubs.sessionDeleteSkipsConfirm;
-    hideDeletedSessionRows = __stubs.hideDeletedSessionRows;
-    unhideDeletedSessionRows = __stubs.unhideDeletedSessionRows;
     refreshRecentConversationsForHost = __stubs.refreshRecentConversations;
     sendCodexPlusDiagnostic = __stubs.diagnostic;
     postJson = __stubs.postJson;
@@ -154,8 +148,8 @@ function deleteFixture() {
     globalThis.__api = { openDeleteConfirmForRow, installDeleteButtonEventDelegation, uncreatedSessionActionFromRow, deleteUncreatedSession };`, context);
   const api = context.__api as any;
   const begin = async (element = rows[0]) => { api.openDeleteConfirmForRow(element, button, sessionRefFromRow(element), { preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} }); await flush(); };
-  const finish = async (result = { status: "local_deleted", session_id: requests[0]?.session_id, message: "deleted" }) => { request.resolve(result); await flush(); };
-  return { context, api, stubs, settings, rows, native, buttons, button, listeners, requests, routes, confirmations, diagnostics, toasts, refreshes, hiddenCalls, unhiddenCalls, begin, finish, activate, setLocation, setConfirm: (fn: typeof confirmHandler) => { confirmHandler = fn; }, reloads: () => reloads, sideChat: () => context.__sideChat };
+  const finish = async (result: any = { status: "local_deleted", session_id: requests[0]?.session_id, message: "deleted" }) => { request.resolve(result); await flush(); };
+  return { context, api, stubs, settings, rows, native, buttons, button, listeners, requests, routes, confirmations, diagnostics, toasts, refreshes, hidden, begin, finish, activate, setLocation, setConfirm: (fn: typeof confirmHandler) => { confirmHandler = fn; }, reloads: () => reloads, sideChat: () => context.__sideChat };
 }
 
 function uncreatedFixture(prefix = "local:") {
@@ -178,6 +172,101 @@ function uncreatedFixture(prefix = "local:") {
   return { ...f, element, binding, owner, pending, calls, clientId, rawId };
 }
 
+// Codex 26.1215 保留临时行号，正式会话的 conversationId 在第 22 层。
+function createdWithTemporaryRow(hostId = "local") {
+  const f = deleteFixture();
+  const rawId = `local:client-new-thread:${otherUuid}`;
+  const element = row(rawId, hostId);
+  element.removeAttribute("href");
+  element.setAttribute("data-sidebar-archive-thread-id", uuid);
+  element.setAttribute("data-app-action-sidebar-thread-active", "true");
+  const dataAttributes = Object.fromEntries(element.attributes);
+  const binding = { dataAttributes, conversationId: uuid, hostId };
+  let fiber = element.__reactFiber$fixture;
+  for (let depth = 1; depth < 22; depth++) {
+    fiber = fiber.return = { memoizedProps: depth === 20 ? { dataAttributes, hostId } : {} };
+  }
+  fiber.return = { memoizedProps: binding, return: null };
+  f.rows[0] = element;
+  return { ...f, element, binding, rawId };
+}
+
+test("created conversation with a deep temporary row deletes only its confirmed canonical ID", async () => {
+  for (const host of ["local", "ssh:fixture"]) {
+    const f = createdWithTemporaryRow(host);
+    await f.begin();
+    assert.deepEqual(f.toasts, [], "正式会话不应提示未找到待创建会话的原生关闭入口");
+    assert.equal(f.confirmations.length, 1);
+    assert.equal(f.confirmations[0].hostId, host);
+    assert.ok(!f.confirmations[0].uncreated);
+    assert.deepEqual(f.routes, ["/delete"]);
+    assert.equal(f.requests[0].session_id, uuid);
+    assert.equal(f.requests[0].host_id, host);
+    await f.finish({ status: host === "local" ? "local_deleted" : "server_deleted", session_id: uuid, message: "deleted" });
+    assert.equal(f.element.removed, host === "local");
+    assert.equal(f.native.clicks, host === "local" ? 1 : 0);
+    if (host === "local") {
+      assert.equal(f.hidden(), true);
+      f.toasts.at(-1)!.options.onUndone();
+      assert.deepEqual(f.sideChat().undone, [uuid]);
+    }
+  }
+});
+
+test("temporary rows reject unmatched IDs, hosts, pending state and unbound ancestor metadata", async () => {
+  const changes: Array<(f: ReturnType<typeof createdWithTemporaryRow>) => void> = [
+    (f) => { f.binding.conversationId = otherUuid; },
+    (f) => { f.binding.hostId = "ssh:other"; },
+    (f) => { f.binding.dataAttributes["data-app-action-sidebar-thread-id"] = "local:client-new-thread:other"; },
+    (f) => { f.binding.dataAttributes["data-app-action-sidebar-thread-host-id"] = "ssh:other"; },
+    (f) => { f.binding.dataAttributes["data-sidebar-archive-thread-id"] = otherUuid; },
+    (f) => { f.element.setAttribute("href", `/thread/${otherUuid}`); },
+    (f) => { f.element.removeAttribute("data-app-action-sidebar-thread-host-id"); },
+    (f) => { f.element.removeAttribute("data-sidebar-archive-thread-id"); },
+    (f) => { f.element.__reactFiber$fixture.return = null; },
+    (f) => { f.element.__reactFiber$fixture.memoizedProps = { pending: {} }; },
+    (f) => { f.element.__reactFiber$fixture.memoizedProps = { orderedItemIds: [] }; },
+    (f) => { f.element.__reactFiber$fixture.memoizedProps = { threadKey: "another-row" }; },
+    (f) => { f.element.__reactFiber$fixture.memoizedProps = { threadKey: f.rawId, conversationId: otherUuid }; },
+    (f) => { f.element.__reactFiber$fixture.memoizedProps = { task: { clientThreadId: f.rawId } }; },
+    (f) => { f.element.setAttribute("href", `/thread/${uuid}`); f.binding.hostId = "ssh:other"; },
+    (f) => { f.element.setAttribute("href", `/thread/${uuid}`); f.element.__reactFiber$fixture.memoizedProps = { pending: {} }; },
+    (f) => { f.element.removeAttribute("data-sidebar-archive-thread-id"); f.element.setAttribute("href", `/thread/${otherUuid}`); },
+    (f) => {
+      f.element.setAttribute("data-sidebar-archive-thread-id", otherUuid);
+      f.binding.dataAttributes["data-sidebar-archive-thread-id"] = f.binding.conversationId = otherUuid;
+    },
+  ];
+  for (const change of changes) {
+    const f = createdWithTemporaryRow();
+    change(f);
+    await f.begin();
+    assert.equal(f.confirmations.length, 0);
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.element.removed, false);
+  }
+});
+
+test("temporary row cancellation and rebinding cannot delete the wrong conversation", async () => {
+  for (const phase of ["cancel", "confirm", "response"]) {
+    const f = createdWithTemporaryRow();
+    const confirmation = deferred<boolean>();
+    f.setConfirm(() => confirmation.promise);
+    await f.begin();
+    assert.equal(f.confirmations.length, 1);
+    if (phase === "confirm") f.binding.hostId = "ssh:other";
+    confirmation.resolve(phase !== "cancel");
+    await flush();
+    assert.equal(f.requests.length, phase === "response" ? 1 : 0);
+    if (phase === "response") {
+      f.element.setAttribute("data-sidebar-archive-thread-id", otherUuid);
+      await f.finish();
+    }
+    assert.equal(f.element.removed, false);
+    assert.equal(f.native.clicks, 0);
+  }
+});
+
 test("uncreated deletion invokes the native pending action without deleting its UUID suffix", async () => {
   for (const prefix of ["", "local:"]) {
     const f = uncreatedFixture(prefix);
@@ -188,9 +277,26 @@ test("uncreated deletion invokes the native pending action without deleting its 
     assert.equal(f.confirmations.length, 1);
     assert.equal(f.requests.length, 0, "临时 id 及其 UUID 后缀都不能发给 /delete");
     assert.equal(f.refreshes.length, 0);
-    assert.equal(f.hiddenCalls.length, 0, "草稿不能写入按正式 UUID 匹配的隐藏表");
+    assert.equal(f.hidden(), false, "草稿不能写入按正式 UUID 匹配的隐藏表");
     assert.equal(f.element.removed, false, "清理交给原生状态操作，不直接移除 DOM");
     assert.match(f.toasts.map((entry) => entry.text).join(" "), /已关闭未创建成功/);
+  }
+});
+
+test("deep pending rows still use native dismissal and stop if creation completes during confirmation", async () => {
+  for (const created of [false, true]) {
+    const f = uncreatedFixture();
+    const fiber = f.element.__reactFiber$fixture;
+    for (let i = 0; i < 20; i++) fiber.return = { memoizedProps: {}, return: fiber.return };
+    const confirmation = deferred<boolean>();
+    f.setConfirm(() => confirmation.promise);
+    await f.begin();
+    assert.equal(f.confirmations[0]?.uncreated, true);
+    if (created) f.element.setAttribute("data-sidebar-archive-thread-id", otherUuid);
+    confirmation.resolve(true);
+    await flush();
+    assert.deepEqual(f.calls, created ? [] : [f.clientId]);
+    assert.equal(f.requests.length, 0);
   }
 });
 
@@ -285,16 +391,19 @@ test("local current deletion uses native navigation and refresh without a page r
   assert.deepEqual(f.routes, ["/delete"]);
 });
 
-test("local deletion records the raw id and canonical id for hiding until undo", async () => {
+test("local deletion hides raw and canonical row IDs until undo", async () => {
   const f = deleteFixture();
   f.rows[0].setAttribute("data-app-action-sidebar-thread-id", `local:${uuid}`);
+  const duplicate = row(uuid, "local");
+  f.rows.push(duplicate);
   await f.begin(); await f.finish();
-  assert.deepEqual(f.hiddenCalls.at(-1), [`local:${uuid}`, uuid]);
+  assert.equal(f.hidden(), true);
+  assert.equal(f.hidden(duplicate), true);
   assert.deepEqual(f.sideChat().deleted, [uuid]);
   const toast = f.toasts.at(-1)!;
   assert.equal(toast.options?.undoToken, undefined);
   toast.options.onUndone();
-  assert.deepEqual(f.unhiddenCalls.at(-1), [`local:${uuid}`, uuid]);
+  assert.equal(f.hidden(duplicate), false);
   assert.deepEqual(f.sideChat().undone, [uuid]);
 });
 
@@ -367,14 +476,88 @@ test("remote deletion continues to rely on native host notifications", async () 
   await f.begin(); await f.finish({ status: "server_deleted", session_id: uuid, message: "deleted" });
   assert.equal(f.requests[0].host_id, "ssh:fixture");
   assert.equal(f.native.clicks, 0); assert.equal(f.rows[0].removed, false);
-  assert.equal(f.refreshes.length, 0); assert.equal(f.hiddenCalls.length, 0);
+  assert.equal(f.refreshes.length, 0); assert.equal(f.hidden(), false);
 });
 
 test("a mismatched deletion result does not mutate the requested conversation view", async () => {
   const f = deleteFixture(); await f.begin(); await f.finish({ status: "local_deleted", session_id: otherUuid, message: "deleted" });
   assert.equal(f.rows[0].removed, false); assert.equal(f.native.clicks, 0);
-  assert.equal(f.hiddenCalls.length, 0);
+  assert.equal(f.hidden(), false, "先隐藏的行要放回来");
   assert.match(f.toasts[0].text, /结果与请求会话不一致/);
+});
+
+test("local row hides before the backend answers and comes back when deletion fails", async () => {
+  const f = deleteFixture(); await f.begin();
+  assert.equal(f.hidden(), true);
+  assert.equal(f.toasts.length, 0);
+  await f.finish({ status: "failed", session_id: uuid, message: "forked history still references it" });
+  assert.equal(f.hidden(), false);
+  assert.equal(f.rows[0].removed, false); assert.equal(f.native.clicks, 0);
+  assert.match(f.toasts[0].text, /still references/);
+});
+
+test("remote row only dims while the server is deleting, never enters the uuid hide list", async () => {
+  const f = deleteFixture(); f.rows[0].setAttribute("data-app-action-sidebar-thread-host-id", "ssh:fixture");
+  await f.begin();
+  assert.equal(f.rows[0].style.opacity, "0.4");
+  await f.finish({ status: "failed", session_id: uuid, message: "远端删除结果未确认" });
+  assert.equal(f.rows[0].style.opacity, "");
+  assert.equal(f.hidden(), false);
+  assert.match(f.toasts[0].text, /未确认/);
+});
+
+test("failed local cleanup keeps the matching backup available without removing the row", async () => {
+  const f = deleteFixture(); await f.begin();
+  await f.finish({ status: "failed", session_id: uuid, message: "删除未完成", undo_token: "backup" });
+  assert.equal(f.toasts[0].options?.undoToken, "backup");
+  assert.match(f.toasts[0].text, /未完成/);
+  assert.equal(f.rows[0].removed, false);
+  assert.deepEqual(f.sideChat().deleted, []);
+});
+
+test("empty, rejected or unverified responses restore the row without accepting an undo token", async () => {
+  for (const result of [null, new Error("offline"), { status: "local_deleted" },
+    { status: "local_deleted", session_id: uuid, host_id: "ssh:other" },
+    { status: "failed", session_id: otherUuid, undo_token: "other" }]) {
+    const f = deleteFixture();
+    if (result instanceof Error) vm.runInContext('postJson = async () => { throw new Error("offline"); }', f.context);
+    await f.begin(); await f.finish(result);
+    assert.equal(f.rows[0].removed, false);
+    assert.equal(f.native.clicks, 0);
+    assert.equal(f.toasts.length, 1);
+    assert.equal(f.toasts[0].options?.undoToken, undefined);
+    assert.deepEqual(f.sideChat().deleted, []);
+    assert.equal(f.hidden(), false);
+  }
+});
+
+test("pending deletes are deduplicated by host and conversation, not the DOM node", async () => {
+  const f = deleteFixture();
+  await f.begin();
+  await f.begin(row(uuid, "local"));
+  assert.equal(f.requests.length, 1);
+  await f.begin(row(uuid, "ssh:fixture"));
+  assert.deepEqual(f.requests.map(r => r.host_id), ["local", "ssh:fixture"]);
+  await f.finish({ status: "failed", message: "retry" });
+  await f.begin();
+  assert.equal(f.requests.length, 3, "失败后可重试");
+});
+
+test("remote deletion preserves preexisting or replaced opacity and never offers local undo", async () => {
+  for (const reused of [false, true]) {
+    const f = deleteFixture(), remote = f.rows[0];
+    remote.setAttribute("data-app-action-sidebar-thread-host-id", "ssh:fixture");
+    remote.style.opacity = "0.7";
+    await f.begin();
+    if (reused) {
+      remote.setAttribute("data-app-action-sidebar-thread-id", otherUuid);
+      remote.style.opacity = "0.9";
+    }
+    await f.finish({ status: "server_deleted", session_id: uuid, undo_token: "invalid" });
+    assert.equal(remote.style.opacity, reused ? "0.9" : "0.7");
+    assert.equal(f.toasts[0].options?.undoToken, undefined);
+    assert.equal(f.hidden(), false);
+  }
 });
 
 test("non-current deletion refreshes the list without changing the selected thread", async () => {
@@ -486,10 +669,13 @@ function lifecycleFixture(enhancements = true) {
   const disposers: Array<() => void> = [];
   let effectCleanup: (() => void) | null = null;
   let disposed = false;
+  const rows = [row(uuid, "local"), row(uuid, "ssh:fixture")];
+  const deletion = deferred<any>();
+  const toasts: any[] = [];
   const native = {
     buttonClass: "codex-delete-button",
-    sessionRows: () => [],
-    sessionRefFromRow: () => ({ session_id: "", title: "", host_id: null }),
+    sessionRows: () => rows,
+    sessionRefFromRow,
     sessionHostEvidenceFromRow: () => ({ reason: "unresolved", hostCount: 0, matchingMetadata: 0 }),
     isCurrentSessionRow: () => false,
     isClientNewThreadId: () => false,
@@ -498,11 +684,10 @@ function lifecycleFixture(enhancements = true) {
     releaseDeleteFocus: () => {},
     confirmDelete: () => Promise.resolve(true),
     sessionDeleteSkipsConfirm: () => false,
-    hideDeletedSessionRows: () => [],
-    unhideDeletedSessionRows: () => {},
-    refreshRecentConversations: () => Promise.resolve({}),
+    onMutations: (handler: Function) => ctxHandlers.set("mutations", [handler]),
+    refreshRecentConversations: () => Promise.resolve(true),
     diagnostic: () => {},
-    postJson: () => Promise.resolve({}),
+    postJson: () => deletion.promise,
     runScanStep: (fn: () => void) => fn(),
   };
   const ctx: any = {
@@ -525,13 +710,15 @@ function lifecycleFixture(enhancements = true) {
       disposers.push(dispose);
       return dispose;
     },
-    toast() { return { ok: true }; },
+    toast(text: string, options: any) { toasts.push({ text, options }); return { ok: true }; },
   };
   const context = vm.createContext({
     Element, HTMLElement: Element, URL,
     window: { location: { href: "app://-/", reload() {} }, __codexSessionDeleteDocumentDeleteHandler: null },
     document: {
       activeElement: null,
+      head: { appendChild() {} },
+      createElement: () => new Element(),
       addEventListener: (name: string, callback: Function) => documentListeners.set(name, callback),
       removeEventListener: (name: string, callback: Function) => { if (documentListeners.get(name) === callback) documentListeners.delete(name); },
       querySelectorAll: () => [],
@@ -549,8 +736,45 @@ function lifecycleFixture(enhancements = true) {
     effectCleanup?.(); effectCleanup = null;
     ctxHandlers.clear();
   };
-  return { ctx, context, documentListeners, registered, emit, dispose };
+  return { ctx, context, documentListeners, registered, emit, dispose, rows, deletion, toasts };
 }
+
+test("同号 SSH 行不随本机隐藏，侧栏重建后仍可撤销，停用时清理等待中的标记", async () => {
+  for (const stop of [false, true]) {
+    const f = lifecycleFixture(), action = f.registered[0].definition;
+    const [local, remote] = f.rows;
+    const pending = action.onActivate({ row: local, button: new Element() });
+    await flush();
+    const hidden = (node: Element) => node.getAttribute("data-codex-local-delete-hidden");
+    assert.equal(hidden(local), "true");
+    assert.equal(hidden(remote), null);
+    const rebuilt = row(`local:${uuid}`, "local");
+    f.rows.push(rebuilt);
+    const subtree = { nodeType: 1, matches: () => false, querySelectorAll: () => [rebuilt, remote] };
+    f.emit("mutations", [{ type: "childList", target: new Element(), addedNodes: [subtree] }]);
+    assert.equal(hidden(rebuilt), "true", "重建行应在首帧绘制前隐藏");
+    assert.equal(hidden(remote), null);
+    rebuilt.setAttribute("data-app-action-sidebar-thread-id", otherUuid);
+    f.emit("mutations", [{ type: "attributes", target: rebuilt, attributeName: "data-app-action-sidebar-thread-id" }]);
+    assert.equal(hidden(rebuilt), null, "复用行必须恢复显示");
+    rebuilt.setAttribute("data-app-action-sidebar-thread-id", `local:${uuid}`);
+    action.onMount({ button: { dataset: {} }, row: rebuilt, session_id: uuid });
+    assert.equal(hidden(rebuilt), "true");
+    if (stop) f.dispose();
+    f.deletion.resolve({ status: "local_deleted", session_id: uuid, undo_token: "token" });
+    await pending;
+    if (stop) {
+      assert.equal(f.toasts.length, 0);
+      assert.equal(local.removed, false);
+    } else {
+      assert.equal(hidden(rebuilt), "true");
+      f.toasts[0].options.onUndone();
+    }
+    assert.equal(hidden(rebuilt), null);
+    assert.equal(hidden(remote), null);
+    f.dispose();
+  }
+});
 
 test("总开关关掉撤下行操作，重新打开恢复", () => {
   const f = lifecycleFixture(true);
