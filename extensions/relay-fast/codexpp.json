@@ -1,8 +1,8 @@
 {
   "id": "relay-fast",
   "name": "闪电加速",
-  "version": "1.0.8",
-  "description": "在 GPT 对话中单独切换关闭、Fast 或 Ultrafast，默认关闭。按钮显示所选档位，从下一轮生效。悬停可查看 Magpie 回执，单凭回执无法判断提速。切换非 GPT 模型时清除该对话的加速档位。套餐拒绝 Ultrafast 时可在当前对话降级并重发。",
+  "version": "1.0.9",
+  "description": "新建 GPT 对话时可在首条消息发送前选择 Fast 或 Ultrafast。每个对话单独设置，默认关闭，切换后从下一条消息生效。悬停可查看 Magpie 回执，单凭回执无法判断提速。切换非 GPT 模型时清除该对话的加速档位。套餐拒绝 Ultrafast 时可在当前对话降级并重发。",
   "engines": { "codexpp": 1 },
   "renderer": ["engine.js", "main.js"],
   "backend": { "script": "backend/main.mjs" },
