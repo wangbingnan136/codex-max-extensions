@@ -47,7 +47,8 @@ codexPlus.extension({
     // 首页可能还带着上一段对话的 ID。草稿只跟输入框走，不读写全局或临时 ID 的档位。
     const drafts = new WeakMap();
     const openings = new Map();
-    let submitted = null;
+    const submitted = new Map(); // 输入框 → 还未取得消息编号的发送快照
+    const prepared = new Map(); // clientUserMessageId → 进入异步处理前的快照
 
     function draftKey(root) {
       const raw = composerMarker(root);
@@ -60,16 +61,21 @@ codexPlus.extension({
       return saved?.key === draftKey(root) ? saved.tier : relayFastNormalizeTier(runtimeConfig.defaultTier, "off");
     }
 
+    function snapshotDraft(root) {
+      const native = [...nativeSpeedContainers.values()].includes(root);
+      return { root, key: draftKey(root), tier: draftTier(root), native, at: Date.now(), saved: drafts.get(root) };
+    }
+
     // 提交后首页可能在 startConversation 到达前就被卸载。
     function captureSend(event) {
       const root = event.target?.closest?.("[data-codex-composer-root]");
       if (!root) return;
       const key = draftKey(root);
-      submitted = null;
-      if (!key || [...nativeSpeedContainers.values()].includes(root)) return;
-      const snapshot = { key, root, tier: draftTier(root), at: Date.now() };
-      submitted = snapshot;
-      ctx.setTimeout?.(() => { if (submitted === snapshot) submitted = null; }, 5000);
+      submitted.delete(root);
+      if (!key) return;
+      const snapshot = snapshotDraft(root);
+      submitted.set(root, snapshot);
+      ctx.setTimeout?.(() => { if (submitted.get(root) === snapshot) submitted.delete(root); }, 5000);
     }
     ctx.listen(document, "keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) captureSend(event);
@@ -79,19 +85,46 @@ codexPlus.extension({
       if (event.target?.closest?.('button[type="submit"], button[aria-label="发送"], button[aria-label="Send"]')) captureSend(event);
     }, true);
 
-    function openingDraft(params) {
-      const key = String(params.clientThreadId || params.threadId || params.conversationId || "").replace(/^local:/i, "");
-      if (submitted && Date.now() - submitted.at < 5000 && (!key || submitted.key === key)
-          && (submitted.root.isConnected === false || draftKey(submitted.root) === submitted.key)) {
-        return submitted;
-      }
+    function pendingDrafts(key) {
+      return [...submitted.values()].filter(item => Date.now() - item.at < 5000
+        && (!key || item.key === key)
+        && (item.root.isConnected === false || draftKey(item.root) === item.key));
+    }
+
+    function visibleDraft(key) {
       const candidates = Array.from(document.querySelectorAll("[data-codex-composer-root]")).filter(root => {
         const draft = draftKey(root);
         return draft && (!key || draft === key) && root.isConnected !== false
           && (root.getBoundingClientRect?.().width ?? 1) > 0;
       });
       const root = candidates.length === 1 ? candidates[0] : candidates.find(node => node.contains?.(document.activeElement));
-      return root ? { root, tier: draftTier(root) } : null;
+      return root ? snapshotDraft(root) : null;
+    }
+
+    // 宿主可能在请求前等待其他拓展。先用消息编号锁定选择，不能按请求返回顺序分配档位。
+    ctx.on("agent/pre-step", (params, next) => {
+      const message = params.messages?.[0]?.id;
+      if (!params.conversationId && typeof message === "string" && message && !prepared.has(message)) {
+        const pending = pendingDrafts("");
+        const item = pending.length > 1 ? null : pending[0] || visibleDraft("");
+        if (item) submitted.delete(item.root);
+        // 无法确认归属也要记下，防止稍后误拿另一个刚提交的输入框。
+        prepared.set(message, item);
+        ctx.setTimeout?.(() => prepared.delete(message), 5000);
+      }
+      return next();
+    });
+
+    function openingDraft(params) {
+      const key = String(params.clientThreadId || params.threadId || params.conversationId || "").replace(/^local:/i, "");
+      const message = params.clientUserMessageId;
+      if (prepared.has(message)) {
+        const item = prepared.get(message);
+        if (!key || item?.key === key) return item;
+      }
+      const pending = pendingDrafts(key);
+      if (pending.length) return pending.length === 1 ? pending[0] : null;
+      return visibleDraft(key);
     }
 
     function applyOpening(params) {
@@ -106,9 +139,10 @@ codexPlus.extension({
         return relayFastApplyToTurnParams(params, previous.tier).params;
       }
       const draft = openingDraft(params);
-      if (!draft || [...nativeSpeedContainers.values()].includes(draft.root)) return params;
-      if (submitted?.root === draft.root) submitted = null;
-      drafts.delete(draft.root);
+      if (!draft) return params;
+      if (submitted.get(draft.root) === draft) submitted.delete(draft.root);
+      if (draft.native || [...nativeSpeedContainers.values()].includes(draft.root)) return params;
+      if (drafts.get(draft.root) === draft.saved) drafts.delete(draft.root);
       const { tier } = draft;
       if (tier === "off" && relayFastNormalizeTier(runtimeConfig.defaultTier, "off") === "off") return params;
       // 只凭同一条消息的编号认领正式会话。建会话字段不能带进 Ultra 降档重发。
@@ -498,7 +532,7 @@ codexPlus.extension({
           const nextTier = downgraded ? "off" : relayFastNextTier(draft ? draftTier(root) : tierForThread(threadId));
           if (draft) {
             drafts.set(root, { key: draft, tier: nextTier });
-            if (submitted?.root === root) submitted = null;
+            submitted.delete(root);
           } else {
             ctx.storage.set("tier:" + threadId, nextTier);
             // 手动改档后不再恢复上一轮的回执。

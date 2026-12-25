@@ -9,12 +9,13 @@
   }
 
   // 计数归属主机，不能随原生 app-server 的 stop_process 清零。
-  function createCodexSshConnectionGuard({ failures, bootReconnected, maxFailures, getState, setAutoConnect, onPaused, onConnected, onAutoConnect, onError, onChange }) {
+  function createCodexSshConnectionGuard({ failures, bootReconnected, maxFailures, getState, setAutoConnect, onPaused, onConnected, onAutoConnect, scheduleAutoConnect, onError, onChange }) {
     let disposed = false;
     let hosts = new Map();
     const attempts = new Map();
     const liveStates = new Map();
     const bootSeen = bootReconnected || new Set();
+    const queued = new Map(); // 排队只属于本次加载，实际拨号才跨热重载去重。
     const sshHost = isCodexSshRemoteHostId;
     const threshold = () => normalizeCodexSshGuardMaxFailures(typeof maxFailures === "function" ? maxFailures() : maxFailures);
     const notify = () => {
@@ -29,15 +30,23 @@
     };
     // Codex 重启时原生会把已开自动连接的 SSH 主机登记为 disconnected 而不主动拨号；
     // 仅在首次观察到 disconnected 且未曾连接/出错过时唤醒一次，失败后绝不循环补连。
+    const eligible = id => !disposed && hosts.get(id)?.autoConnect === true
+      && liveStates.get(id) === "disconnected" && !bootSeen.has(id) && !failures.get(id);
     const maybeAutoConnect = (id) => {
-      if (disposed || typeof onAutoConnect !== "function") return;
-      const host = hosts.get(id);
-      if (!host?.autoConnect || liveStates.get(id) !== "disconnected") return;
-      if (bootSeen.has(id) || (failures.get(id) || 0) > 0) return;
-      bootSeen.add(id);
-      try { onAutoConnect(id, host); } catch {}
+      if (typeof onAutoConnect !== "function" || !eligible(id) || queued.has(id)) return;
+      const run = () => {
+        if (queued.get(id) !== run) return;
+        queued.delete(id);
+        if (!eligible(id)) return;
+        bootSeen.add(id);
+        try { onAutoConnect(id, hosts.get(id)); } catch {}
+      };
+      queued.set(id, run);
+      if (scheduleAutoConnect) scheduleAutoConnect(run);
+      else run();
     };
     const reset = (id) => {
+      queued.delete(id);
       failures.delete(id);
       const attempt = attempts.get(id);
       if (attempt) { attempt.armed = false; attempt.state = null; attempt.revision += 1; }
@@ -138,6 +147,6 @@
           }])),
         };
       },
-      dispose() { disposed = true; attempts.clear(); hosts.clear(); liveStates.clear(); },
+      dispose() { disposed = true; queued.clear(); attempts.clear(); hosts.clear(); liveStates.clear(); },
     };
   }

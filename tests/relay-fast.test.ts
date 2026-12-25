@@ -1592,3 +1592,79 @@ test("宿主仅发送会话事件时绑定当前轮，中止后不重发、不�
   assert.equal(calls, 0);
   assert.notEqual(h.primary.container.children[0].dataset.delivery, "pending");
 });
+
+test("新对话交叉发送：等待期间按消息号保留首轮档位，反序返回和输入框卸载也不串档", async () => {
+  for (const order of [["a", "b"], ["b", "a"]]) {
+    const h = createHarness();
+    const a = h.addComposer("local:client-new-thread:a", astraLabel, "home");
+    const b = h.addComposer("local:client-new-thread:b", astraLabel, "home");
+    toggle(a);
+    toggle(b);
+    toggle(b);
+    const begin = async (root: any, id: string) => {
+      h.fire("keydown", { key: "Enter", target: { closest: () => root } });
+      h.fire("submit", { target: { closest: () => root } });
+      const decision = { kind: "enter", messages: [{ id, role: "user" }] };
+      for (const handler of h.listeners.get("agent/pre-step") || []) {
+        assert.equal(await handler({ messages: decision.messages }, async () => decision), decision);
+      }
+    };
+    const first = begin(a.root, "a");
+    const second = begin(b.root, "b");
+    a.root.isConnected = b.root.isConnected = false;
+    await Promise.all([first, second]);
+    for (const id of order) {
+      const params = opening(id);
+      const tier = id === "a" ? "priority" : "ultrafast";
+      assert.equal(h.runRequest("turn/start", params).serviceTier, tier);
+      assert.equal(h.runRequest("turn/start", params).serviceTierForTurn, tier);
+      h.emitSessionEvent({ type: "turn/start", data: { clientUserMessageId: id } }, "local:created-" + id);
+    }
+    assert.equal(h.store.get("tier:created-a"), "fast");
+    assert.equal(h.store.get("tier:created-b"), "ultrafast");
+  }
+});
+
+test("同时待发却无消息归属时不猜档位，明确指定临时会话号仍可准确匹配", () => {
+  const h = createHarness();
+  const a = h.addComposer("local:client-new-thread:a", astraLabel);
+  const b = h.addComposer("local:client-new-thread:b", astraLabel);
+  toggle(a);
+  toggle(b);
+  toggle(b);
+  for (const root of [a.root, b.root]) {
+    h.fire("submit", { target: { closest: () => root } });
+    root.isConnected = false;
+  }
+  const unknown = opening("unknown");
+  assert.equal(h.runRequest("turn/start", unknown), unknown);
+  const send = (id: string) => h.runRequest("turn/start", { ...opening(id), clientThreadId: "client-new-thread:" + id });
+  assert.equal(send("b").serviceTier, "ultrafast");
+  assert.equal(send("a").serviceTier, "priority");
+});
+
+test("未收到 DOM 提交事件时先记住唯一草稿，迟到的旧请求不能清除新选择", async () => {
+  const h = createHarness();
+  const home = h.addComposer("", astraLabel, "home");
+  toggle(home);
+  const listener = h.listeners.get("agent/pre-step")![0];
+  await listener({ messages: [{ id: "old" }] }, async () => ({ kind: "enter" }));
+  toggle(home);
+  h.fire("submit", { target: { closest: () => home.root } });
+  assert.equal(h.runRequest("turn/start", opening("old")).serviceTier, "priority");
+  assert.equal(h.runRequest("turn/start", opening("new")).serviceTier, "ultrafast");
+});
+
+test("并发时缺少归属的消息即使重复到达也不拿走后续新选择", async () => {
+  const h = createHarness();
+  const a = h.addComposer("", astraLabel, "home");
+  const b = h.addComposer("", astraLabel, "home");
+  const listener = h.listeners.get("agent/pre-step")![0];
+  await listener({ messages: [{ id: "unknown" }] }, async () => ({ kind: "enter" }));
+  toggle(b);
+  h.fire("submit", { target: { closest: () => b.root } });
+  a.root.isConnected = false;
+  const unknown = opening("unknown");
+  for (let i = 0; i < 2; i++) assert.equal(h.runRequest("turn/start", unknown), unknown);
+  assert.equal(h.runRequest("turn/start", opening("real")).serviceTier, "priority");
+});
