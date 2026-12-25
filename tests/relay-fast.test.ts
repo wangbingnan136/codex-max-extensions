@@ -110,15 +110,17 @@ function createHarness({
 
   const modelButtons: any[] = [];
   const composerRoots: any[] = [];
+  const anchors: any[] = [];
+  const captures = new Map<string, Function[]>();
   const composerEntries: Array<{ render: Function; container: any; cleanup?: (() => void) | void }> = [];
-  const makeComposer = (id: string, label: string) => {
+  const makeComposer = (id: string, label: string, placement = "thread") => {
     const modelButton = fakeNode("button");
     modelButton.textContent = label;
     modelButton.getBoundingClientRect = () => ({ width: 220, height: 28 });
     modelButtons.push(modelButton);
     const root = fakeNode("main");
     root.setAttribute("data-codex-composer-root", "true");
-    root.setAttribute("data-composer-placement", "thread");
+    root.setAttribute("data-composer-placement", placement);
     const identity = fakeNode("div");
     identity.setAttribute("data-above-composer-conversation-id", id);
     root.appendChild(identity);
@@ -162,10 +164,12 @@ function createHarness({
 
   const document = {
     head: { appendChild: () => {} },
+    activeElement: null as any,
     getElementById: () => null,
     createElement: (tag: string) => fakeNode(tag),
     querySelectorAll: (sel: string) => sel === '[data-composer-navigation-target="reasoning"]'
-      ? modelButtons : sel === "[data-codex-composer-root]" ? composerRoots : [],
+      ? modelButtons : sel === "[data-codex-composer-root]" ? composerRoots
+      : sel === "[data-local-conversation-user-anchor]" ? anchors : [],
   };
 
   const ctx = {
@@ -226,7 +230,12 @@ function createHarness({
       fn();
       return () => {};
     },
-    listen: () => () => {},
+    listen: (_target: any, name: string, fn: Function) => {
+      const list = captures.get(name) || [];
+      list.push(fn);
+      captures.set(name, list);
+      return () => {};
+    },
     registerSlot: (def: any) => {
       const container = primary.container;
       const entry: { render: Function; container: any; cleanup?: (() => void) | void } = { render: def.render, container };
@@ -242,7 +251,10 @@ function createHarness({
         if (typeof entry.cleanup === "function") entry.cleanup();
       }, { refresh });
     },
-    onScan: (fn: Function) => Object.assign(() => {}, { run: fn }),
+    onScan: (fn: Function) => {
+      captures.set("scan", [fn]);
+      return Object.assign(() => {}, { run: fn });
+    },
     intercept: (name: string, fn: Function) => {
       intercepts.set(name, fn);
       return () => {};
@@ -280,8 +292,12 @@ function createHarness({
     modelButton,
     composerRow,
     primary,
-    addComposer(id: string, label = "GPT-6.2 Sol 高") {
-      const composer = makeComposer(id, label);
+    anchors,
+    fire(name: string, event: any = {}) {
+      for (const fn of captures.get(name) || []) fn(event);
+    },
+    addComposer(id: string, label = "GPT-6.2 Sol 高", placement = "thread") {
+      const composer = makeComposer(id, label, placement);
       const entry = { render: slots.get("composer.model")!.render, container: composer.container, cleanup: undefined as any };
       composerEntries.push(entry);
       entry.cleanup = entry.render({ container: entry.container, slot: "composer.model" });
@@ -385,8 +401,137 @@ test("旧的全局点击不再开遍所有对话，主聊、侧聊和切换后�
   assert.equal(tier(id), "priority");
   assert.equal(tier("thread-c"), undefined);
   assert.equal(h.addComposer("").container.children.length, 0);
-  assert.equal(h.addComposer("local:client-new-thread:temp").container.children.length, 0);
+  assert.equal(h.addComposer("local:client-new-thread:temp").container.children[0].dataset.tier, "off");
   assert.equal(h.store.get("desiredTier"), "ultrafast", "不改写旧值");
+});
+
+const astraLabel = "6.3 Astra · OpenAI 极高";
+const opening = (clientUserMessageId: string) => ({
+  clientUserMessageId, cwd: "/work", workspaceRoots: ["/work"], input: [{ type: "text", text: "hello" }],
+  collaborationMode: { settings: { model: "openai/gpt-6.3-astra" } },
+  serviceTier: null, serviceTierForTurn: "default",
+});
+function toggle(composer: any) {
+  composer.container.children[0].handlers.click({ preventDefault() {}, stopPropagation() {} });
+}
+
+test("新对话首页能选 Fast，首条消息直接申请，只有匹配消息编号的会话继承", async () => {
+  const h = createHarness();
+  await h.settle();
+  const home = h.addComposer("", astraLabel, "home");
+  assert.equal(home.container.children.length, 1);
+  assert.equal(home.container.children[0].dataset.tier, "off");
+  toggle(home);
+  h.refreshComposers();
+  assert.equal(home.container.children[0].dataset.tier, "fast");
+  assert.equal(h.primary.container.children[0].dataset.tier, "off");
+  const params = opening("first");
+  assert.deepEqual(h.runRequest("turn/start", params), { ...params, serviceTier: "priority", serviceTierForTurn: "priority" });
+  assert.equal(h.runRequest("turn/start", params).serviceTier, "priority", "同一消息的重复候选保持原档位");
+  h.emitSessionEvent({ type: "turn/start", data: { clientUserMessageId: "other" } }, "local:other");
+  assert.equal(h.store.has("tier:other"), false);
+  assert.equal([...h.store.keys()].some(key => /^(tier|injected):/.test(key)), false);
+  h.emitSessionEvent({ type: "turn/start", data: { clientUserMessageId: "first", turn: "t" } }, "local:new");
+  assert.equal(h.addComposer("local:new", astraLabel).container.children[0].dataset.tier, "fast");
+  assert.equal(h.runRequest("turn/start", { threadId: "new", model: "gpt-6.3-astra" }).serviceTier, "priority");
+  assert.equal(h.runRequest("turn/start", { threadId: "new", model: "deepseek-v4" }).serviceTier, "default");
+  assert.equal(h.addComposer("", astraLabel, "home").container.children[0].dataset.tier, "off");
+});
+
+test("新对话草稿相互隔离，临时编号不落盘，缺少归属的请求、侧聊及非 GPT 原样通过", () => {
+  const h = createHarness();
+  const a = h.addComposer("local:client-new-thread:a", astraLabel);
+  const b = h.addComposer("local:client-new-thread:b", astraLabel, "home");
+  toggle(a);
+  toggle(b);
+  toggle(b);
+  assert.equal(a.container.children[0].dataset.tier, "fast");
+  assert.equal(b.container.children[0].dataset.tier, "ultrafast");
+  for (const params of [opening("ambiguous"), { ...opening("side"), sideConversation: {} },
+    { ...opening("wrong"), clientThreadId: "client-new-thread:c" }]) {
+    assert.equal(h.runRequest("turn/start", params), params);
+  }
+  const params = { ...opening("b"), conversationId: "local:client-new-thread:b" };
+  assert.equal(h.runRequest("thread/start", params), params);
+  assert.equal(h.runRequest("turn/start", params).serviceTier, "ultrafast");
+  const other = { ...opening("nongpt"), clientThreadId: "client-new-thread:a", collaborationMode: { settings: { model: "deepseek-v4" } } };
+  assert.equal(h.runRequest("turn/start", other), other);
+  assert.equal([...h.store.keys()].some(key => key.includes("client-new-thread")), false);
+  a.modelButton.textContent = "Claude Sonnet 4.5";
+  assert.equal(a.container.children.length, 0);
+  a.modelButton.textContent = astraLabel;
+  assert.equal(a.container.children.length, 1);
+});
+
+test("新对话发送后首页已卸载仍能按消息编号接续，旧会话和原生速度按钮不受影响", () => {
+  const h = createHarness();
+  const home = h.addComposer("local:stale", astraLabel, "home");
+  toggle(home);
+  h.fire("keydown", { key: "Enter", target: { closest: () => home.root } });
+  home.root.isConnected = false;
+  const existing = { threadId: "stale", model: "gpt-6.3-astra" };
+  assert.equal(h.runRequest("turn/start", existing), existing);
+  const side = { ...opening("side"), sideConversation: {} };
+  assert.equal(h.runRequest("turn/start", side), side);
+  const first = opening("first");
+  assert.equal(h.runRequest("turn/start", first).serviceTier, "priority");
+  h.anchors.push({ __reactFiber$mock: { memoizedProps: { conversationId: "local:created", mcpTurn: { params: first } } } });
+  h.fire("scan");
+  assert.equal(h.store.get("tier:created"), "fast");
+  assert.equal(h.store.has("tier:stale"), false);
+  const next = h.addComposer("", astraLabel, "home");
+  toggle(next);
+  next.composerRow.querySelectorAll = () => [{ getAttribute: (k: string) => k === "data-composer-navigation-target" ? "speed" : null }];
+  h.refreshComposers();
+  assert.equal(next.container.children.length, 0);
+  const native = { ...opening("native"), serviceTier: "default" };
+  assert.equal(h.runRequest("turn/start", native), native);
+});
+
+test("新对话 Ultra 仅在消息与会话配对后降档，重发不带建会话字段", async () => {
+  const h = createHarness();
+  await h.settle();
+  const home = h.addComposer("", astraLabel, "home");
+  toggle(home);
+  toggle(home);
+  const request = { ...opening("ultra"), effort: "high", outputSchema: { type: "object" } };
+  assert.equal(h.runRequest("turn/start", request).serviceTier, "ultrafast");
+  const error = "service_tier ultrafast is not supported on your ChatGPT Pro plan";
+  h.emitCodexError(error, "B");
+  h.emitSessionEvent({ type: "turn/start", data: { clientUserMessageId: "ultra", turn: "t1" } }, "local:A");
+  h.emitCodexError(error, "B");
+  h.emitCodexError(error, "A");
+  h.emitCodexError(error, "A");
+  await h.settle();
+  assert.equal(h.startedTurns.length, 1);
+  const retry = h.startedTurns[0];
+  assert.equal(retry.id, "A");
+  assert.deepEqual(retry.input, request.input);
+  assert.equal(retry.options.serviceTier, "priority");
+  assert.equal(retry.options.serviceTierForTurn, "priority");
+  assert.equal(retry.options.effort, "high");
+  assert.deepEqual(retry.options.outputSchema, request.outputSchema);
+  assert.deepEqual(retry.options.collaborationMode, request.collaborationMode);
+  for (const name of ["workspaceRoots", "cwd", "clientUserMessageId", "turnId"]) assert.ok(!(name in retry.options));
+});
+
+test("新对话可单独关闭默认 Fast，迟到的首轮绑定不能覆盖正式会话的新选择", () => {
+  const h = createHarness({ config: { defaultTier: "fast" } });
+  const home = h.addComposer("", astraLabel, "home");
+  toggle(home);
+  toggle(home);
+  const off = opening("off");
+  assert.equal(h.runRequest("turn/start", off), off);
+  h.emitSessionEvent({ type: "turn/start", data: { clientUserMessageId: "off" } }, "local:A");
+  assert.equal(h.store.get("tier:A"), "off");
+  assert.equal(h.store.has("injected:A"), false);
+  assert.equal(h.runRequest("turn/start", opening("late")).serviceTier, "priority");
+  const created = h.addComposer("local:B", astraLabel);
+  toggle(created);
+  toggle(created);
+  h.emitSessionEvent({ type: "turn/start", data: { clientUserMessageId: "late" } }, "local:B");
+  assert.equal(h.store.get("tier:B"), "off");
+  assert.equal(h.runRequest("turn/start", { threadId: "B", model: "gpt-6.3-astra" }).serviceTier, "default");
 });
 
 test("关闭当前会话后即使热重载也清掉原有加速，未操作的会话保持原样", () => {
