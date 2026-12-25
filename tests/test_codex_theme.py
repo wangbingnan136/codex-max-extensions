@@ -1,4 +1,7 @@
 import importlib.util
+import io
+import sys
+from contextlib import redirect_stdout, redirect_stderr
 import json
 from pathlib import Path
 import tempfile
@@ -50,6 +53,29 @@ class ThemeTests(unittest.TestCase):
             theme.add(dict(card, id="duplicate"))
         second = theme.add(dict(card, id="other", name="新主题"))
         self.assertEqual(json.loads(json.loads(Path(second["backup"]).read_text())["customThemes"][0]), card)
+
+    def test_invalid_cards_do_not_block_listing_or_adding(self):
+        invalid = ["}", "null", "{}", '{"id":"partial","name":"缺配色"}', '["bad"]']
+        entries = [*invalid, json.dumps(self.sample)]
+        self.before["configs"][theme.KEY]["customThemes"] = entries
+        self.path.write_text(json.dumps(self.before))
+        original = self.path.read_bytes()
+        output, warnings = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", ["theme.py", "list"]), redirect_stdout(output), redirect_stderr(warnings):
+            theme.main()
+        self.assertEqual(json.loads(output.getvalue()), [{"id": self.sample["id"], "name": self.sample["name"]}])
+        self.assertIn("1", warnings.getvalue())
+        self.assertNotIn("partial", warnings.getvalue())
+        self.assertEqual(self.path.read_bytes(), original)
+        with redirect_stderr(warnings):
+            info = theme.add(dict(self.sample, id="other", name="另一套"))
+            with self.assertRaises(ValueError):
+                theme.add(dict(self.sample, id="other", name="同 ID"))
+        saved = json.loads(self.path.read_bytes())["configs"][theme.KEY]["customThemes"]
+        self.assertEqual(saved[:-1], entries)
+        self.assertEqual(json.loads(saved[-1])["id"], "other")
+        self.assertEqual(json.loads(Path(info["backup"]).read_bytes())["customThemes"], entries)
+        self.assertEqual(self.path.read_bytes(), self.recovery.read_bytes())
 
     def test_one_mode_and_rejection(self):
         item = {"id": "test", "name": "测试", "description": "配色测试",

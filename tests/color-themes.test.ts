@@ -381,6 +381,7 @@ const fog = JSON.parse(readFileSync(new URL("../skills/codex-theme/examples/mist
 function mountGallery(entries: string[]) {
   const themes = new Map<string, any>();
   const selections: unknown[] = [];
+  const notices: string[] = [];
   let render: any, update: any, click: any, reads = 0, writes = 0, dbReads = 0;
   const undo = { disabled: true };
   const container = {
@@ -397,6 +398,7 @@ function mountGallery(entries: string[]) {
   class Target {
     constructorKey = "";
     closest(name: string) {
+      if (name === "[data-ctg-refresh]" && this.constructorKey === "refresh") return this;
       if (name === "[data-ctg-key]" && this.constructorKey !== "undo") return this;
       if (name === "[data-ctg-undo]" && this.constructorKey === "undo") return this;
       return null;
@@ -414,7 +416,7 @@ function mountGallery(entries: string[]) {
     },
     registerSettingsSection(section: any) { render = section.render; },
     onConfigUpdate(handler: any) { update = handler; },
-    effect() {}, listen() {}, on() {}, toast() {}, fail() {},
+    effect() {}, listen() {}, on() {}, toast(text: string) { notices.push(text); }, fail() {},
     call(path: string) {
       reads++;
       assert.equal(path, "/user-scripts/list");
@@ -426,7 +428,7 @@ function mountGallery(entries: string[]) {
     { extension: (init: any) => init(ctx) }, doc, {}, idb, Target,
   );
   return {
-    themes, selections, container, undo, counts: () => [reads, writes, dbReads],
+    themes, selections, container, undo, notices, counts: () => [reads, writes, dbReads],
     open: () => render({ container }), update: (list: string[]) => update({ customThemes: list }),
     select: (id: string) => click({ target: Object.assign(new Target(), { constructorKey: id }) }),
   };
@@ -552,4 +554,15 @@ test("未选中的主题不加载背景；异步图片迟到不能污染已切�
   assert.match(mounted[0].textContent, /blob:/);
   change({ id: "color-theme-aurora" });
   assert.equal(mounted.length, 0);
+});
+
+test("手动刷新提示损坏卡片位置，保留可用主题且不自动切换", async () => {
+  const gallery = mountGallery(["}", JSON.stringify(fog), "null"]);
+  gallery.open();
+  gallery.select("refresh");
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.ok(gallery.themes.has("color-theme-user-mist-harbor"));
+  assert.deepEqual(gallery.selections, []);
+  assert.equal(gallery.notices.length, 1);
+  assert.match(gallery.notices[0], /跳过.*1、3/);
 });

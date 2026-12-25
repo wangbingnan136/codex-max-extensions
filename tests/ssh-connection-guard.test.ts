@@ -350,3 +350,49 @@ test("真实包启动时通过 connections.connect 自动恢复断开主机，�
   assert.deepEqual(connectedCalls, [A]);
   cleanup.forEach((fn) => fn());
 });
+
+test("排队恢复在热重载后补回未拨号的主机，并跳过排队期间手动关闭或已连接的主机", async () => {
+  const main = readFileSync(new URL("../extensions/ssh-connection-guard/main.js", import.meta.url), "utf8");
+  for (const action of ["reload", "disabled", "connected", "removed", "normal"]) {
+    const win = {};
+    const calls: string[] = [];
+    const timers = new Map<number, Function>();
+    const run = new Function("codexPlus", "navigator", "window", "setTimeout", "clearTimeout", source + "\n" + main);
+    let update: Function, dispose: Function;
+    const catalog = (b: any = host(B)) => ({ hosts: {
+      [A]: { ...host(A), state: "disconnected" },
+      ...(b ? { [B]: { ...b, state: "disconnected" } } : {}),
+    } });
+    const mount = () => {
+      const ctx = {
+        enhancementsEnabled: true, on() {}, effect(fn: Function) { dispose = fn(); }, fail: assert.fail,
+        connections: {
+          ready: true, failureLimit: 3, reportFailures() {}, ensureProject: async () => null,
+          subscribe(fn: Function) { update = fn; fn(catalog(), { type: "catalog" }); return () => {}; },
+          connect: async (id: string) => { calls.push(id); return true; },
+        },
+      };
+      run({ extension: (init: Function) => init(ctx) },
+        { locks: { request: async (_name: string, _opts: any, fn: Function) => fn() } }, win,
+        (fn: Function, delay: number) => { timers.set(delay, fn); return delay; },
+        (id: number) => timers.delete(id));
+    };
+    mount();
+    update!(catalog(), { type: "catalog" });
+    assert.deepEqual(calls, [A]);
+    assert.deepEqual([...timers.keys()], [250]);
+    if (action === "reload") {
+      dispose!();
+      await flush();
+      assert.equal(timers.size, 0);
+      mount();
+    }
+    if (action === "disabled") update!(catalog(host(B, false)), { type: "catalog" });
+    if (action === "removed") update!(catalog(null), { type: "catalog" });
+    if (action === "connected") update!(catalog(), { type: "state", hostId: B, state: "connected" });
+    for (const fn of [...timers.values()]) fn();
+    assert.deepEqual(calls, ["normal", "reload"].includes(action) ? [A, B] : [A], action);
+    dispose!();
+    await flush();
+  }
+});

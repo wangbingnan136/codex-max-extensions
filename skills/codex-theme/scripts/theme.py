@@ -165,6 +165,24 @@ def read_gallery():
     return settings, original, doc, entries
 
 
+def gallery_cards(entries):
+    """Validate individual cards without rewriting any stored item."""
+    for index, raw in enumerate(entries, 1):
+        try:
+            require(len(raw) <= 8192, "主题过大")
+            card = load(raw)
+            require(isinstance(card, dict) and card.get("schema") == 1, "主题格式错误")
+            # Stored cards must have complete palettes. Only new drafts may omit roles.
+            for mode in MODES:
+                if mode in card:
+                    require(isinstance(card[mode], dict) and set(card[mode]) == set(ROLES), "配色不完整")
+            build(card)
+        except (ValueError, TypeError, RecursionError):
+            print(f"codex-theme: 跳过第 {index} 条无效主题，已保留原记录", file=sys.stderr)
+            continue
+        yield card
+
+
 def add(theme):
     # Same advisory lock and recovery-file order as UserScriptManager::save_config_unlocked.
     lock = ROOT / "user_scripts.json.lock"
@@ -175,8 +193,7 @@ def add(theme):
         recovery = ROOT / "user_scripts.json.last-good"
         require(not settings.is_symlink() and not recovery.is_symlink(), "配置或恢复文件是符号链接")
         old_recovery = recovery.read_bytes() if recovery.exists() else None
-        for raw in entries:
-            old = load(raw)
+        for old in gallery_cards(entries):
             if old == theme:
                 return {"status": "already-present"}
             require(old["id"] != theme["id"] and old["name"] != theme["name"], "同名或同 ID 主题已存在，请用新名字另存")
@@ -244,7 +261,7 @@ def main():
     if args.action != "bundle" and (args.image or args.out):
         parser.error("--image 和 --out 只用于 bundle")
     if args.action == "list":
-        cards = [load(raw) for raw in read_gallery()[3]]
+        cards = gallery_cards(read_gallery()[3])
         print(dump([{"id": item["id"], "name": item["name"]} for item in cards], True))
         return
     require(args.file, "请指定 JSON 文件或 -")

@@ -82,12 +82,15 @@ codexPlus.extension((ctx) => {
   function syncCustomThemes(entries) {
     if (!Array.isArray(entries)) return;
     const keep = new Set();
+    const skipped = [];
     let changed = false;
-    for (const raw of entries) {
+    for (const [index, raw] of entries.entries()) {
       const theme = codexPlusReadCustomTheme(raw);
-      if (!theme) continue;
-      const key = themeId("user-" + theme.id);
-      if (keep.has(key)) continue;
+      const key = theme && themeId("user-" + theme.id);
+      if (!key || keep.has(key)) {
+        skipped.push(index + 1);
+        continue;
+      }
       keep.add(key);
       const old = custom.get(key);
       if (old?.raw === raw) continue;
@@ -110,6 +113,7 @@ codexPlus.extension((ctx) => {
         applyPhoto();
       }
     }
+    return skipped;
   }
 
   async function refreshCustomThemes(manual = false) {
@@ -120,8 +124,13 @@ codexPlus.extension((ctx) => {
       if (ctx.disposed || request !== revision) return;
       const pkg = inventory?.scripts?.find((s) => s.key === (ctx.scriptKey || "installed:color-themes"))?.package;
       if (!Array.isArray(pkg?.config?.customThemes)) throw new Error("无法读取主题包");
-      syncCustomThemes(pkg.config.customThemes);
-      if (manual) ctx.toast("已刷新，现有 " + custom.size + " 套自定义主题", { type: "success" });
+      const skipped = syncCustomThemes(pkg.config.customThemes);
+      if (manual) {
+        const summary = "已刷新，现有 " + custom.size + " 套自定义主题";
+        const positions = skipped.slice(0, 8).join("、") + (skipped.length > 8 ? "…" : "");
+        if (skipped.length) ctx.toast(summary + "，已跳过无效或重复的第 " + positions + " 条", { type: "warn" });
+        else ctx.toast(summary, { type: "success" });
+      }
     } catch {
       if (manual && !ctx.disposed && request === revision) ctx.toast("刷新失败，已保留现有卡片", { type: "warn" });
     }

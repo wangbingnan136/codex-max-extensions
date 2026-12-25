@@ -48,18 +48,17 @@ codexPlus.extension((ctx) => {
             if (entry && active()) ctx.toast(`已为远程 SSH「${entry.label}」显示项目（${entry.remotePath}）`);
           }).catch(report);
         },
-        onAutoConnect: id => {
-          if (!active() || typeof connections.connect !== "function") return;
+        onAutoConnect: typeof connections.connect === "function" ? id => {
+          // 离线由连接状态机计数，不把拨号失败当作拓展故障。
+          void connections.connect(id).catch(() => {});
+        } : undefined,
+        scheduleAutoConnect: run => {
+          if (!active()) return;
           const delay = bootIndex++ * 250;
-          const run = () => {
-            if (!active()) return;
-            // 启动自动恢复是尽力拨号；远端离线时 Codex 会发 connecting->error 给守护计数，不误报拓展故障。
-            void connections.connect(id).catch(() => {});
-          };
           if (delay <= 0) { run(); return; }
           const timer = setTimeout(() => {
             bootTimers.delete(timer);
-            run();
+            if (active()) run();
           }, delay);
           bootTimers.add(timer);
         },

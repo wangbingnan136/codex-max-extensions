@@ -1,7 +1,7 @@
 {
   "id": "color-themes",
   "name": "配色主题",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "在「配色主题」里选择内置主题或用 $codex-theme 生成的主题卡片。自定义卡片可单独绑定背景图，保留按钮、正文与代码配色，深浅模式跟随 Codex。",
   "permissions": { "routes": ["/user-scripts/list"] },
   "config": {
