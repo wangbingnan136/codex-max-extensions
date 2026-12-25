@@ -9,11 +9,12 @@
   }
 
   // 计数归属主机，不能随原生 app-server 的 stop_process 清零。
-  function createCodexSshConnectionGuard({ failures, maxFailures, getState, setAutoConnect, onPaused, onConnected, onError, onChange }) {
+  function createCodexSshConnectionGuard({ failures, bootReconnected, maxFailures, getState, setAutoConnect, onPaused, onConnected, onAutoConnect, onError, onChange }) {
     let disposed = false;
     let hosts = new Map();
     const attempts = new Map();
     const liveStates = new Map();
+    const bootSeen = bootReconnected || new Set();
     const sshHost = isCodexSshRemoteHostId;
     const threshold = () => normalizeCodexSshGuardMaxFailures(typeof maxFailures === "function" ? maxFailures() : maxFailures);
     const notify = () => {
@@ -25,6 +26,16 @@
       const host = hosts.get(id);
       if (!host) return;
       try { onConnected(id, host); } catch {}
+    };
+    // Codex 重启时原生会把已开自动连接的 SSH 主机登记为 disconnected 而不主动拨号；
+    // 仅在首次观察到 disconnected 且未曾连接/出错过时唤醒一次，失败后绝不循环补连。
+    const maybeAutoConnect = (id) => {
+      if (disposed || typeof onAutoConnect !== "function") return;
+      const host = hosts.get(id);
+      if (!host?.autoConnect || liveStates.get(id) !== "disconnected") return;
+      if (bootSeen.has(id) || (failures.get(id) || 0) > 0) return;
+      bootSeen.add(id);
+      try { onAutoConnect(id, host); } catch {}
     };
     const reset = (id) => {
       failures.delete(id);
@@ -64,14 +75,18 @@
           .filter((host) => sshHost(host?.hostId) && typeof host.autoConnect === "boolean")
           .map((host) => [host.hostId, { autoConnect: host.autoConnect, displayName: host.displayName }]));
         for (const [id, host] of next) {
-          if (!host.autoConnect || (hosts.has(id) && hosts.get(id).autoConnect !== host.autoConnect)) reset(id);
+          const prev = hosts.get(id);
+          if (!host.autoConnect || (prev && prev.autoConnect !== host.autoConnect)) reset(id);
+          // 用户手动从关切到开时，原生开关本身就会发起连接，无需再补发启动重连。
+          if (prev && prev.autoConnect === false && host.autoConnect === true) bootSeen.add(id);
         }
         for (const id of hosts.keys()) {
-          if (!next.has(id)) { reset(id); attempts.delete(id); liveStates.delete(id); }
+          if (!next.has(id)) { reset(id); attempts.delete(id); liveStates.delete(id); bootSeen.delete(id); }
         }
         hosts = next;
         for (const [id, host] of hosts) {
           if (host.autoConnect && liveStates.get(id) === "connected") notifyConnected(id);
+          else if (host.autoConnect && liveStates.get(id) === "disconnected") maybeAutoConnect(id);
         }
         notify();
       },
@@ -79,6 +94,9 @@
         if (disposed || !sshHost(id)) return;
         if (snapshot?.state) liveStates.set(id, snapshot.state);
         else liveStates.delete(id);
+        if (snapshot?.state === "connected" || snapshot?.state === "connecting" || snapshot?.state === "error") {
+          bootSeen.add(id);
+        }
         if (snapshot?.state === "connected") {
           reset(id);
           notifyConnected(id);
@@ -105,6 +123,7 @@
         } else if (snapshot == null || snapshot.state === "disconnected") {
           // 原生清理连接既不是成功，也不是新的失败；保留已经累计的次数。
           attempt.armed = false;
+          if (snapshot?.state === "disconnected") maybeAutoConnect(id);
         }
         notify();
       },
