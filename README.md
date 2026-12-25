@@ -56,10 +56,11 @@
 
 | 拓展 | 能做什么 | 标记 |
 | --- | --- | --- |
-| [配色主题](extensions/color-themes) | 在 codex-max 设置页里用卡片画廊给 Codex 换配色：极光琉璃、黑金暮影、神奈川浪、苍松雾林，每套都有深浅两版并跟随 Codex 的外观设置；「我的壁纸」可上传一张本地图片，自动吸取画面主色并作为一层背景垫在界面后面。 | 推荐组合 |
+| [配色主题](extensions/color-themes) | 在「配色主题」里选择内置主题或用 $codex-theme 生成的主题卡片。自定义卡片可单独绑定背景图，保留按钮、正文与代码配色，深浅模式跟随 Codex。 | 推荐组合 |
 
 ## 兼容性、权限与数据
 
+- 「配色主题」可配合 [codex-theme Skill](skills/codex-theme/SKILL.md) 使用。在 macOS 上安装该 Skill 后，输入 `$codex-theme 做一套低饱和蓝灰主题`。打开配色页时，拓展通过 `/user-scripts/list` 读取自己的配色配置。点卡片启用，点「原生跟随」恢复。主题包和配色备份保存在 `~/.config/codex-max/extension-data/color-themes/`。
 - Orchestrator 为可选实验拓展。先在拓展设置里选择规划和执行模型，再选用 Orchestrator 新建对话。允许两项交接工具，并按需信任 PreToolUse 钩子。旧宿主需要保留成对的工具调用与结果。详情见[编排说明](docs/API.md#orchestrator)。
 - 「Orchestrator 模式与阶段提示」需同时启用原版 Orchestrator。它读取原版模型设置，在输入框显示阶段。规划限制和到期交回需要信任 codex-max 的 PreToolUse 和 Stop 分发钩子。普通卸载保留本地计数。见[使用与限制](docs/API.md#orchestrator-mode)。
 - 会话删除、侧边对话保存、轮次回退及切换会话保留位置使用原生权限。原生接口随宿主版本变化，旧宿主可能拒绝安装。轮次回退为实验性功能。

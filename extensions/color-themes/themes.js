@@ -123,6 +123,61 @@ const codexPlusColorThemes = {
   },
 };
 
+// 主题包只接收颜色和短文本。手动编辑的坏包不影响其他卡片。
+function codexPlusReadCustomTheme(raw) {
+  if (typeof raw !== "string" || raw.length > 8192) return null;
+  let t;
+  try { t = JSON.parse(raw); } catch { return null; }
+  const label = (s, n) => typeof s === "string" && s.trim() && [...s].length <= n && !/[\x00-\x1f<>]/.test(s);
+  if (t?.schema !== 1 || typeof t.id !== "string" || !/^[a-z][a-z0-9-]{0,23}$/.test(t.id) ||
+      !label(t.name, 32) || !label(t.description, 80) || (!t.light && !t.dark)) return null;
+  const roles = ["bg", "sidebar", "card", "popover", "fg", "muted", "border", "accent", "accentText", "accentFg",
+    "buttonHover", "buttonActive", "code", "comment", "keyword", "string", "added", "removed", "skill"];
+  for (const mode of ["light", "dark"]) {
+    if (!(mode in t)) continue;
+    const p = t[mode];
+    if (!p || Object.keys(p).length !== roles.length ||
+        !roles.every((k) => typeof p[k] === "string" && /^#[0-9a-f]{6}$/i.test(p[k]))) return null;
+    const surfaces = [p.bg, p.sidebar, p.card, p.popover, p.code];
+    const passes = (fg, bgs, minimum) => bgs.every((bg) => codexPlusContrast(fg, bg) >= minimum);
+    if (![p.fg, p.muted, p.accentText, p.skill, p.added, p.removed].every((fg) => passes(fg, surfaces, 4.5)) ||
+        !passes(p.accent, surfaces, 3) || !passes(p.accentFg, [p.accent, p.buttonHover, p.buttonActive], 4.5) ||
+        !passes(p.comment, [p.code, p.bg], 3) || ![p.keyword, p.string].every((fg) => passes(fg, [p.code, p.bg], 4.5))) return null;
+  }
+  return t;
+}
+
+// 只扩展生成的主题，保留内置主题的外观。数据不包含 CSS 或选择器。
+function codexPlusCustomVariables(p) {
+  const vars = {};
+  const set = (value, ...names) => { for (const name of names) vars["--" + name] = value; };
+  for (const [suffix, value] of [["", p.accent], ["-hover", p.buttonHover], ["-active", p.buttonActive]]) {
+    for (const token of ["app-color-background-button-primary", "color-background-primary-solid",
+      "color-background-accent-solid", "color-background-accent-action", "color-button-accent"]) {
+      vars["--" + token + suffix] = value;
+    }
+  }
+  set(p.accentFg, "app-color-text-button-primary", "app-color-text-on-accent", "color-text-primary-solid",
+    "color-text-accent-solid", "color-text-accent-action", "color-text-on-accent", "button-text-on-primary");
+  set(p.accent, "button-primary-background");
+  set(p.buttonHover, "button-primary-hover");
+  set(p.accentText, "color-text-accent-hover", "color-text-accent-ghost", "color-text-accent-outline");
+  set(p.card, "app-color-background-button-secondary", "color-background-primary-surface");
+  set(p.fg, "app-color-text-button-secondary", "app-color-text-button-tertiary", "app-color-icon-primary",
+    "color-text-primary", "color-codex-editor-inline-code-foreground", "color-codex-syntax-variable");
+  set(p.bg, "color-background-surface", "color-background-primary", "color-codex-diff-surface");
+  set(p.sidebar, "color-background-secondary", "color-background-tertiary");
+  set(p.code, "color-token-text-code-block-background", "codeblock-background-color", "color-codex-editor-inline-code-background");
+  set(p.comment, "color-codex-syntax-comment");
+  set(p.keyword, "color-codex-syntax-keyword", "color-codex-syntax-attribute");
+  set(p.string, "color-codex-syntax-string");
+  set(p.accentText, "color-codex-syntax-name", "color-codex-syntax-literal");
+  set(p.added, "color-codex-diff-added", "app-color-editor-added", "app-color-decoration-added", "color-codex-git-added");
+  set(p.removed, "color-codex-diff-deleted", "app-color-editor-deleted", "app-color-decoration-deleted", "color-codex-syntax-error");
+  set(p.skill, "app-color-accent-purple");
+  return vars;
+}
+
 /** 代码块 / 用户气泡的底色：浅色主题用侧栏色，深色主题用卡片色，和主背景拉开一点。 */
 function codexPlusColorThemeCodeBackground(palette, mode) {
   return mode === "dark" ? palette.card : palette.sidebar;
@@ -226,12 +281,14 @@ function codexPlusColorThemeVariables(theme, mode) {
     "--color-token-interactive-bg-secondary-hover": hover,
     "--color-token-interactive-bg-secondary-selected": selected,
     "--color-token-editor-find-match-background": accentSubtle,
+    ...(p.buttonHover ? codexPlusCustomVariables(p) : {}),
   };
 }
 
 /** 一个主题的完整 CSS：浅色写在 data-theme="light"（以及还没标主题时），深色写在 data-theme="dark"。 */
 function codexPlusColorThemeCss(theme) {
   const rule = (selector, mode) => {
+    if (!theme[mode]) return "";
     const body = Object.entries(codexPlusColorThemeVariables(theme, mode))
       .map(([name, value]) => `${name}:${value};`)
       .join("");
@@ -242,7 +299,54 @@ function codexPlusColorThemeCss(theme) {
     rule(':root[data-theme="dark"]', "dark"),
     rule(':root [data-theme="light"]', "light"),
     rule(':root [data-theme="dark"]', "dark"),
-  ].join("\n");
+  ].filter(Boolean).join("\n");
+}
+
+// 只在主题有图片时使用。黑白两端覆盖了任意 sRGB 像素与纯色遮罩混合后的亮度范围。
+// 正文与主按钮保留设计色，较浅的辅助文字和链接仅在阅读区加强对比度。
+function codexPlusPhotoSurface(p, mode) {
+  const extreme = mode === "dark" ? "#FFFFFF" : "#000000";
+  let percent = mode === "dark" ? 26 : 30;
+  while (percent > 0) {
+    const worst = codexPlusMixHex(p.bg, extreme, percent / 100);
+    if (codexPlusContrast(p.fg, worst) >= 4.6 && codexPlusContrast(p.accent, worst) >= 3.1) break;
+    percent--;
+  }
+  const surfaces = [p.bg, p.card, p.sidebar, p.popover, p.code,
+    ...["#000000", "#FFFFFF"].map((c) => codexPlusMixHex(p.bg, c, percent / 100))];
+  const adjust = (color) => codexPlusEnsureContrast(color, surfaces, 4.55, mode);
+  return {
+    percent,
+    muted: adjust(p.muted),
+    link: adjust(p.accentText),
+    added: adjust(p.added),
+    removed: adjust(p.removed),
+    skill: adjust(p.skill),
+  };
+}
+
+// 只在当前主题对应的工作区绘制一次静态背景。浮层、输入框、代码块和侧栏保留自己的实色。
+function codexPlusPhotoCss(key, p, mode, url) {
+  const colors = codexPlusPhotoSurface(p, mode);
+  const root = ':root[data-codex-plus-theme="' + key + '"]';
+  const surface = root + ' :is([data-app-shell-main-surface],main.main-surface:not([data-app-shell-main-surface] *))';
+  const { r, g, b } = codexPlusHexToRgb(p.bg);
+  const veil = "rgba(" + [r, g, b, 1 - colors.percent / 100].join(",") + ")";
+  const vars = codexPlusColorThemeVariables({ [mode]: { ...p, muted: colors.muted, accentText: colors.link,
+    added: colors.added, removed: colors.removed, skill: colors.skill } }, mode);
+  const original = codexPlusColorThemeVariables({ [mode]: p }, mode);
+  const text = Object.entries(vars).filter(([k, v]) => original[k] !== v)
+    .map(([k, v]) => k + ":" + v + ";").join("");
+  return surface + "{background:" + "linear-gradient(" + veil + "," + veil + "),url(" +
+    JSON.stringify(url) + ") center 42% / cover no-repeat " + p.bg + " !important;" +
+    "--chat-background-color:transparent;--color-token-main-surface-primary:transparent;" +
+    "--app-shell-panel-background:transparent;--color-surface:transparent;" +
+    "--color-background-surface:transparent;--app-color-background-surface:transparent;" + text + "}\n" +
+    surface + " [data-new-tab-scroll-root]{background-color:transparent!important;}\n" +
+    surface + " :is(.composer-surface-chrome,[role=dialog],[role=menu],[role=listbox]){--color-surface:" +
+    p.card + ";--app-color-background-surface:" + p.card + ";--color-background-surface:" + p.card + ";}\n" +
+    surface + " .composer-surface-chrome{background-color:" + p.card + "!important;}\n" +
+    surface + " pre{background-color:" + p.code + ";}";
 }
 
 // 壁纸主题：表面色随显影度变化，真实值由 main.js 取色后写到 --ct-wp-<模式>-<角色> 上。

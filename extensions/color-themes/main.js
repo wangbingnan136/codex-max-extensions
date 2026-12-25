@@ -62,6 +62,78 @@ codexPlus.extension((ctx) => {
     css: codexPlusWallpaperThemeCss(),
   });
 
+  // Skill 写入的是本扩展的配置。启动用现成快照，打开画廊时才向宿主读一次最新值。
+  const custom = new Map();
+  const photos = new Map();
+  const saving = new Set();
+  let photoStyle = null;
+  let revision = 0;
+  let previous = null;
+  try { previous = ctx.storage?.get("previousTheme", null); } catch {}
+  function canUndo() {
+    const key = previous?.id;
+    if (key === undefined || key === state.current) return false;
+    if (key === null) return true;
+    if (key === WALLPAPER_THEME) return !!state.record?.dataUrl;
+    return custom.has(key) || Object.keys(codexPlusColorThemes).some((k) => themeId(k) === key) ||
+      !!ctx.themes?.list?.().some((t) => t.id === key);
+  }
+
+  function syncCustomThemes(entries) {
+    if (!Array.isArray(entries)) return;
+    const keep = new Set();
+    let changed = false;
+    for (const raw of entries) {
+      const theme = codexPlusReadCustomTheme(raw);
+      if (!theme) continue;
+      const key = themeId("user-" + theme.id);
+      if (keep.has(key)) continue;
+      keep.add(key);
+      const old = custom.get(key);
+      if (old?.raw === raw) continue;
+      old?.dispose?.();
+      const dispose = ctx.registerTheme({ id: key, name: theme.name, css: codexPlusColorThemeCss(theme) });
+      custom.set(key, { theme, raw, dispose });
+      changed = true;
+    }
+    for (const [key, item] of custom) {
+      if (keep.has(key)) continue;
+      item.dispose?.();
+      custom.delete(key);
+      changed = true;
+    }
+    if (changed && typeof document !== "undefined") {
+      releasePhotos();
+      if (state.container) draw();
+      if (state.current?.startsWith(themeId("user-"))) {
+        loadPhoto(state.current);
+        applyPhoto();
+      }
+    }
+  }
+
+  async function refreshCustomThemes(manual = false) {
+    if (!ctx.call) return;
+    const request = ++revision;
+    try {
+      const inventory = await ctx.call("/user-scripts/list", {});
+      if (ctx.disposed || request !== revision) return;
+      const pkg = inventory?.scripts?.find((s) => s.key === (ctx.scriptKey || "installed:color-themes"))?.package;
+      if (!Array.isArray(pkg?.config?.customThemes)) throw new Error("无法读取主题包");
+      syncCustomThemes(pkg.config.customThemes);
+      if (manual) ctx.toast("已刷新，现有 " + custom.size + " 套自定义主题", { type: "success" });
+    } catch {
+      if (manual && !ctx.disposed && request === revision) ctx.toast("刷新失败，已保留现有卡片", { type: "warn" });
+    }
+  }
+
+  syncCustomThemes(ctx.config?.customThemes);
+  ctx.onConfigUpdate?.((next) => {
+    revision++;
+    syncCustomThemes(next.customThemes);
+    return true;
+  });
+
   // ---------------------------------------------------------------- 设置页分区
   // 注册项 id 用 appearance：sectionKey 跟着变成 appearance，沿用 Codex 原生「外观」分区的图标。
   ctx.registerSettingsSection({
@@ -127,6 +199,7 @@ codexPlus.extension((ctx) => {
       const body = Object.entries(variables).map(([role, value]) => `--ct-wp-${mode}-${role}:${value};`).join("");
       lines.push(`:root{${body}}`);
     }
+    lines.push(`:root{--ctg-settings-solid:${palettes[currentMode()].bg};}`);
     varsStyle().textContent = lines.join("\n");
   }
 
@@ -224,6 +297,9 @@ codexPlus.extension((ctx) => {
   }
 
   function refreshWallpaper() {
+    releasePhotos();
+    loadPhoto(state.current);
+    applyPhoto();
     const active = state.current === WALLPAPER_THEME && state.record && state.record.dataUrl;
     if (!active) {
       removeLayer();
@@ -267,11 +343,11 @@ codexPlus.extension((ctx) => {
     });
   }
 
-  async function readImageRecord() {
+  async function readImageRecord(key = IDB_KEY) {
     const db = await openDb();
     try {
       return await new Promise((resolve, reject) => {
-        const request = db.transaction(IDB_STORE, "readonly").objectStore(IDB_STORE).get(IDB_KEY);
+        const request = db.transaction(IDB_STORE, "readonly").objectStore(IDB_STORE).get(key);
         request.onsuccess = () => resolve(request.result || null);
         request.onerror = () => reject(request.error);
       });
@@ -280,12 +356,12 @@ codexPlus.extension((ctx) => {
     }
   }
 
-  async function writeImageRecord(record) {
+  async function writeImageRecord(record, key = IDB_KEY) {
     const db = await openDb();
     try {
       await new Promise((resolve, reject) => {
         const tx = db.transaction(IDB_STORE, "readwrite");
-        tx.objectStore(IDB_STORE).put(record, IDB_KEY);
+        tx.objectStore(IDB_STORE).put(record, key);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
       });
@@ -294,12 +370,12 @@ codexPlus.extension((ctx) => {
     }
   }
 
-  async function deleteImageRecord() {
+  async function deleteImageRecord(key = IDB_KEY) {
     const db = await openDb();
     try {
       await new Promise((resolve, reject) => {
         const tx = db.transaction(IDB_STORE, "readwrite");
-        tx.objectStore(IDB_STORE).delete(IDB_KEY);
+        tx.objectStore(IDB_STORE).delete(key);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error || new Error("壁纸删除事务已中止"));
@@ -326,6 +402,84 @@ codexPlus.extension((ctx) => {
         });
     }
     return loadPromise;
+  }
+
+  // 每张自定义卡片单独存原始图片，和「我的壁纸」的 image 记录互不覆盖。
+  // 只给当前主题及已打开的画廊保留本地对象 URL，不把大图塞进配置或发给后台。
+  function clearPhoto(key) {
+    const record = photos.get(key);
+    if (record?.url) URL.revokeObjectURL(record.url);
+    photos.delete(key);
+  }
+
+  function releasePhotos(all = false) {
+    for (const key of photos.keys()) {
+      if (all || !custom.has(key) || (!state.container && key !== state.current)) clearPhoto(key);
+    }
+  }
+
+  function applyPhoto() {
+    const entry = custom.get(state.current);
+    const url = photos.get(state.current)?.url;
+    const mode = currentMode();
+    const p = entry?.theme[mode];
+    if (!url || !p) {
+      if (photoStyle) { photoStyle.remove(); photoStyle = null; }
+      return;
+    }
+    if (!photoStyle) {
+      photoStyle = document.createElement("style");
+      photoStyle.setAttribute("data-codex-plus-ext", "color-themes");
+      photoStyle.setAttribute("data-ctg-active-photo", "");
+      (document.head || document.documentElement).appendChild(photoStyle);
+    }
+    const css = codexPlusPhotoCss(state.current, p, mode, url);
+    if (photoStyle.textContent !== css) photoStyle.textContent = css;
+  }
+
+  function loadPhoto(key) {
+    if (!custom.has(key) || photos.has(key)) return;
+    const pending = {};
+    photos.set(key, pending);
+    readImageRecord("theme:" + key).then((blob) => {
+      if (ctx.disposed || photos.get(key) !== pending || !(blob instanceof Blob)) return;
+      pending.url = URL.createObjectURL(blob);
+      if (state.current === key) applyPhoto();
+      if (state.container) draw();
+    }).catch(() => { if (photos.get(key) === pending) photos.delete(key); });
+  }
+
+  async function bindPhoto(key, file) {
+    const entry = custom.get(key);
+    if (!entry || saving.has(key)) return;
+    saving.add(key);
+    let url;
+    try {
+      if (file) {
+        if (!/^image\/(png|jpeg|webp)$/.test(file.type)) throw new Error("请选择 PNG、JPG 或 WebP");
+        // File 可能指向临时剪贴板路径。保存字节副本，确保清理临时文件后仍能显示。
+        const blob = new Blob([await file.arrayBuffer()], { type: file.type });
+        url = URL.createObjectURL(blob);
+        await loadImageElement(url);
+        await writeImageRecord(blob, "theme:" + key);
+      } else {
+        await deleteImageRecord("theme:" + key);
+      }
+      if (ctx.disposed || !custom.has(key)) return;
+      clearPhoto(key);
+      photos.set(key, { url });
+      url = null;
+      if (state.current === key) applyPhoto();
+      releasePhotos();
+      draw();
+      ctx.toast(entry.theme.name + (file ? "已绑定背景图" : "已移除背景图"), { type: "success" });
+    } catch (error) {
+      ctx.toast("背景图保存失败，请重试", { type: "error" });
+      ctx.fail(error);
+    } finally {
+      if (url) URL.revokeObjectURL(url);
+      saving.delete(key);
+    }
   }
 
   // ---------------------------------------------------------------- 图片处理
@@ -429,6 +583,10 @@ codexPlus.extension((ctx) => {
       openPicker();
       return;
     }
+    if ((key || null) !== state.current) {
+      previous = { id: state.current };
+      try { ctx.storage?.set("previousTheme", previous); } catch {}
+    }
     state.current = key || null;
     refreshWallpaper();
     if (ctx.themes) ctx.themes.apply(key || null);
@@ -440,6 +598,8 @@ codexPlus.extension((ctx) => {
     const container = state.container;
     if (!container || !container.isConnected) return;
     const selected = state.current || "";
+    const undo = container.querySelector("[data-ctg-undo]");
+    if (undo) undo.disabled = !canUndo();
     container.querySelectorAll("[data-ctg-key]").forEach((card) => {
       const active = (card.getAttribute("data-ctg-key") || "") === selected;
       card.classList.toggle("is-active", active);
@@ -481,6 +641,7 @@ codexPlus.extension((ctx) => {
 
   function previewHtml(palette, options = {}) {
     return `<span class="ctg-preview${options.wallpaper ? " is-wallpaper" : ""}" style="--pv-bg:${palette.bg};--pv-sidebar:${palette.sidebar};--pv-card:${palette.card};--pv-fg:${palette.fg};--pv-muted:${palette.muted};--pv-border:${palette.border};--pv-accent:${palette.accent}">
+      ${options.scene ? '<img class="ctg-scene" loading="lazy" decoding="async" src="' + options.scene + '" alt="">' : ""}
       ${options.photo ? '<span class="ctg-preview-photo" data-ctg-photo></span>' : ""}
       ${options.hd ? '<span class="ctg-hd">HD</span>' : ""}
       <span class="ctg-window">
@@ -494,11 +655,21 @@ codexPlus.extension((ctx) => {
   }
 
   function cardHtml(card, selected) {
-    return `<button type="button" class="ctg-card${selected ? " is-active" : ""}" data-ctg-key="${card.key}" aria-pressed="${selected}">
-      ${previewHtml(card.palette, { wallpaper: card.wallpaper, photo: card.photo, hd: card.photo })}
-      <span class="ctg-meta"><span class="ctg-name">${card.name}</span><span class="ctg-dots">${dotsHtml(card.palette)}</span>${selected ? '<span class="ctg-check" aria-hidden="true">✓</span>' : ""}</span>
-      <span class="ctg-desc">${card.description}</span>
+    const escape = (text) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    const button = `<button type="button" class="ctg-card${selected ? " is-active" : ""}" data-ctg-key="${card.key}" aria-pressed="${selected}">
+      ${previewHtml(card.palette, { wallpaper: card.wallpaper, photo: card.photo, hd: card.photo, scene: photos.get(card.key)?.url })}
+      <span class="ctg-meta"><span class="ctg-name">${escape(card.name)}</span><span class="ctg-dots">${dotsHtml(card.palette)}</span>${selected ? '<span class="ctg-check" aria-hidden="true">✓</span>' : ""}</span>
+      <span class="ctg-desc">${escape(card.description)}</span>
     </button>`;
+    if (!custom.has(card.key)) return button;
+    const bound = !!photos.get(card.key)?.url;
+    return `<div class="ctg-personal">${button}
+      <div class="ctg-scene-actions">
+        <button type="button" class="ctg-btn" data-ctg-choose="${card.key}">${bound ? "更换背景图" : "添加背景图"}</button>
+        ${bound ? '<button type="button" class="ctg-btn" data-ctg-unbind="' + card.key + '">移除背景图</button>' : ""}
+        <input type="file" hidden accept="image/png,image/jpeg,image/webp" data-ctg-bind="${card.key}">
+      </div>
+    </div>`;
   }
 
   function draw() {
@@ -511,6 +682,10 @@ codexPlus.extension((ctx) => {
 
     const cards = [
       { key: "", name: "原生跟随", description: "恢复与 Codex 一致的默认外观", palette: NATIVE_PREVIEW[mode] },
+      ...Array.from(custom, ([key, { theme }]) => ({
+        key, name: theme.name, palette: theme[mode] || theme.light || theme.dark,
+        description: (theme.light && theme.dark ? "" : theme.light ? "仅浅色 · " : "仅深色 · ") + theme.description,
+      })).reverse(),
       ...Object.entries(codexPlusColorThemes).map(([key, theme]) => ({
         key: themeId(key),
         name: theme.name,
@@ -539,7 +714,13 @@ codexPlus.extension((ctx) => {
     ).join("");
 
     container.innerHTML = `<div class="ctg">
-      <p class="ctg-intro">4 套精选浅深主题，外加一张你自己的壁纸。浅深仍跟随 Codex 的外观设置。</p>
+      <div class="ctg-toolbar">
+        <p class="ctg-intro">${custom.size ? "自定义主题 " + custom.size + " 套 · " : ""}深浅模式跟随 Codex</p>
+        <div class="ctg-actions">
+          <button type="button" class="ctg-btn" data-ctg-refresh>刷新主题</button>
+          <button type="button" class="ctg-btn" data-ctg-undo ${canUndo() ? "" : "disabled"}>恢复上次</button>
+        </div>
+      </div>
       <div class="ctg-grid" role="radiogroup" aria-label="配色主题">${cards}</div>
       <div class="ctg-custom">
         <div class="ctg-custom-head">
@@ -576,6 +757,7 @@ codexPlus.extension((ctx) => {
     </div>`;
 
     syncPreviewCard();
+    for (const input of container.querySelectorAll("[data-ctg-bind]")) loadPhoto(input.dataset.ctgBind);
   }
 
   /** 让设置页里的「我的壁纸」预览卡实时反映显影度、柔焦度与铺放方式，免得被设置页挡住主界面时只能盲调。 */
@@ -611,6 +793,7 @@ codexPlus.extension((ctx) => {
     ensureStyle();
     state.container = container;
     draw();
+    void refreshCustomThemes();
     if (!container.__ctgBound) {
       container.__ctgBound = true;
       container.addEventListener("click", onClick);
@@ -625,7 +808,14 @@ codexPlus.extension((ctx) => {
       });
     }
     return () => {
-      if (state.container === container) state.container = null;
+      if (state.container === container) {
+        state.container = null;
+        releasePhotos();
+      }
+      container.removeEventListener("click", onClick);
+      container.removeEventListener("input", onInput);
+      container.removeEventListener("change", onChange);
+      container.__ctgBound = false;
     };
   }
 
@@ -633,6 +823,15 @@ codexPlus.extension((ctx) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
     const container = state.container;
+    const choose = target.closest("[data-ctg-choose]")?.dataset.ctgChoose;
+    if (choose && custom.has(choose)) return container.querySelector('[data-ctg-bind="' + choose + '"]')?.click();
+    const remove = target.closest("[data-ctg-unbind]")?.dataset.ctgUnbind;
+    if (remove && custom.has(remove)) return void bindPhoto(remove, null);
+    if (target.closest("[data-ctg-refresh]")) return void refreshCustomThemes(true);
+    if (target.closest("[data-ctg-undo]")) {
+      if (canUndo()) selectTheme(previous.id);
+      return;
+    }
     const card = target.closest("[data-ctg-key]");
     if (card && container && container.contains(card)) {
       const key = card.getAttribute("data-ctg-key") || "";
@@ -641,6 +840,8 @@ codexPlus.extension((ctx) => {
         return;
       }
       selectTheme(key);
+      const entry = custom.get(key);
+      if (entry && !entry.theme[currentMode()]) ctx.toast("该主题仅在另一种深浅模式下生效，当前沿用原生配色", { type: "info" });
       return;
     }
     if (target.closest("[data-ctg-upload]")) {
@@ -687,6 +888,12 @@ codexPlus.extension((ctx) => {
   function onChange(event) {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
+    const binding = target.closest("[data-ctg-bind]");
+    if (binding?.files?.[0]) {
+      void bindPhoto(binding.dataset.ctgBind, binding.files[0]);
+      binding.value = "";
+      return;
+    }
     const input = target.closest("[data-ctg-file]");
     if (input && input.files && input.files[0]) {
       processFile(input.files[0]);
@@ -699,6 +906,9 @@ codexPlus.extension((ctx) => {
     const style = ensureStyle();
     varsStyle();
     return () => {
+      releasePhotos(true);
+      photoStyle?.remove();
+      photoStyle = null;
       removeLayer();
       clearVars();
       style.remove();
@@ -742,7 +952,7 @@ codexPlus.extension((ctx) => {
     }, { phase: "light" });
   }
 
-  ensureRecordLoaded().then((record) => {
+  if (state.current === WALLPAPER_THEME) ensureRecordLoaded().then((record) => {
     // 选着壁纸主题但图片已经不在了（例如用户清了站点数据）：回到原生跟随。
     if (!record && state.current === WALLPAPER_THEME) {
       state.current = null;
@@ -755,12 +965,20 @@ codexPlus.extension((ctx) => {
   function galleryCss() {
     return `
 .ctg{display:flex;flex-direction:column;gap:16px;color:var(--codex-plus-text);}
+.ctg-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;}
 .ctg-intro{margin:0 2px;font-size:13px;line-height:18px;color:var(--codex-plus-text-secondary);}
+.ctg-personal{display:flex;flex-direction:column;gap:8px;min-width:0;}
+.ctg-personal .ctg-card{flex:1;}
+.ctg-scene-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.ctg-scene-actions .ctg-btn{padding:3px 10px;}
+.ctg-scene{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 42%;}
+.ctg-scene+.ctg-window{background:color-mix(in srgb,var(--pv-bg) 36%,transparent);}
+.ctg-scene+.ctg-window :is(.ctg-side,.ctg-winbar){background:color-mix(in srgb,var(--pv-sidebar) 70%,transparent);}
 .ctg-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;}
 .ctg-card{display:flex;flex-direction:column;gap:8px;padding:0;border:1px solid var(--codex-plus-settings-card-border);border-radius:var(--codex-plus-card-radius);background:var(--codex-plus-settings-card-bg);color:inherit;font:inherit;text-align:left;cursor:pointer;overflow:hidden;transition:border-color .15s,box-shadow .15s;}
 .ctg-card:hover{border-color:var(--codex-plus-focus);}
-.ctg-card.is-active{border-color:var(--codex-plus-focus);box-shadow:0 0 0 1px var(--codex-plus-focus);}
-.ctg-preview{position:relative;display:block;height:118px;padding:12px;box-sizing:border-box;background:var(--pv-bg);overflow:hidden;}
+.ctg-grid button.ctg-card.is-active{background:var(--codex-plus-settings-card-bg);color:var(--codex-plus-text);border-color:var(--codex-plus-focus);box-shadow:0 0 0 1px var(--codex-plus-focus);}
+.ctg-preview{align-self:stretch;position:relative;display:block;height:118px;padding:12px;box-sizing:border-box;background:var(--pv-bg);overflow:hidden;}
 .ctg-preview-photo{position:absolute;inset:0;background-size:cover;background-position:center;background-repeat:no-repeat;filter:saturate(1.05);}
 .ctg-preview.is-wallpaper .ctg-window{background:color-mix(in srgb,var(--pv-bg) var(--pv-win-mix,52%),transparent);}
 .ctg-window{position:relative;display:flex;flex-direction:column;height:100%;border-radius:8px;overflow:hidden;background:color-mix(in srgb,var(--pv-bg) 82%,transparent);box-shadow:0 1px 0 rgba(0,0,0,.12);}
@@ -780,12 +998,12 @@ codexPlus.extension((ctx) => {
 .ctg-composer{display:flex;align-items:center;margin-top:auto;height:16px;padding:0 6px;border:1px solid var(--pv-border);border-radius:6px;background:var(--pv-card);}
 .ctg-composer i{width:40%;height:3px;border-radius:2px;background:var(--pv-muted);opacity:.45;}
 .ctg-hd{position:absolute;top:8px;right:8px;z-index:1;padding:1px 6px;border-radius:6px;background:rgba(0,0,0,.5);color:#fff;font-size:10px;line-height:16px;letter-spacing:.04em;}
-.ctg-meta{display:flex;align-items:center;gap:8px;padding:0 12px;}
+.ctg-meta{align-self:stretch;display:flex;align-items:center;gap:8px;padding:0 12px;}
 .ctg-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:600;}
 .ctg-dots{display:inline-flex;gap:3px;flex:none;}
 .ctg-dots i{width:8px;height:8px;border-radius:50%;box-shadow:inset 0 0 0 1px rgba(127,127,127,.35);}
 .ctg-check{display:inline-flex;align-items:center;justify-content:center;flex:none;width:16px;height:16px;border-radius:50%;background:var(--codex-plus-focus);color:#fff;font-size:11px;line-height:1;}
-.ctg-desc{display:block;padding:0 12px 12px;font-size:12px;line-height:16px;color:var(--codex-plus-text-secondary);}
+.ctg-desc{overflow-wrap:anywhere;display:block;padding:0 12px 12px;font-size:12px;line-height:16px;color:var(--codex-plus-text-secondary);}
 .ctg-custom{display:flex;flex-direction:column;gap:14px;padding:16px;border:1px solid var(--codex-plus-settings-card-border);border-radius:var(--codex-plus-card-radius);background:var(--codex-plus-settings-card-bg);}
 .ctg-custom-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;}
 .ctg-custom-title{font-size:13px;font-weight:600;}
@@ -807,6 +1025,8 @@ codexPlus.extension((ctx) => {
 .ctg-field input[type=range]{flex:1;min-width:120px;accent-color:var(--codex-plus-focus);}
 .ctg-field input[type=range][disabled]{opacity:.5;cursor:not-allowed;}
 .ctg-value{width:44px;flex:none;text-align:right;font-size:12px;color:var(--codex-plus-text-secondary);font-variant-numeric:tabular-nums;}
+/* 旧版宿主会把壁纸的半透明表面直接传给设置页，确保不会透出底层对话。 */
+:root[data-codex-plus-theme="color-theme-wallpaper"] .codex-plus-page-layout{background-color:var(--ctg-settings-solid,Canvas)!important;}
 .ctg-wallpaper{position:fixed;inset:0;z-index:-1;pointer-events:none;overflow:hidden;}
 .ctg-wallpaper>img{position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:cover;object-position:center 50%;}
 .ctg-wallpaper>.ctg-wallpaper-ambient{display:none;opacity:.88;}

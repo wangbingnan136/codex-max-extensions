@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex 配色主题"
+  short_description: "为 codex-max 定制主题，发图时默认用原图做背景并适配整套配色"
+  default_prompt: "用 $codex-theme 设计一套能在 codex-max 里点选的主题。有图时用原图做背景，按图适配文字、按钮和代码区。"
