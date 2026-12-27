@@ -249,7 +249,9 @@ function applyPackage(
   )(codexPlus, environment.document, environment.window, environment.DateStub);
   const api = environment.window.__codexPlusCapacityAutoRetry;
   assert.ok(api, "真实包应当登记调试入口");
-  return { api, toasts, dispose: runCleanup, setMaster(enabled: boolean) {
+  return { api, toasts, dispose: runCleanup,
+    select(id: string) { ctx.currentSessionId = () => id; },
+    setMaster(enabled: boolean) {
     ctx.enhancementsEnabled = enabled;
     listeners.get("settings/changed")?.();
   } };
@@ -298,7 +300,7 @@ function baseConfig(overrides: Config = {}): Config {
 
 test("清单与默认配置符合独立包契约", () => {
   assert.equal(manifest.id, "capacity-auto-retry");
-  assert.equal(manifest.version, "1.0.1");
+  assert.equal(manifest.version, "1.0.2");
   assert.deepEqual(manifest.renderer, ["main.js"]);
   assert.equal(manifest.config.intervalSeconds.default, 0);
   assert.equal(manifest.config.intervalSeconds.min, 0);
@@ -486,4 +488,53 @@ test("总开关关闭后停止重试，重新启用只创建一个计时器", ()
   assert.equal(h.activeTimerCount(), 1);
   h.dispose();
   assert.equal(h.activeTimerCount(), 0);
+});
+
+test("切换会话时重试间隔和上限独立，切回不会重置已用次数", () => {
+  const h = createHarness(baseConfig({ maxAttempts: 1 }));
+  const a = addCapacityBanner(h);
+  const b = addCapacityBanner(h, { sessionId: "second" });
+  h.api.tick();
+  h.advance(1200);
+  assert.equal(h.api.state.exhausted, true);
+  h.select("second");
+  h.api.tick();
+  assert.equal(b.button.clickCount, 1);
+  h.select("local:session-current");
+  h.api.tick();
+  h.advance(5000);
+  assert.equal(a.button.clickCount, 1);
+  assert.equal(h.api.state.exhausted, true);
+});
+
+test("暂停只作用于本会话，在其他会话等待后返回仍然暂停", () => {
+  const h = createHarness(baseConfig());
+  const a = addCapacityBanner(h);
+  h.api.tick();
+  const chip = h.document.getElementById("codex-plus-capacity-auto-retry")!;
+  chip.querySelector("[data-codex-plus-capacity-retry-stop]")!.click();
+  h.select("empty");
+  h.api.tick();
+  assert.equal(chip.style.display, "none");
+  h.advance(10000);
+  h.select("session-current");
+  h.api.tick();
+  assert.equal(a.button.clickCount, 1);
+  assert.equal(h.api.state.userPaused, true);
+  chip.querySelector("[data-codex-plus-capacity-retry-resume]")!.click();
+  assert.equal(a.button.clickCount, 2);
+});
+
+test("切换会话瞬间点击旧浮标不能触发新对话重试或清空旧对话上限", () => {
+  const h = createHarness(baseConfig({ maxAttempts: 1 }));
+  const a = addCapacityBanner(h);
+  const b = addCapacityBanner(h, { sessionId: "second" });
+  h.api.tick();
+  h.advance(1500);
+  h.select("second");
+  h.document.querySelector("[data-codex-plus-capacity-retry-resume]")!.click();
+  assert.equal(b.button.clickCount, 0);
+  h.select("session-current");
+  h.api.tick();
+  assert.equal(a.button.clickCount, 1);
 });

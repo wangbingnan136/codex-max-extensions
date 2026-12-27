@@ -2,7 +2,7 @@
   "id": "markdown-export",
   "name": "Markdown 导出",
   "description": "在侧栏及归档会话的操作菜单内导出 Markdown。文件保存位置由你选择。",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "engines": {
     "codexpp": 1
   },

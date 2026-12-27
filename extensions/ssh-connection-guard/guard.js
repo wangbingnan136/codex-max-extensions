@@ -49,10 +49,19 @@
       queued.delete(id);
       failures.delete(id);
       const attempt = attempts.get(id);
-      if (attempt) { attempt.armed = false; attempt.state = null; attempt.revision += 1; }
+      if (attempt) {
+        attempt.armed = false;
+        attempt.state = null;
+        attempt.revision += 1;
+        attempt.lastReset = attempt.revision;
+      }
     };
     const pause = async (id, attempt, limit) => {
-      if (attempt.stopping) return;
+      // 核对期间可能又完成了一次失败。只保留最新一轮，避免并发暂停或漏掉暂停。
+      if (attempt.stopping) {
+        attempt.pendingRevision = attempt.revision;
+        return;
+      }
       attempt.stopping = true;
       const revision = attempt.revision;
       const current = () => !disposed && hosts.get(id)?.autoConnect === true
@@ -66,7 +75,10 @@
         const result = await setAutoConnect({ hostId: id, autoConnect: false });
         const saved = result?.remoteConnections?.find((host) => host.hostId === id);
         if (saved?.autoConnect !== false) throw Error("SSH 自动连接关闭结果未确认");
-        if (!disposed && hosts.has(id) && (attempt.revision === revision || hosts.get(id).autoConnect === false)) {
+        // 写入期间新增的失败已被这次暂停覆盖，除非中间成功连接过或手动重开。
+        const covered = attempt.lastReset <= revision && attempt.pendingRevision === attempt.revision;
+        if (!disposed && attempts.get(id) === attempt &&
+            (attempt.revision === revision || covered || hosts.get(id).autoConnect === false)) {
           const host = hosts.get(id);
           hosts.set(id, { ...host, autoConnect: false });
           reset(id);
@@ -75,7 +87,15 @@
         }
       } catch (error) {
         if (!disposed) onError(error);
-      } finally { attempt.stopping = false; }
+      } finally {
+        attempt.stopping = false;
+        const pending = attempt.pendingRevision;
+        attempt.pendingRevision = null;
+        if (!disposed && pending === attempt.revision && attempts.get(id) === attempt
+            && hosts.get(id)?.autoConnect === true && (failures.get(id) || 0) >= threshold()) {
+          void pause(id, attempt, threshold());
+        }
+      }
     };
     return {
       catalog(snapshot) {
@@ -115,7 +135,7 @@
         if (hosts.get(id)?.autoConnect !== true) { notify(); return; }
         let attempt = attempts.get(id);
         if (!attempt) {
-          attempt = { state: null, armed: false, revision: 0, stopping: false };
+          attempt = { state: null, armed: false, revision: 0, lastReset: 0, stopping: false, pendingRevision: null };
           attempts.set(id, attempt);
         }
         const previous = attempt.state;

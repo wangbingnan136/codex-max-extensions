@@ -568,3 +568,50 @@ test("start_opens_a_new_thread_link_and_the_board_reports_linked_runs", async (t
   assert.equal(board.runs[0].taskId, 1);
   assert.equal(board.runs[0].state, "running");
 });
+
+test("自动进度不覆盖读取列表后用户手动完成的任务", (t: any) => {
+  const dir = workspace(t);
+  const task = createTask(dir, newTask("等待"));
+  const snapshot = listTasks(dir);
+  updateTask(dir, task.id, {status:"done"});
+  assert.equal(applyAutoStatus(dir, snapshot, [run(task.id, "running", task.statusAt + 1, null)]), 0);
+  assert.equal(readTask(dir, task.id).status, "done");
+});
+
+test("编号索引不可读、损坏或超出安全整数时拒绝创建，保留原索引和任务", (t: any) => {
+  for (const raw of ["{", '{"next":9007199254740992}', '{"next":-1}', null]) {
+    const dir = workspace(t);
+    const index = path.join(dir, ".tasks.json");
+    if (raw === null) fs.mkdirSync(index);
+    else fs.writeFileSync(index, raw);
+    assert.throws(() => createTask(dir, newTask("新任务")), /编号/);
+    assert.deepEqual(fs.readdirSync(dir), [".tasks.json"]);
+    if (raw !== null) assert.equal(fs.readFileSync(index, "utf8"), raw);
+  }
+});
+
+test("丢失编号索引时从已有最大任务编号之后继续，更新不覆盖同名临时文件", (t: any) => {
+  const dir = workspace(t);
+  fs.writeFileSync(path.join(dir,"8.md"),"以前的任务");
+  const tmp = path.join(dir,"8.md.tmp");
+  fs.writeFileSync(tmp,"手工备份");
+  const task = createTask(dir,newTask("新任务"));
+  assert.equal(task.id,9);
+  updateTask(dir,8,{title:"更名"});
+  assert.equal(fs.readFileSync(tmp,"utf8"),"手工备份");
+});
+
+test("任务编号写入失败时保留旧索引，不生成意外任务或临时文件", (t: any) => {
+  const dir = workspace(t);
+  createTask(dir, newTask("原任务"));
+  const index = path.join(dir, ".tasks.json");
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (src: string, dst: string) => {
+    if (dst === index) throw new Error("磁盘已满");
+    rename(src, dst);
+  });
+  assert.throws(() => createTask(dir, newTask("写入失败")), /更新任务编号失败/);
+  assert.equal(fs.readFileSync(index, "utf8"), '{"next":2}');
+  assert.deepEqual(fs.readdirSync(dir).sort(), [".tasks.json", "1.md"]);
+  assert.equal(readTask(dir, 1).title, "原任务");
+});
