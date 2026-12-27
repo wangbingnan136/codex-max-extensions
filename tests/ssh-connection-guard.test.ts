@@ -396,3 +396,74 @@ test("排队恢复在热重载后补回未拨号的主机，并跳过排队期�
     await flush();
   }
 });
+
+test("核对失败次数期间又连续失败，合并到最新一次核对并只暂停一次", async () => {
+  let release!: (state: unknown) => void;
+  let checks = 0;
+  const h = harness({ getState: async () => {
+    if (++checks === 1) return new Promise(resolve => { release = resolve; });
+    return { state: "error" };
+  }});
+  h.fail(); h.fail(); h.fail();
+  h.fail(); h.fail();
+  assert.equal(checks, 1);
+  release({ state: "disconnected" });
+  await flush();
+  assert.equal(checks, 2);
+  assert.deepEqual(h.paused, [A]);
+  assert.equal(h.writes.length, 1);
+});
+
+test("排队核对的 SSH 失败在恢复连接或卸载后失效", async () => {
+  for (const action of ["connected", "dispose", "manual", "connecting"]) {
+    let release!: (state: unknown) => void;
+    let checks = 0;
+    const h = harness({ getState: () => {
+      checks++;
+      return new Promise(resolve => { release = resolve; });
+    }});
+    h.fail(); h.fail(); h.fail(); h.fail();
+    if (action === "dispose") h.guard.dispose();
+    else if (action === "manual") h.guard.catalog({ ssh: [host(A, false)] });
+    else h.state(A, action);
+    release({ state: "error" });
+    await flush();
+    assert.equal(checks, 1, action);
+    assert.deepEqual(h.writes, [], action);
+  }
+});
+
+test("暂停请求发出后再次失败，收到成功回执不重复写入", async () => {
+  let release!: (value: unknown) => void;
+  let writes = 0;
+  const h = harness({ setAutoConnect: async () => {
+    writes++;
+    return new Promise(resolve => { release = resolve; });
+  }});
+  h.fail(); h.fail(); h.fail();
+  await flush();
+  h.fail();
+  release({ remoteConnections: [host(A, false)] });
+  await flush();
+  assert.equal(writes, 1);
+  assert.deepEqual(h.paused, [A]);
+  assert.equal(h.failures.has(A), false);
+});
+
+test("重新开启后又达到失败上限，旧暂停回执不能代替新的暂停请求", async () => {
+  let release!: (value: unknown) => void;
+  let writes = 0;
+  const h = harness({ setAutoConnect: async () => {
+    if (++writes === 1) return new Promise(resolve => { release = resolve; });
+    return { remoteConnections: [host(A, false)] };
+  }});
+  h.fail(); h.fail(); h.fail();
+  await flush();
+  h.guard.catalog({ ssh:[host(A, false)] });
+  h.guard.catalog({ ssh:[host(A)] });
+  h.fail(); h.fail(); h.fail();
+  release({ remoteConnections:[host(A, false)] });
+  await flush();
+  assert.equal(writes, 2);
+  assert.deepEqual(h.paused, [A]);
+});

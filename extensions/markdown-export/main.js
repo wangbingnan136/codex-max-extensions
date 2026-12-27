@@ -1,6 +1,7 @@
 codexPlus.extension((ctx) => {
   const downloads = new Map();
   let unregister;
+  let generation = 0;
   function downloadMarkdownFallback(filename, markdown) {
     if (!filename || typeof markdown !== "string") {
       throw new Error("导出结果不完整");
@@ -19,7 +20,7 @@ codexPlus.extension((ctx) => {
     }
   }
 
-  async function saveMarkdown(filename, markdown) {
+  async function saveMarkdown(filename, markdown, active) {
     if (!filename || typeof markdown !== "string") {
       throw new Error("导出结果不完整");
     }
@@ -35,10 +36,21 @@ codexPlus.extension((ctx) => {
           accept: { "text/markdown": [".md", ".markdown"] },
         }],
       });
+      if (!active()) return;
       const writable = await handle.createWritable();
-      await writable.write(markdown);
-      await writable.close();
-      return { status: "saved" };
+      let committed = false;
+      try {
+        if (!active()) return;
+        await writable.write(markdown);
+        if (!active()) return;
+        await writable.close();
+        committed = true;
+        return { status: "saved" };
+      } finally {
+        if (!committed) {
+          try { await writable.abort(); } catch {} // 写入失败时流可能已关闭。
+        }
+      }
     } catch (error) {
       if (error?.name === "AbortError") {
         return { status: "cancelled", message: "导出已取消" };
@@ -48,22 +60,26 @@ codexPlus.extension((ctx) => {
   }
 
   async function onActivate({ resolve }) {
+    const started = generation;
+    const active = () => !ctx.disposed && ctx.enhancementsEnabled !== false && generation === started;
+    if (!active()) return;
     try {
       const ref = await resolve();
-      if (ctx.disposed) return;
+      if (!active()) return;
       if (!ref?.session_id) return ctx.toast("导出失败，未找到会话 ID", { type: "warn" });
       const result = await ctx.call("/export-markdown", ref);
-      if (ctx.disposed) return;
+      if (!active()) return;
       if (result.status !== "exported") return ctx.toast(result.message || "导出失败", { type: "warn" });
-      const saved = await saveMarkdown(result.filename, result.markdown);
-      if (!ctx.disposed) ctx.toast(saved.status === "cancelled" ? saved.message : result.message || "导出成功");
+      const saved = await saveMarkdown(result.filename, result.markdown, active);
+      if (active()) ctx.toast(saved.status === "cancelled" ? saved.message : result.message || "导出成功");
     } catch (error) {
-      if (!ctx.disposed) ctx.toast(error?.message || "导出失败", { type: "warn" });
+      if (active()) ctx.toast(error?.message || "导出失败", { type: "warn" });
     }
   }
 
   const sync = () => {
     if (ctx.enhancementsEnabled === false) {
+      generation++;
       unregister?.();
       unregister = null;
     } else if (!unregister) {
@@ -76,6 +92,7 @@ codexPlus.extension((ctx) => {
   ctx.on("settings/loaded", sync);
   ctx.on("settings/changed", sync);
   ctx.effect(() => () => {
+    generation++;
     for (const [url, timer] of downloads) {
       clearTimeout(timer);
       URL.revokeObjectURL(url);

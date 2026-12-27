@@ -91,3 +91,44 @@ test("会话角标通过前缀插槽显示可用字段，切换与卸载不重�
   h.enable(true);h.enable(true);assert.equal(h.registered.size,1);
   h.dispose();assert.equal(h.registered.size,0);
 });
+
+test("选路径、打开文件或写入途中停用导出，旧操作不能在重启后提交文件", async()=>{
+  for (const stage of ["request","picker","open","write"]) {
+    const calls:string[]=[];
+    let h: ReturnType<typeof mount>;
+    const step = (name:string) => {
+      calls.push(name);
+      if(name === stage) { h.enable(false); h.enable(true); }
+    };
+    h=mount("markdown-export",{
+      call(){step("request"); return {status:"exported",filename:"a.md",markdown:"test"};},
+      window:{async showSaveFilePicker(){
+        step("picker");
+        return {async createWritable(){
+          step("open");
+          return { async write(){step("write");},async close(){step("close");},async abort(){step("abort");} };
+        }};
+      }}
+    });
+    await h.action.onActivate({resolve:async()=>({session_id:"abc"})});
+    const steps = ["request","picker","open","write"];
+    const expected = steps.slice(0, steps.indexOf(stage)+1);
+    if (expected.includes("open")) expected.push("abort");
+    assert.deepEqual(calls,expected,stage);
+    assert.deepEqual(h.notices,[]);
+    h.dispose();
+  }
+});
+
+test("Markdown 写入失败会释放写入流，并保留原错误提示", async()=>{
+  let aborted = 0;
+  const h=mount("markdown-export",{
+    call(){return {status:"exported",filename:"a.md",markdown:"hello"};},
+    window:{async showSaveFilePicker(){return {async createWritable(){return {
+      async write(){throw Error("写入失败");},async abort(){aborted++;throw Error("流已关闭");}
+    };}};}}
+  });
+  await h.action.onActivate({resolve:async()=>({session_id:"abc"})});
+  assert.equal(aborted,1);
+  assert.deepEqual(h.notices,["写入失败"]);
+});

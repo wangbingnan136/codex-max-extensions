@@ -12,6 +12,7 @@
 // `[T-12]` 认回任务，运行状态读 rollout 末尾的 `task_started` / `task_complete` / `turn_aborted`。
 
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { execFile, spawn, spawnSync } from "node:child_process";
@@ -61,9 +62,19 @@ function taskPath(dir, id) {
 
 /** 先写临时文件再改名，写到一半断电也不会留下半个文件。 */
 function writeAtomic(file, content) {
-  const tmp = file.replace(/\.md$/, ".md.tmp");
-  fs.writeFileSync(tmp, content);
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  const fd = fs.openSync(tmp, "wx");
+  try {
+    try {
+      fs.writeFileSync(fd, content);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw error;
+  }
 }
 
 function assertTaskFileSize(content) {
@@ -180,10 +191,18 @@ export function parseTask(id, text, fallbackTime) {
 function readNext(dir) {
   try {
     const value = JSON.parse(fs.readFileSync(path.join(dir, INDEX_FILE), "utf8"));
-    const next = value?.next;
-    if (typeof next === "number" && Number.isInteger(next) && next >= 0) return Math.max(next, 1);
-  } catch {}
-  return 1;
+    if (!Number.isSafeInteger(value?.next) || value.next < 1) throw new Error("无效的 next");
+    return value.next;
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw new Error("任务编号索引 .tasks.json 无法读取或已损坏，请先修复索引");
+    // 导入只有 Markdown 的目录时，不能把旧编号的空缺分给新任务。
+    let next = 1;
+    for (const name of fs.readdirSync(dir)) {
+      const id = taskIdFromFile(name);
+      if (id != null) next = Math.max(next, id + 1);
+    }
+    return next;
+  }
 }
 
 function taskIdFromFile(name) {
@@ -191,7 +210,7 @@ function taskIdFromFile(name) {
   const stem = name.slice(0, -3);
   if (!/^[1-9][0-9]*$/.test(stem)) return null;
   const id = Number(stem);
-  return Number.isInteger(id) && id > 0 ? id : null;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
 function modifiedMs(stat) {
@@ -259,7 +278,8 @@ export function createTask(dir, input) {
     throw new Error(`创建任务目录 ${dir} 失败`);
   }
   let id = readNext(dir);
-  while (fs.existsSync(taskPath(dir, id))) id += 1;
+  while (id < Number.MAX_SAFE_INTEGER && fs.existsSync(taskPath(dir, id))) id += 1;
+  if (id >= Number.MAX_SAFE_INTEGER) throw new Error("任务编号已超出可用范围");
   const now = nowMs();
   const task = {
     id,
@@ -274,6 +294,12 @@ export function createTask(dir, input) {
   };
   const content = renderTask(task);
   assertTaskFileSize(content);
+  // 先预留编号。索引写入失败时不留下一个用户以为没有创建成功的任务。
+  try {
+    writeAtomic(path.join(dir, INDEX_FILE), JSON.stringify({ next: id + 1 }));
+  } catch {
+    throw new Error("更新任务编号失败");
+  }
   // wx：并发新建时撞号直接失败，不会互相覆盖。
   try {
     const fd = fs.openSync(taskPath(dir, id), "wx");
@@ -284,11 +310,6 @@ export function createTask(dir, input) {
     }
   } catch (error) {
     throw new Error(`新建 T-${id} 失败：${error?.message ?? error}`);
-  }
-  try {
-    fs.writeFileSync(path.join(dir, INDEX_FILE), JSON.stringify({ next: id + 1 }));
-  } catch {
-    throw new Error("更新任务编号失败");
   }
   return task;
 }
@@ -308,7 +329,10 @@ function taskSnapshot(task) {
 }
 
 export function updateTask(dir, id, patch) {
-  const task = readTask(dir, id);
+  return patchTask(dir, readTask(dir, id), patch);
+}
+
+function patchTask(dir, task, patch) {
   const before = taskSnapshot(task);
   if (patch?.title != null) {
     const title = cleanTitle(patch.title);
@@ -326,7 +350,7 @@ export function updateTask(dir, id, patch) {
   task.updatedAt = now;
   const content = renderTask(task);
   assertTaskFileSize(content);
-  writeAtomic(taskPath(dir, id), content);
+  writeAtomic(taskPath(dir, task.id), content);
   return task;
 }
 
@@ -858,7 +882,10 @@ export function applyAutoStatus(dir, tasks, runs) {
     const status = autoStatus(task, runs);
     if (status == null) continue;
     try {
-      updateTask(dir, task.id, { status });
+      // 列表生成后用户可能已经移动了任务，按写回前的最新状态重新判断。
+      const latest = readTask(dir, task.id);
+      if (latest.createdAt !== task.createdAt || autoStatus(latest, runs) !== status) continue;
+      patchTask(dir, latest, { status });
       changed += 1;
     } catch {}
   }
@@ -893,7 +920,7 @@ function boardPayload(dir, codexHome) {
 
 function requireId(params) {
   const id = params?.id;
-  if (typeof id !== "number" || !Number.isInteger(id) || id < 0) throw new Error("缺少任务编号");
+  if (!Number.isSafeInteger(id) || id < 1) throw new Error("缺少任务编号");
   return id;
 }
 

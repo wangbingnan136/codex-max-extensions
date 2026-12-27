@@ -17,16 +17,11 @@ const capacityAutoRetrySessionAttributes = [
 ];
 
 codexPlus.extension((ctx) => {
-  const state = {
-    timer: null,
-    attempts: 0,
-    nextAttemptAt: 0,
-    absenceTicks: 0,
-    nativeCountdown: false,
-    exhausted: false,
-    userPaused: false,
-    disposed: false,
-  };
+  // 仅保存仍有容量错误的会话。计时器和浮标始终只有一份。
+  const runs = new Map();
+  let activeSession = "";
+  const state = { timer: null, disposed: false };
+  resetRun();
 
   let chip = null;
   let chipText = null;
@@ -79,12 +74,15 @@ codexPlus.extension((ctx) => {
     return "";
   }
 
-  function findBanner() {
+  function currentSession() {
+    return String(ctx.currentSessionId?.() || "").trim().replace(/^local:/i, "");
+  }
+
+  function findBanner(sessionId = currentSession()) {
     const roots = [];
     const main = document.querySelector("main");
     if (main) roots.push(main);
     roots.push(document.body);
-    const sessionId = String(ctx.currentSessionId?.() || "").trim().replace(/^local:/i, "");
     if (!sessionId) return null;
     let latest = null;
     for (const root of roots) {
@@ -110,7 +108,30 @@ codexPlus.extension((ctx) => {
     return capacityAutoRetryCountdownPattern.test(aside.textContent || "");
   }
 
+  function selectSession(id) {
+    if (id === activeSession) return;
+    if (activeSession && (state.attempts || state.userPaused)) {
+      const { timer, disposed, ...run } = state;
+      runs.set(activeSession, run);
+    }
+    activeSession = id;
+    resetRun();
+    if (runs.has(id)) {
+      Object.assign(state, runs.get(id));
+      runs.delete(id);
+    }
+    if (chip) chip.style.display = "none";
+  }
+
+  function resetAll() {
+    runs.clear();
+    activeSession = "";
+    resetRun();
+    if (chip) chip.style.display = "none";
+  }
+
   function resetRun() {
+    state.absenceTicks = 0;
     state.attempts = 0;
     state.nextAttemptAt = 0;
     state.nativeCountdown = false;
@@ -171,7 +192,7 @@ codexPlus.extension((ctx) => {
   }
 
   function handleResume() {
-    if (state.disposed) return;
+    if (state.disposed || !activeSession || currentSession() !== activeSession) return;
     state.userPaused = false;
     state.exhausted = false;
     state.attempts = 0;
@@ -180,7 +201,7 @@ codexPlus.extension((ctx) => {
   }
 
   function handleStop() {
-    if (state.disposed) return;
+    if (state.disposed || !activeSession || currentSession() !== activeSession) return;
     state.userPaused = true;
     state.nextAttemptAt = 0;
     renderChip("paused");
@@ -240,11 +261,11 @@ codexPlus.extension((ctx) => {
     if (state.disposed) return;
     clearTimer();
     if (ctx.enhancementsEnabled === false) {
-      resetRun();
-      renderChip("");
+      resetAll();
       return;
     }
-    const banner = findBanner();
+    selectSession(currentSession());
+    const banner = findBanner(activeSession);
     if (!banner) {
       state.absenceTicks += 1;
       if (state.absenceTicks >= capacityAutoRetryAbsenceTicksBeforeReset) {
@@ -305,8 +326,7 @@ codexPlus.extension((ctx) => {
     if (state.disposed) return;
     if (ctx.enhancementsEnabled === false) {
       clearTimer();
-      resetRun();
-      renderChip("");
+      resetAll();
       return;
     }
     if (state.timer !== null) return;
@@ -332,6 +352,7 @@ codexPlus.extension((ctx) => {
       if (state.disposed) return;
       state.disposed = true;
       clearTimer();
+      resetAll();
       resumeButton?.removeEventListener("click", handleResume);
       stopButton?.removeEventListener("click", handleStop);
       chip?.remove();
