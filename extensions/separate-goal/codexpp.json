@@ -1,0 +1,9 @@
+{
+  "id": "separate-goal",
+  "name": "分开 Goal 和 Persistent",
+  "version": "1.0.1",
+  "description": "让 /goal 打开原生目标编辑器，/persistent 继续使用持续模式。适用于本地和 SSH 对话，不改模型配置，不保存会话内容。停用后恢复原生命令行为。",
+  "engines": { "codexpp": 1 },
+  "permissions": { "native": true },
+  "renderer": ["main.js"]
+}
