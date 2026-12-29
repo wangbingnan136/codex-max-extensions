@@ -164,6 +164,11 @@ export default function runtime({ dataDir, codexHome, config = {}, sessions, ses
     };
     state.schedule();
   }
+  // A queued desktop request belongs to one leader turn, even if the turn has since ended.
+  function admission(b, leader) {
+    const turn = leader.turn || leader.lastTurn;
+    return () => !b.held && !leader.plan && !b.finished && (leader.turn || leader.lastTurn) === turn;
+  }
   function dispatch(b, m, text, kind = 'automation', wakeSeq) {
     if (b.held || m.held || m.killed || launching.has(m) || stopping.has(m)) return;
     if (b.members.get(LEAD).plan) {
@@ -221,11 +226,19 @@ export default function runtime({ dataDir, codexHome, config = {}, sessions, ses
         }
         const params = m.name === LEAD ? {} : choose(m.model);
         const leader = b.members.get(LEAD);
+        const current = admission(b, leader);
         const scope = m.name === LEAD ? {} : leaderScope(codexHome, leader);
         const resume = { config:threadConfig(),
           ...(m.name === LEAD ? {} : { model:m.model, developerInstructions:worker(m), ...scope }) };
-        const turn = await delivery.send({id,text,kind,params,resume,scope,fresh:kind === 'delegation'},
-          () => !b.held && !m.held && !m.killed && !stopping.has(m) && !leader.plan && !b.finished);
+        // Both the desktop and sessions.startTurn paths must apply the current leader policy.
+        if (scope.sandbox) {
+          const type = {'danger-full-access':'dangerFullAccess','workspace-write':'workspaceWrite','read-only':'readOnly'}[scope.sandbox];
+          if (!type) throw Error('无法确定成员权限');
+          params.sandboxPolicy = {type};
+          params.approvalPolicy = scope.approvalPolicy;
+        }
+        const turn = await delivery.send({id,text,kind,params,resume,fresh:kind === 'delegation'},
+          () => current() && !m.held && !m.killed && !stopping.has(m));
         if (turn?.cancelled) {
           b.end(m,'stopped');
           return;
@@ -279,8 +292,9 @@ export default function runtime({ dataDir, codexHome, config = {}, sessions, ses
       }
       m.plan = /^(plan|ask)$/i.test(mode);
       const policy = { readOnly:'read-only', workspaceWrite:'workspace-write', dangerFullAccess:'danger-full-access' }[sandbox] || sandbox;
-      if (['read-only','workspace-write','danger-full-access'].includes(policy)) m.sandbox = policy;
-      if (approval) m.approval = approval;
+      m.scopeTurn = turn;
+      m.sandbox = ['read-only','workspace-write','danger-full-access'].includes(policy) ? policy : undefined;
+      m.approval = approval;
     }
     if (command.test(text) && m.name === LEAD && !b.authors.length) delete b.feedback;
     if (!launching.has(m) && (!turn || turn !== m.turn)) {
@@ -349,6 +363,7 @@ export default function runtime({ dataDir, codexHome, config = {}, sessions, ses
   }
   async function createTeam(b, by, jobs) {
     if (creating.has(b)) throw Error('上一组工人正在创建，请等待创建完成');
+    const current = admission(b, by);
     const scope = leaderScope(codexHome, by);
     if (scope.sandbox === 'read-only' && jobs.some(w => w.workspace !== 'inherit'))
       throw Error('当前为只读权限，不能创建 Git 工作副本。请选择共用目录。');
@@ -364,16 +379,16 @@ export default function runtime({ dataDir, codexHome, config = {}, sessions, ses
           let copy = {};
           try {
             const { model, support, role, fork } = job;
-            if (b.held || by.plan) throw Error('蜂群已暂停');
+            if (!current()) throw Error('蜂群已暂停、完成或切换回合');
             if (job.workspace !== 'inherit') copy = await worktree(b.cwd, job.name, job.workspace);
-            if (b.held) throw Error('蜂群已暂停');
+            if (!current()) throw Error('蜂群已暂停、完成或切换回合');
             const w = member(job.name, null, { added_by: by.name, model, label: role, support, fork, ...copy });
             const opts = { cwd: copy.workspace || b.cwd, model, developerInstructions: worker(w),
               config: threadConfig(),
               ...scope };
             const thread = await delivery.send({kind:fork ? 'fork' : 'create',
-              id:fork ? b.members.get(fork).conversation_id : b.id,params:opts},
-              () => !b.held && !by.plan && !b.finished);
+              id:fork ? b.members.get(fork).conversation_id : b.id,params:opts}, current);
+            if (thread?.cancelled) throw Error('蜂群启动已取消');
             if (!valid(thread?.id) || ids.has(thread.id) || store.get(thread.id).b) throw Error('无法绑定独立的工人会话');
             ids.add(thread.id);
             w.conversation_id = thread.id;
@@ -385,17 +400,25 @@ export default function runtime({ dataDir, codexHome, config = {}, sessions, ses
         workers.push(...batch.filter(Boolean));
         starting.get(b).created = workers.length;
         if (offset+6 < jobs.length) emit('changed',{id:b.id,ids:[b.id]});
-        if (b.held || by.plan) {
+        if (!current()) {
           for (const row of jobs.slice(offset+6)) errors.push({name:row.name,error:'启动已取消，尚未创建'});
           break;
         }
+      }
+      // A late brief would replace the coordinator's [done] and wake the team again.
+      if (b.finished) {
+        for (const {worker: {name,workspace,branch}} of workers)
+          errors.push({name,workspace,branch,error:'蜂群已完成，未派工'});
+        b.launchErrors = errors;
+        store.save(b);
+        return {workers:[],errors};
       }
       if (!workers.some(w => !w.worker.support)) throw Error(JSON.stringify(errors));
       delete b.draft;
       b.launchErrors = errors;
       b.add(by, workers);
       syncMonitor(b);
-      for (const { worker: w } of workers) if (b.held || by.plan) b.end(w, 'stopped');
+      if (!current()) for (const { worker: w } of workers) b.end(w, 'stopped');
       store.save(b);
       const assign = async () => {
         for (let offset = 0; offset < workers.length; offset += 6) {

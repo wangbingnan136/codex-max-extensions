@@ -9,8 +9,10 @@ const { DatabaseSync } = await import('node:sqlite').catch(() => ({}));
 // The submission hook can omit sandbox and approval. Read only this team's
 // latest turn context so restricted leaders do not spawn full-access workers.
 export function leaderScope(home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), lead) {
-  const fallback = { sandbox:lead.sandbox || 'read-only', approvalPolicy:lead.approval || 'on-request' };
-  if (!DatabaseSync) return fallback;
+  const turn = lead.turn || (lead.wake_mode !== 'working' && lead.lastTurn);
+  const hook = turn && lead.scopeTurn === turn ? lead : {};
+  const fallback = { sandbox:hook.sandbox || 'read-only', approvalPolicy:hook.approval || 'on-request' };
+  if (!turn || !DatabaseSync) return fallback;
   const file = path.join(home, 'state_5.sqlite');
   if (!fs.existsSync(file)) return fallback;
   let db, fd;
@@ -31,7 +33,7 @@ export function leaderScope(home = process.env.CODEX_HOME || path.join(os.homedi
       try { entry = JSON.parse(line); } catch { continue; }
       const context = entry.payload;
       if (entry.type !== 'turn_context' || !context) continue;
-      if (lead.turn && context.turn_id !== lead.turn) return fallback;
+      if (context.turn_id !== turn) return fallback;
       if (context.collaboration_mode?.mode === 'plan') throw Error('请切到执行模式再派工');
       // Keep the controller's display metadata out of worker launch parameters.
       if (typeof context.model === 'string' && context.model) {

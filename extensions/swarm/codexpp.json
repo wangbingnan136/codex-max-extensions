@@ -1,7 +1,7 @@
 {
   "id": "swarm",
   "name": "Swarm 蜂群",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "permissions": { "native": true },
   "description": "输入 /swarm 自动派工，蜂群协作工具默认免审批。支持点名唤醒、成员管理和关系回放。运行消耗模型额度，普通卸载保留本机记录和 Git 副本。",
   "engines": { "codexpp": 1 },

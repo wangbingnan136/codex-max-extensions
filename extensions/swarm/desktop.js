@@ -42,15 +42,7 @@ async function swarmSendTurn(client, job) {
   }
   const payload = kind === 'direct' ? {input:[{type:'text',text,text_elements:[]}]} :
     {input:[],toolOutput:{kind, name:'swarm_board', output:text, retain:true}};
-  const policy = {};
-  // Recheck leader permissions on every wake. The application still owns live approval prompts.
-  if (job.scope?.sandbox) {
-    const type = {'danger-full-access':'dangerFullAccess','workspace-write':'workspaceWrite','read-only':'readOnly'}[job.scope.sandbox];
-    if (!type) throw Error('无法确定成员权限');
-    policy.sandboxPolicy = {type};
-    policy.approvalPolicy = job.scope.approvalPolicy;
-  }
-  const send = () => client.sendRequest('turn/start',{threadId,...payload,...params,...policy});
+  const send = () => client.sendRequest('turn/start',{threadId,...payload,...params});
   let result;
   try { result = await send(); }
   catch (e) {

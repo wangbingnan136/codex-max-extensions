@@ -92,7 +92,7 @@ test('catalog, profile, effort and plan restrictions are enforced before creatio
   assert.equal(f.creates.length,0);
   await f.add({n:2});
   assert.equal(f.creates.length,2);
-  assert.deepEqual(f.starts[0].opts,{model:first,effort:'max'});
+  assert.deepEqual(f.starts[0].opts,{model:first,effort:'max',sandboxPolicy:{type:'readOnly'},approvalPolicy:'on-request'});
   assert.equal(f.creates[0].opts.cwd,f.cwd);
   assert.equal(f.snap('worker-2').me,'fix-2');
   await assert.rejects(f.call('worker-1','swarm',{action:'add', name:'nested',brief:'x'}),/队长/);
@@ -168,7 +168,7 @@ test('kill ends permanently, idle model swap and failed wake handling', async t 
   assert.equal(f.snap().members[1].failure,'quota 429');
   assert.equal(f.starts.length,1);
   await change();
-  assert.deepEqual(f.starts[1].opts,{model:second});
+  assert.deepEqual(f.starts[1].opts,{model:second,sandboxPolicy:{type:'readOnly'},approvalPolicy:'on-request'});
   await f.call('root','swarm',{action:'kill',name:'fix'});
   await assert.rejects(f.add(),/复用/);
   await assert.rejects(f.post('worker-1','hi'),/已结束/);
@@ -699,14 +699,15 @@ test('worker resumes carry the same four per-tool approvals without changing the
   await f.prompt('root','/swarm inspect','r1',{sandbox_policy:{type:'readOnly'},approval_policy:'never'});
   await f.add();
   const task=jobs.find(j=>j.kind==='delegation');
-  assert.deepEqual(task.scope,{sandbox:'read-only',approvalPolicy:'never'});
+  assert.deepEqual(task.params.sandboxPolicy,{type:'readOnly'});
+  assert.equal(task.params.approvalPolicy,'never');
   assert.deepEqual(task.resume.config,f.threadConfig());
   await f.finish('child',f.snap().members[1].turn);
   await f.post('root','@fix inspect again');
   const wake=jobs.at(-1);
   assert.equal(wake.kind,'automation');
   assert.deepEqual(wake.resume.config,task.resume.config);
-  assert.deepEqual(wake.scope,task.scope);
+  assert.deepEqual(wake.params,task.params);
 });
 test('a large model-requested roster keeps the batch review limit',async t=>{
   const f=fixture(t);await f.prompt();
@@ -1295,4 +1296,66 @@ test('restart after the host accepted the first turn but before its id was persi
   await f.control('resume');await tick();
   assert.equal(f.starts.filter(s=>s.id==='worker-1').length,1);
   assert.equal(f.snap().members[1].lastTurn,'turn-1');
+});
+
+test('队长换轮后缺失权限信息时，创建成员不得复用上一轮权限', async t => {
+  const f = fixture(t);
+  await f.prompt('root','/swarm first','one',{sandbox_policy:{type:'dangerFullAccess'},approval_policy:'never'});
+  await f.prompt('root','next','two');
+  await f.add();
+  assert.equal(f.creates[0].opts.sandbox, 'read-only');
+  assert.equal(f.creates[0].opts.approvalPolicy, 'on-request');
+});
+
+test('只有宿主回合事件时也不沿用旧钩子权限', async t => {
+  const f = fixture(t);
+  await f.prompt('root','/swarm first','one',{sandbox_policy:{type:'workspaceWrite'},approval_policy:'never'});
+  f.events.set('root',{type:'turn/start',data:{turn:'two'}});
+  await f.signal({id:'root',turn:'two',start:true});
+  await f.add();
+  assert.equal(f.creates[0].opts.sandbox,'read-only');
+  assert.equal(f.creates[0].opts.approvalPolicy,'on-request');
+});
+
+test('旧宿主唤醒已有成员时传入队长最新的沙箱和审批设置', async t => {
+  const f = fixture(t);
+  await f.prompt('root','/swarm first','one',{sandbox_policy:{type:'workspaceWrite'},approval_policy:'never'});
+  await f.add();
+  await f.finish('worker-1','turn-1');
+  await f.prompt('root','next','two',{sandbox_policy:{type:'readOnly'},approval_policy:'untrusted'});
+  await f.post('root','@fix review');
+  assert.equal(f.starts.length,2);
+  assert.deepEqual(f.starts[1].opts.sandboxPolicy,{type:'readOnly'});
+  assert.equal(f.starts[1].opts.approvalPolicy,'untrusted');
+});
+
+test('队长已收尾时，迟到的创建回执不能重开蜂群或开始计费回合', async t => {
+  const f = fixture(t);
+  await f.prompt(); await f.add();
+  const created = Promise.withResolvers<{thread:{id:string}}>();
+  f.host.sessions.create = async () => created.promise;
+  const adding = f.add({name:'late'});
+  await tick();
+  await f.post('root','[done]');
+  created.resolve({thread:{id:'late-worker'}});
+  await adding;
+  assert.equal(f.snap().finished,true);
+  assert.equal(f.starts.length,1);
+});
+
+test('桌面还未领取的唤醒遇到队长换轮时作废', async t => {
+  const f = fixture(t);
+  let pending = '';
+  f.host.emit = (type?:string, {key}:any={}) => { if (type === 'deliver') pending = key; };
+  f.reload();
+  await f.prompt('root','/swarm start','one',{sandbox_policy:{type:'workspaceWrite'},approval_policy:'never'});
+  await f.add();
+  await f.finish('worker-1','turn-1');
+  f.desktop();
+  await f.post('root','@fix check');
+  assert.ok(pending);
+  await f.prompt('root','next','two',{sandbox_policy:{type:'readOnly'}});
+  assert.equal(f.claim(pending),null);
+  await tick();
+  assert.equal(f.snap().members[1].cut_off,true);
 });
