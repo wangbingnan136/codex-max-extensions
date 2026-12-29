@@ -2,7 +2,7 @@
 
 **把 Codex 的工作台，装成你顺手的样子。**
 
-从输入框里的图片胶囊，到会话整理、任务面板和用量观察。23 个拓展分别打包，可单独安装、升级和卸载。
+从输入框里的图片胶囊，到会话整理、任务面板和用量观察。24 个拓展分别打包，可单独安装、升级和卸载。
 
 [浏览拓展官网](https://wangbingnan136.github.io/codex-max-extensions/) · [下载最新发布](https://github.com/wangbingnan136/codex-max-extensions/releases/latest) · [阅读开发文档](docs/API.md)
 
@@ -23,6 +23,7 @@
 | [Orchestrator 双模型编排](extensions/orchestrator) | 在模型列表中选择 Orchestrator，让两个模型在同一对话中分工规划与执行。每 30 次工具调用或用户插话时提示复核。设置页自动列出可用模型和各自支持的思考强度。 | 原生权限 / 独立后台 |
 | [Orchestrator 模式与阶段提示](extensions/orchestrator-mode) | 配合 Orchestrator 使用。显示对话阶段，规划时限制写入，执行到期后要求复核。调用计数保存在本机，普通卸载保留。 | 独立后台 |
 | [图片附件胶囊](extensions/image-capsule) | 像 agy-max 一样将粘贴/添加的图片以行内胶囊 [图片 N] 插入输入框光标处，支持悬停预览、点击放大、退格同步删除，并在发送时按正文顺序重排图片且向模型注入精确编号映射。 | 单独选择 |
+| [分开 Goal 和 Persistent](extensions/separate-goal) | 让 /goal 打开原生目标编辑器，/persistent 继续使用持续模式。适用于本地和 SSH 对话，不改模型配置，不保存会话内容。停用后恢复原生命令行为。 | 原生权限 |
 | [角落计划便签](extensions/plan-corner-note) | 将原生 update_plan 悬浮待办搬到右上角「更改」卡片下方，常驻展示当前步骤、单步耗时与总体进度，不挡聊天和输入框；支持按住标题栏自由拖动、记忆位置与一键归位，折叠及深浅主题自适应，停用后立即恢复原生待办。 | 单独选择 |
 | [后续建议](extensions/reply-suggestions) | 在输入框上方给出最后一条回复的 3 到 5 条可点击后续消息，回复流式输出时先隐藏；点击后只填入输入框草稿，不会自动发送。停用后不再注入生成指令，也不再显示建议。 | 推荐组合 |
 | [对话居中宽度](extensions/conversation-view) | 让对话内容与输入框居中。按窗口可用空间自动收窄，停用后恢复原来的布局。 | 单独选择 |
@@ -61,6 +62,7 @@
 
 ## 兼容性、权限与数据
 
+- 「分开 Goal 和 Persistent」需要原生权限。它只调整本地和 SSH 主对话里的命令，遇到无法识别的命令结构时保留宿主行为。
 - 「Swarm 蜂群」使用原生权限访问本机 Codex 会话。配置拓展 MCP 后，在新对话首条发送 `/swarm 任务`，默认直接派工，蜂群四个工具按会话免审批。通过 Alt+S 打开面板，可逐人换模型、私聊、暂停或回放。独立 Git 副本包含本地修改和未忽略的新文件，普通卸载保留记录与副本。详见[使用说明](extensions/swarm/README.md)。
 - 「配色主题」可配合 [codex-theme Skill](skills/codex-theme/SKILL.md) 使用。在 macOS 上安装该 Skill 后，输入 `$codex-theme 做一套低饱和蓝灰主题`。打开配色页时，拓展通过 `/user-scripts/list` 读取自己的配色配置。点卡片启用，点「原生跟随」恢复。主题包和配色备份保存在 `~/.config/codex-max/extension-data/color-themes/`。
 - Orchestrator 为可选实验拓展。先在拓展设置里选择规划和执行模型，再选用 Orchestrator 新建对话。允许两项交接工具，并按需信任 PreToolUse 钩子。旧宿主需要保留成对的工具调用与结果。详情见[编排说明](docs/API.md#orchestrator)。

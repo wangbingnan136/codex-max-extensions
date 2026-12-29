@@ -13,7 +13,7 @@ REPO = "https://github.com/wangbingnan136/codex-max-extensions"
 PAGES = "https://wangbingnan136.github.io/codex-max-extensions/"
 RELEASE = REPO + "/releases/latest"
 GROUPS = {
-    "写作与对话": ("orchestrator", "orchestrator-mode", "image-capsule", "plan-corner-note", "reply-suggestions", "conversation-view", "side-chat-save", "turn-rewind", "thread-scroll-restore", "markdown-export"),
+    "写作与对话": ("orchestrator", "orchestrator-mode", "image-capsule", "separate-goal", "plan-corner-note", "reply-suggestions", "conversation-view", "side-chat-save", "turn-rewind", "thread-scroll-restore", "markdown-export"),
     "项目与会话": ("swarm", "task-board", "session-delete", "thread-id-badge", "sidebar-env-filter", "installed-plugins", "ssh-connection-guard"),
     "用量与运行": ("usage-statusline", "usage-dashboard", "memory-guard", "capacity-auto-retry", "relay-fast"),
     "外观": ("color-themes",),
@@ -70,6 +70,7 @@ catalog = "\n\n".join(f"### {name}\n\n{markdown_table(keys)}" for name, keys in 
 compat = """
 ## 兼容性、权限与数据
 
+- 「分开 Goal 和 Persistent」需要原生权限。它只调整本地和 SSH 主对话里的命令，遇到无法识别的命令结构时保留宿主行为。
 - 「Swarm 蜂群」使用原生权限访问本机 Codex 会话。配置拓展 MCP 后，在新对话首条发送 `/swarm 任务`，默认直接派工，蜂群四个工具按会话免审批。通过 Alt+S 打开面板，可逐人换模型、私聊、暂停或回放。独立 Git 副本包含本地修改和未忽略的新文件，普通卸载保留记录与副本。详见[使用说明](extensions/swarm/README.md)。
 - 「配色主题」可配合 [codex-theme Skill](skills/codex-theme/SKILL.md) 使用。在 macOS 上安装该 Skill 后，输入 `$codex-theme 做一套低饱和蓝灰主题`。打开配色页时，拓展通过 `/user-scripts/list` 读取自己的配色配置。点卡片启用，点「原生跟随」恢复。主题包和配色备份保存在 `~/.config/codex-max/extension-data/color-themes/`。
 - Orchestrator 为可选实验拓展。先在拓展设置里选择规划和执行模型，再选用 Orchestrator 新建对话。允许两项交接工具，并按需信任 PreToolUse 钩子。旧宿主需要保留成对的工具调用与结果。详情见[编排说明](docs/API.md#orchestrator)。
