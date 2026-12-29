@@ -1,0 +1,64 @@
+{
+  "id": "swarm",
+  "name": "Swarm 蜂群",
+  "version": "0.5.2",
+  "permissions": { "native": true },
+  "description": "输入 /swarm 自动派工，蜂群协作工具默认免审批。支持点名唤醒、成员管理和关系回放。运行消耗模型额度，普通卸载保留本机记录和 Git 副本。",
+  "engines": { "codexpp": 1 },
+  "renderer": ["panel.js", "desktop.js", "main.js"],
+  "backend": { "script": "backend/main.mjs", "provides": ["swarm"] },
+  "config": {
+    "confirmBeforeLaunch": {
+      "type": "boolean", "default": false,
+      "title": { "zh": "启动前确认名单", "en": "Review workers before launch" },
+      "description": { "zh": "默认直接派工并消耗模型额度。开启后可先调整首批成员、模型和工作区。超过 8 人仍需确认名单。", "en": "Small teams start immediately and use model quota. Enable to review the initial roster. Batches over 8 still require review." }
+    }
+  },
+  "hooks": {
+    "UserPromptSubmit": [{ "script": "hooks/prompt.mjs", "timeout": 10 }],
+    "PreToolUse": [{ "matcher": "(^|__)(apply_patch|Edit|Write|spawn_agent|invoke_subagent|wait_agent|send_input|close_agent|resume_agent|session_.*|schedule_.*|plugin_.*)$", "script": "hooks/gate.mjs", "timeout": 10 }]
+  },
+  "tools": [
+    {
+      "name": "swarm",
+      "description": "Use for an explicit /swarm request. First propose the entire roster as workers with name, role and self-contained brief. End the turn while the user reviews. Later add, status, models, title, model, kill. Only narrator publishes overview(headline, as_of_seq). Never substitute native subagents or file polling.",
+      "inputSchema": { "type": "object", "additionalProperties": false, "required": ["action"], "properties": {
+        "action": { "type": "string", "enum": ["propose", "status", "models", "title", "add", "model", "kill", "overview"] },
+        "workers": { "type": "array", "minItems": 1, "maxItems": 600, "items": {
+          "type": "object", "required": ["name", "brief"], "additionalProperties": false, "properties": {
+            "name": { "type": "string" }, "role": { "type": "string" }, "brief": { "type": "string" },
+            "model": { "type": "string" }, "fork": { "type": "string" }, "workspace": { "type": "string", "enum": ["inherit", "share", "branch"] }
+          }
+        } },
+        "headline": { "type": "string", "maxLength": 1600 }, "as_of_seq": { "type": "integer", "minimum": 1 },
+        "all": { "type": "boolean" }, "fork": { "type": "string", "description": "Optional source member for add. Forks its Codex conversation history." },
+        "title": { "type": "string" }, "name": { "type": "string" }, "brief": { "type": "string" },
+        "tasks": { "type": "array", "items": { "type": "string" }, "maxItems": 600 },
+        "n": { "type": "integer", "minimum": 1, "maximum": 600 }, "model": { "type": "string" },
+        "workspace": { "type": "string", "enum": ["inherit", "share", "branch"] }
+      } },
+      "script": "tools/swarm.mjs", "timeout": 90
+    },
+    {
+      "name": "post_message",
+      "description": "Post to this swarm's shared board. Address @coordinator, @worker, @group or @all to wake sleeping members. Use [done] or [blocked] for reports. Only the monitor posts [stall].",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "text": { "type": "string", "minLength": 1 }, "request_id": { "type": "string", "maxLength":128, "description":"Reuse this id only when retrying the same post." } }, "required": ["text"] },
+      "script": "tools/post_message.mjs"
+    },
+    {
+      "name": "read_board",
+      "description": "Read the next unread board page (default 20), after since, or inspect specific seqs without moving your cursor. Check more and missed.",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {
+        "status": { "type": "boolean" }, "since": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+        "seqs": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1, "maxItems": 200 }
+      } },
+      "script": "tools/read_board.mjs"
+    },
+    {
+      "name": "swarm_wait",
+      "description": "Check unread messages before sleeping only when explicitly needed. To wait for a mention simply end your turn. No tool call or marker is needed. If blocked, read_board before waiting again.",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "since": { "type": "integer", "minimum": 0 }, "mentions_only": { "type": "boolean" } } },
+      "script": "tools/swarm_wait.mjs"
+    }
+  ]
+}
