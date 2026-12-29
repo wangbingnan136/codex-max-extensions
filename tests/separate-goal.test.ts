@@ -148,3 +148,41 @@ test('侧边聊天和云任务保留原生行为', () => {
   assert.equal(b.goal.onSelect, b.select);
   app.stop();
 });
+
+test('React 延迟提交或重复计算时，停用和切换对话仍恢复替换关系', () => {
+  const a = composer('local');
+  const queue: Function[] = [];
+  const update = a.deps.current[0];
+  a.deps.current[0] = (fn: Function) => queue.push(() => update((list: any[]) => {
+    fn(list);
+    return fn(list);
+  }));
+  const app = mount(a);
+  app.scan();
+  assert.equal(queue.length, 1);
+  queue.shift()!();
+  assert.equal(a.goal.onSelect, a.open);
+  assert.equal(a.changes(), 2);
+  app.stop();
+  queue.shift()!();
+  assert.equal(a.goal.onSelect, a.select);
+  assert.equal(a.changes(), 3);
+  const again = mount(a);
+  again.stop();
+  queue.forEach(run => run());
+  assert.equal(a.cmd.replacesCommand, 'goal');
+});
+
+test('原生命令晚于 ref 注册时可重试，内嵌的另一个输入框不受影响', () => {
+  const a = composer('local'), b = composer('nested');
+  const node = a.tree.child.child.sibling.child;
+  a.tree.child = {memoizedProps: {'data-codex-composer-root': ''}, child: b.tree.child.child.sibling.child, sibling: { child: { child: node } }};
+  a.remove();
+  const app = mount(a);
+  assert.equal(b.goal.onSelect, b.select);
+  a.commands().push(a.cmd);
+  app.scan();
+  assert.equal(a.goal.onSelect, a.open);
+  app.stop();
+  assert.equal(a.goal.onSelect, a.select);
+});

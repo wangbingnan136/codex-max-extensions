@@ -31,6 +31,7 @@ codexPlus.extension((ctx) => {
     for (let i = 0; i < nodes.length && i < 400; i++) {
       const node = nodes[i];
       const props = node.memoizedProps;
+      if (node !== tree && props?.["data-codex-composer-root"] != null) continue;
       if (typeof props?.getModelOptions === "function" && typeof props.selectModel === "function") {
         // Codex 的注册 hook 保存了本次登记的命令副本和 [setter, id 列表, ...依赖]。
         // 同时验证两份 ref，任何一份结构变化都保留原行为。
@@ -52,22 +53,32 @@ codexPlus.extension((ctx) => {
     }
   }
 
-  function change({ command, update }, from, to) {
+  function change(entry, from, to) {
+    const { command, update } = entry;
     if (command.replacesCommand !== from || !Object.getOwnPropertyDescriptor(command, "replacesCommand")?.writable) return;
     // 卸载时原生 hook 按对象身份删除命令，必须保留同一个对象。换数组触发
     // 原生 Goal 重算自己的 onSelect、子菜单和描述，停用时同样处理。
+    entry.pending = true;
+    let changed = false;
     update((commands) => {
-      if (!Array.isArray(commands) || !commands.includes(command) || command.replacesCommand !== from) return commands;
-      command.replacesCommand = to;
-      return commands.slice();
+      entry.pending = false;
+      if (entry.cancelled && from === "goal") return commands;
+      if (!Array.isArray(commands) || !commands.includes(command)) return commands;
+      if (command.replacesCommand === from) {
+        command.replacesCommand = to;
+        changed = true;
+      }
+      // React 可能用同一份输入重算，第二次仍须返回新数组。
+      return changed && command.replacesCommand === to ? commands.slice() : commands;
     });
-    return command.replacesCommand === to;
+    return entry.pending || changed;
   }
 
   ctx.effect(() => {
     const active = new Map();
     function restore(editor, entry) {
       active.delete(editor);
+      entry.cancelled = true;
       try { change(entry, undefined, "goal"); } catch { /* 输入框作用域已销毁 */ }
     }
     function scan() {
@@ -78,6 +89,7 @@ codexPlus.extension((ctx) => {
           const entry = registration(editor);
           const old = active.get(editor);
           if (old && old.command !== entry?.command) restore(editor, old);
+          if (old?.pending && old.command === entry?.command) continue;
           if (entry && change(entry, "goal", undefined)) active.set(editor, entry);
         } catch { /* 新版 Codex 不再提供相同的命令结构时，保留原生行为。 */ }
       }
