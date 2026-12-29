@@ -1087,6 +1087,32 @@ test('a native failure without an aborted history entry still parks and releases
   assert.equal(f.snap().members[1].failure,'quota reached');
   assert.equal(await f.patch('root','*** Update File: target'),null);
 });
+test('/swarm completes first and leaves task submission to the native composer',()=>{
+  const commands=new Map<string,any>();
+  let keydown:any, restore:any;
+  const ctx={on(){},intercept(){},backend:{on(){}},registerSidePanel(){},
+    registerCommand(d:any){commands.set(d.name,d);return ()=>commands.delete(d.name)},
+    composer:{editorFrom:(target:any)=>target},
+    listen(_:any,key:string,fn:any,capture:boolean){assert.equal(key,'keydown');assert.equal(capture,true);keydown=fn},
+    setTimeout(fn:any){restore=fn}};
+  new Function('codexPlus','window',fs.readFileSync(new URL('main.js',base),'utf8'))({extension:(run:any)=>run(ctx)},{});
+  const first=()=>[...commands.values()].sort((a,b)=>(a.order??1000)-(b.order??1000))[0].name;
+  const enter=(innerText:string,extra={})=>keydown({target:{innerText},key:'Enter',...extra});
+  assert.equal(first(),'swarm');
+  enter('/swarm');
+  let draft='';
+  commands.get('swarm').run('',{insertText:(s:string)=>{draft=s}});
+  assert.equal(draft,'/swarm ');
+  enter('/swarm-board');
+  enter('/swarm 任务',{isComposing:true});
+  enter('/swarm 任务',{shiftKey:true});
+  assert.ok(commands.has('swarm'));
+  enter('/swarm 检查\n第二行');
+  assert.deepEqual([...commands.keys()],['swarm-board']);
+  restore();
+  assert.equal(first(),'swarm');
+});
+
 test('native activation and account access fail closed without editing the global config',async t=>{
   const f=fixture(t);
   const file=path.join(f.home,'config.toml');
@@ -1096,7 +1122,7 @@ test('native activation and account access fail closed without editing the globa
   const source=manifest.renderer.map((name:string)=>fs.readFileSync(new URL(name,base),'utf8')).join('\n');
   const handlers:any={};let opens=0;
   const ctx={on:(n:string,h:any)=>handlers[n]=h,intercept:(n:string,h:any)=>handlers[n]=h,
-    registerComposerAction(){},registerSidePanel(){return {open:()=>opens++,toggle:()=>opens++}},
+    registerComposerAction(){assert.fail('Swarm must not add a composer button')},registerSidePanel(){return {open:()=>opens++,toggle:()=>opens++}},
     registerShortcut(d:any){handlers['key']=d.run},registerCommand(d:any){handlers[d.name]=d.run},
     backend:{on(){},call:async()=>{throw Error('unavailable')}}};
   new Function('codexPlus',source)({extension:(run:any)=>run(ctx)});

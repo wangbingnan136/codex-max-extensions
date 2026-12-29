@@ -88,7 +88,11 @@ function swarmPanel(container, actions = {}) {
   const host = document.createElement('div');
   host.setAttribute('data-codex-plus-ext', 'swarm');
   host.style.cssText = 'height:100%;min-height:0;display:flex;flex-direction:column;flex:1;min-width:0';
-  container.append(host);
+  // 宿主给面板留出右边距后，右对齐的聊天框仍可能保留打开前的内联宽度。
+  const layoutStyle = document.createElement('style');
+  layoutStyle.id = 'codex-plus-ext-swarm-layout';
+  layoutStyle.textContent = '[data-app-shell-main-pane] > [class~="@container/app-shell-main-content"] { max-width: 100%; }';
+  container.append(layoutStyle, host);
   const root = host.attachShadow({ mode: 'open' });
   const style = document.createElement('style');
   style.textContent = `
@@ -2872,6 +2876,7 @@ function swarmPanel(container, actions = {}) {
       resize.disconnect();
       disposed = true;
       stopPlayback();
+      layoutStyle.remove();
       host.remove();
       ui = null;
       graphRt = null;

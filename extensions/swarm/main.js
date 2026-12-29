@@ -96,9 +96,6 @@ codexPlus.extension(ctx => {
     }
     return next({ ...value, params:scoped });
   });
-  ctx.registerComposerAction({ label: 'Swarm 蜂群', icon, onActivate({ insertText, close }) {
-    if (insertText('/swarm ')) close();
-  } });
   const sidebar = ctx.registerSidePanel({ title: '蜂群', icon, width: 425, render({ container }) {
     void connect().catch(report);
     let alive = true, id, version = 0, view, changing = false;
@@ -151,7 +148,21 @@ codexPlus.extension(ctx => {
     return () => { alive = false; if (frame != null) cancelAnimationFrame(frame); off(); timer(); panel.dispose(); };
   } });
   ctx.registerShortcut?.({key:'Alt+S',run:()=>sidebar.toggle()});
-  ctx.registerCommand?.({name:'swarm-board', description:'打开当前会话的蜂群',run:()=>sidebar.open()});
+  if (ctx.registerCommand && ctx.listen && ctx.composer) {
+    const hint = {name:'swarm', description:'启动蜂群协作，空格后输入任务',
+      run(args, {insertText}) { insertText('/swarm ' + args); }};
+    let removeHint = ctx.registerCommand(hint);
+    // 宿主在 document 捕获回车并清空命令。带任务时让原生编辑器直接发送。
+    ctx.listen(window, 'keydown', event => {
+      if (event.key !== 'Enter' || event.isComposing || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+      const editor = ctx.composer.editorFrom(event.target);
+      if (!removeHint || !/^\s*\/swarm\s+\S/.test(editor?.innerText || '')) return;
+      removeHint();
+      removeHint = null;
+      ctx.setTimeout(() => { removeHint = ctx.registerCommand(hint); }, 0);
+    }, true);
+  }
+  ctx.registerCommand?.({name:'swarm-board', order:1001, description:'打开当前会话的蜂群',run:()=>sidebar.open()});
   ctx.backend.on('problem', ({error}) => report(Error(error)));
   ctx.registerSlot?.({slot:'composer.above',render({container}) {
     let id, frame, token = 0, disposed = false;
