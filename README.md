@@ -2,7 +2,7 @@
 
 **把 Codex 的工作台，装成你顺手的样子。**
 
-从输入框里的图片胶囊，到会话整理、任务面板和用量观察。22 个拓展分别打包，可单独安装、升级和卸载。
+从输入框里的图片胶囊，到会话整理、任务面板和用量观察。23 个拓展分别打包，可单独安装、升级和卸载。
 
 [浏览拓展官网](https://wangbingnan136.github.io/codex-max-extensions/) · [下载最新发布](https://github.com/wangbingnan136/codex-max-extensions/releases/latest) · [阅读开发文档](docs/API.md)
 
@@ -35,6 +35,7 @@
 
 | 拓展 | 能做什么 | 标记 |
 | --- | --- | --- |
+| [Swarm 蜂群](extensions/swarm) | 输入 /swarm 自动派工，蜂群协作工具默认免审批。支持点名唤醒、成员管理和关系回放。运行消耗模型额度，普通卸载保留本机记录和 Git 副本。 | 原生权限 / 独立后台 |
 | [任务面板](extensions/task-board) | 管理任务、状态与关联的 Codex 对话。任务数据保存在本机，每个任务一个 Markdown 文件；普通卸载会保留这些文件，清除数据时的保留范围取决于宿主版本。 | 独立后台 |
 | [会话删除](extensions/session-delete) | 在会话列表悬停显示删除按钮，并支持撤销。本机会话删除后可在提示里撤销；远端/SSH 会话永久删除，始终要确认。 | 推荐组合 / 原生权限 |
 | [会话创建时间与项目](extensions/thread-id-badge) | 在侧栏会话标题前显示本地创建时间和项目名称。无法确认的字段留空。 | 单独选择 |
@@ -60,6 +61,7 @@
 
 ## 兼容性、权限与数据
 
+- 「Swarm 蜂群」使用原生权限访问本机 Codex 会话。配置拓展 MCP 后，在新对话首条发送 `/swarm 任务`，默认直接派工，蜂群四个工具按会话免审批。通过 Alt+S 打开面板，可逐人换模型、私聊、暂停或回放。独立 Git 副本包含本地修改和未忽略的新文件，普通卸载保留记录与副本。详见[使用说明](extensions/swarm/README.md)。
 - 「配色主题」可配合 [codex-theme Skill](skills/codex-theme/SKILL.md) 使用。在 macOS 上安装该 Skill 后，输入 `$codex-theme 做一套低饱和蓝灰主题`。打开配色页时，拓展通过 `/user-scripts/list` 读取自己的配色配置。点卡片启用，点「原生跟随」恢复。主题包和配色备份保存在 `~/.config/codex-max/extension-data/color-themes/`。
 - Orchestrator 为可选实验拓展。先在拓展设置里选择规划和执行模型，再选用 Orchestrator 新建对话。允许两项交接工具，并按需信任 PreToolUse 钩子。旧宿主需要保留成对的工具调用与结果。详情见[编排说明](docs/API.md#orchestrator)。
 - 「Orchestrator 模式与阶段提示」需同时启用原版 Orchestrator。它读取原版模型设置，在输入框显示阶段。规划限制和到期交回需要信任 codex-max 的 PreToolUse 和 Stop 分发钩子。普通卸载保留本地计数。见[使用与限制](docs/API.md#orchestrator-mode)。
