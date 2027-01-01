@@ -1,7 +1,7 @@
 codexPlus.extension((context) => {
   const style = document.createElement("style");
   style.id = "codex-max-task-board-style";
-  style.textContent = codexMaxTaskBoardStyles;
+  style.textContent = codexMaxTaskBoardStyles + codexMaxTaskLinkStyles;
   document.head.appendChild(style);
   let cleanup = null;
   let pageRegistration = null;

@@ -13,6 +13,7 @@
 
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
+import * as zlib from "node:zlib";
 import os from "node:os";
 import path from "node:path";
 import { execFile, spawn, spawnSync } from "node:child_process";
@@ -341,6 +342,10 @@ function patchTask(dir, task, patch) {
   }
   if (patch?.body != null) task.body = String(patch.body).trimEnd();
   if (patch?.project != null) task.project = cleanProject(patch.project);
+  if (patch?.linkedThreads) {
+    if (patch.linkedThreads.size) task.extra.set("linkedThreads", Object.fromEntries(patch.linkedThreads));
+    else task.extra.delete("linkedThreads");
+  }
   const now = nowMs();
   if (patch?.status != null && patch.status !== task.status) {
     task.status = patch.status;
@@ -479,7 +484,20 @@ export function rolloutRunState(filePath) {
     return IDLE_RUN;
   }
   try {
-    const size = fs.fstatSync(fd).size;
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return IDLE_RUN;
+    if (filePath.endsWith(".zst")) {
+      const cached = compressedStates.get(filePath);
+      if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.state;
+      // shortcut: 超大压缩记录保持未知状态，宿主提供流式读取接口后再处理。
+      if (!zlib.zstdDecompressSync || stat.size > 16 * 1024 * 1024) return IDLE_RUN;
+      const bytes = zlib.zstdDecompressSync(fs.readFileSync(fd), { maxOutputLength: 64 * 1024 * 1024 });
+      const state = parseRolloutTail(bytes.subarray(-ROLLOUT_TAIL_BYTES), bytes.length > ROLLOUT_TAIL_BYTES);
+      if (compressedStates.size >= MAX_LINKED_THREADS) compressedStates.delete(compressedStates.keys().next().value);
+      compressedStates.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs, state });
+      return state;
+    }
+    const size = stat.size;
     const start = Math.max(0, size - ROLLOUT_TAIL_BYTES);
     const length = size - start;
     const buffer = Buffer.alloc(length);
@@ -489,53 +507,62 @@ export function rolloutRunState(filePath) {
       if (count <= 0) break;
       read += count;
     }
-    const text = buffer.subarray(0, read).toString("utf8");
-    const lines = text.split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
-    if (start > 0 && lines.length > 0) lines.shift(); // 从中间开始读，第一行不完整。
-    let state = null;
-    let finishedAt = null;
-    let lastMessage = null;
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      const line = lines[index];
-      if (
-        !line.includes('"event_msg"') ||
-        !(line.includes("task_started") || line.includes("task_complete") || line.includes("turn_aborted"))
-      ) {
-        continue;
-      }
-      let event;
-      try {
-        event = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      const at = typeof event?.timestamp === "string" ? parseRolloutTimestamp(event.timestamp) : null;
-      const payload = event?.payload ?? null;
-      const type = payload && typeof payload === "object" ? payload.type : null;
-      if (type === "task_started") {
-        return { state: state ?? "running", startedAt: at, finishedAt, lastMessage };
-      }
-      if (type === "task_complete" && state == null) {
-        const failed = payload.error != null;
-        state = failed ? "failed" : "finished";
-        finishedAt = at;
-        if (!failed) {
-          const message = payload.last_agent_message;
-          lastMessage =
-            typeof message === "string" && message.trim() !== "" ? takeChars(message.trim(), LAST_MESSAGE_CHARS) : null;
-        }
-      } else if (type === "turn_aborted" && state == null) {
-        state = "aborted";
-        finishedAt = at;
-      }
-    }
-    if (state != null) return { state, startedAt: null, finishedAt, lastMessage };
+    return parseRolloutTail(buffer.subarray(0, read), start > 0);
+  } catch {
     return IDLE_RUN;
   } finally {
     try {
       fs.closeSync(fd);
     } catch {}
   }
+}
+
+const compressedStates = new Map();
+
+function parseRolloutTail(buffer, truncated) {
+  const text = buffer.toString("utf8");
+  const lines = text.split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+  if (truncated && lines.length > 0) lines.shift(); // 从中间开始读，第一行不完整。
+  let state = null;
+  let finishedAt = null;
+  let lastMessage = null;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index];
+    if (
+      !line.includes('"event_msg"') ||
+      !(line.includes("task_started") || line.includes("task_complete") || line.includes("turn_aborted"))
+    ) {
+      continue;
+    }
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const at = typeof event?.timestamp === "string" ? parseRolloutTimestamp(event.timestamp) : null;
+    const payload = event?.payload ?? null;
+    const type = payload && typeof payload === "object" ? payload.type : null;
+    if (event?.type !== "event_msg") continue;
+    if (type === "task_started") {
+      return { state: state ?? "running", startedAt: at, finishedAt, lastMessage };
+    }
+    if (type === "task_complete" && state == null) {
+      const failed = payload.error != null;
+      state = failed ? "failed" : "finished";
+      finishedAt = at;
+      if (!failed) {
+        const message = payload.last_agent_message;
+        lastMessage =
+          typeof message === "string" && message.trim() !== "" ? takeChars(message.trim(), LAST_MESSAGE_CHARS) : null;
+      }
+    } else if (type === "turn_aborted" && state == null) {
+      state = "aborted";
+      finishedAt = at;
+    }
+  }
+  if (state != null) return { state, startedAt: null, finishedAt, lastMessage };
+  return IDLE_RUN;
 }
 
 /** 秒或毫秒都转成毫秒（线程表的时间列在不同版本里单位不一样）。 */
@@ -627,54 +654,161 @@ function openThreadDb(home) {
   return null;
 }
 
-/** 从 Codex 线程表找首条消息带 `[T-N]` 的对话（不含已归档），新的在前。读不到数据库时为空。 */
-export function linkedRuns(home) {
+const validThreadId = (id) => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id);
+
+function manualLinks(task) {
+  const raw = task.extra?.get("linkedThreads");
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return new Map();
+  return new Map(Object.entries(raw).filter(([id, at]) => validThreadId(id) && Number.isSafeInteger(at) && at >= 0));
+}
+
+// 侧栏改名追加在索引末尾。同一名称索引在轮询期间复用，避免每次遍历全部会话。
+let nameIndex;
+function threadNames(home) {
+  const file = path.join(home, "session_index.jsonl");
+  try {
+    const { size, mtimeMs } = fs.statSync(file);
+    if (nameIndex?.file === file && nameIndex.size === size && nameIndex.mtimeMs === mtimeMs) return nameIndex.names;
+    const names = new Map();
+    for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      try {
+        const { id, thread_name } = JSON.parse(line);
+        if (validThreadId(id) && typeof thread_name === "string" && thread_name.trim()) names.set(id, cleanTitle(thread_name));
+      } catch {}
+    }
+    nameIndex = { file, size, mtimeMs, names };
+    return names;
+  } catch {
+    return new Map();
+  }
+}
+
+function threadQuery(columns) {
+  const column = (name) => columns.includes(name) ? name : `NULL AS ${name}`;
+  const active = columns.includes("archived") ? "(archived = 0 OR archived IS NULL)" : "1";
+  const fields = ["title", "cwd", "updated_at", "rollout_path", "first_user_message"].map(column);
+  return `SELECT id, ${fields.join(", ")} FROM threads WHERE ${active}`;
+}
+
+function threadInfo(row, names) {
+  return {
+    threadId: row.id,
+    title: names.get(row.id) || cleanTitle(row.title || row.first_user_message || "") || row.id,
+    cwd: String(row.cwd ?? ""),
+    updatedAt: toMs(Number(row.updated_at) || 0),
+  };
+}
+
+function matchesThread(row, names, words) {
+  if (!words.length) return true;
+  const fields = [names.get(row.id), row.title, row.first_user_message, row.cwd, row.id]
+    .filter(Boolean).map((value) => String(value).toLowerCase());
+  return words.every((word) => fields.some((field) => {
+    let from = 0;
+    for (const char of word) {
+      const pos = field.indexOf(char, from);
+      if (pos < 0) return false;
+      from = pos + char.length;
+    }
+    return true;
+  }));
+}
+
+function searchThreads(home, task, { query = "", page = 0 }) {
+  if (typeof query !== "string" || query.length > 200 || !Number.isSafeInteger(page) || page < 0) {
+    throw new Error("会话搜索参数无效");
+  }
   const opened = openThreadDb(home);
-  if (!opened) return [];
+  if (!opened) throw new Error("暂时无法读取本机会话，请打开 Codex 后重试");
   const { db, columns } = opened;
   try {
-    const has = (column) => columns.includes(column);
-    if (!has("first_user_message")) return [];
-    const column = (name) => (has(name) ? name : `NULL AS ${name}`);
-    const archived = has("archived") ? " AND (archived = 0 OR archived IS NULL)" : "";
-    const order = has("updated_at") ? " ORDER BY updated_at DESC" : "";
-    const sql = `SELECT id, ${column("title")}, ${column("cwd")}, ${column("updated_at")}, ${column("rollout_path")}, first_user_message FROM threads WHERE instr(first_user_message, '[T-') > 0${archived}${order} LIMIT ${MAX_LINKED_THREADS}`;
-    let rows;
-    try {
-      rows = db.prepare(sql).all();
-    } catch {
-      return [];
+    const names = threadNames(home);
+    const links = manualLinks(task);
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const rows = db.prepare(threadQuery(columns) + " ORDER BY updated_at DESC, id DESC");
+    const threads = [];
+    let offset = page * 20;
+    for (const row of rows.iterate()) {
+      if (!validThreadId(row.id) || !matchesThread(row, names, words)) continue;
+      if (offset-- > 0) continue;
+      if (threads.length === 20) return { threads, hasMore: true };
+      const linked = links.has(row.id) || taskMarkerId(row.first_user_message ?? "") === task.id;
+      threads.push({ ...threadInfo(row, names), linked });
     }
-    const runs = [];
-    for (const row of rows) {
-      const message = String(row.first_user_message ?? "");
-      const taskId = taskMarkerId(message);
-      if (taskId == null) continue;
-      const rollout = typeof row.rollout_path === "string" && row.rollout_path !== "" ? row.rollout_path : null;
-      const runState = rollout ? rolloutRunState(rollout) : IDLE_RUN;
-      const rawTitle = String(row.title ?? "");
-      const title =
-        rawTitle.trim() === ""
-          ? takeChars(message.split("\n")[0].replace(/\r$/, ""), MAX_TITLE_CHARS)
-          : rawTitle;
-      const updated = Number(row.updated_at ?? 0);
-      runs.push({
-        taskId,
-        threadId: String(row.id ?? ""),
-        title,
-        cwd: String(row.cwd ?? ""),
-        state: runState.state,
-        updatedAt: toMs(Number.isFinite(updated) ? updated : 0),
-        startedAt: runState.startedAt,
-        finishedAt: runState.finishedAt,
-        lastMessage: runState.lastMessage,
-      });
+    return { threads, hasMore: false };
+  } finally {
+    db.close();
+  }
+}
+
+function changeLinks(dir, home, id, ids, remove) {
+  if (!Array.isArray(ids) || !ids.length || ids.length > MAX_LINKED_THREADS || !ids.every(validThreadId)) {
+    throw new Error("请选择 1 至 500 个有效会话");
+  }
+  const task = readTask(dir, id);
+  const links = manualLinks(task);
+  if (remove) {
+    for (const key of ids) links.delete(key);
+  } else {
+    const opened = openThreadDb(home);
+    if (!opened) throw new Error("暂时无法读取本机会话");
+    const { db, columns } = opened;
+    try {
+      const find = db.prepare(threadQuery(columns) + " AND id = ?");
+      const now = nowMs();
+      for (const key of ids) {
+        const row = find.get(key);
+        if (!row) throw new Error("所选会话已归档或不存在，请重新选择");
+        if (!links.has(key) && taskMarkerId(row.first_user_message ?? "") !== id) links.set(key, now);
+      }
+    } finally {
+      db.close();
+    }
+    if (links.size > MAX_LINKED_THREADS) throw new Error("每个任务最多手动关联 500 个会话");
+  }
+  if (taskSnapshot(readTask(dir, id)) !== taskSnapshot(task)) throw new Error("任务已更改，请刷新后重新选择");
+  patchTask(dir, task, { linkedThreads: links });
+}
+
+/** 手动关联不受最近 500 条带编号会话的限制。读不到的关联仍可解除，也不能算作完成。 */
+export function linkedRuns(home, tasks = []) {
+  const manual = new Map(tasks.map((task) => [task.id, manualLinks(task)]));
+  const runs = [];
+  const opened = openThreadDb(home);
+  const names = threadNames(home);
+  const byId = new Map();
+  function readRun(row) {
+    if (!byId.has(row.id)) {
+      const state = row.rollout_path ? rolloutRunState(row.rollout_path) : IDLE_RUN;
+      byId.set(row.id, { ...threadInfo(row, names), ...state });
+    }
+    return byId.get(row.id);
+  }
+  try {
+    let find;
+    if (opened) {
+      const { db, columns } = opened;
+      const sql = threadQuery(columns);
+      find = db.prepare(sql + " AND id = ?");
+      if (columns.includes("first_user_message")) {
+        const rows = db.prepare(sql + " AND instr(first_user_message, '[T-') > 0 ORDER BY updated_at DESC, id DESC LIMIT ?");
+        for (const row of rows.iterate(MAX_LINKED_THREADS)) {
+          const taskId = taskMarkerId(row.first_user_message);
+          if (!validThreadId(row.id) || !taskId || manual.get(taskId)?.has(row.id)) continue;
+          runs.push({ taskId, ...readRun(row) });
+        }
+      }
+    }
+    for (const [taskId, links] of manual) {
+      for (const [threadId, linkedAt] of links) {
+        const row = byId.has(threadId) ? null : find?.get(threadId);
+        const run = byId.get(threadId) ?? (row ? readRun(row) : null);
+        runs.push({ taskId, threadId, linkedAt, ...(run ?? { ...IDLE_RUN, state: "unavailable", title: names.get(threadId) || threadId }) });
+      }
     }
     return runs;
   } finally {
-    try {
-      db.close();
-    } catch {}
+    opened?.db.close();
   }
 }
 
@@ -854,7 +988,7 @@ async function openLink(url) {
 /**
  * 按对话的进展推任务状态。只看「进入当前状态之后」发生的事，手动挪过的状态不会被旧事件拽回去：
  * - 有回合在跑，且开始于进入当前状态之后：收集 / 待办 / 待验收 → 进行中。
- * - 没有回合在跑，最近一次正常结束在进入当前状态之后：收集 / 待办 / 进行中 → 待验收。
+ * - 没有回合在跑，手动关联都已正常完成，且有完成事件晚于关联和当前状态：收集 / 待办 / 进行中 → 待验收。
  *
  * 卡住、完成、已取消不自动动。
  */
@@ -862,17 +996,12 @@ export function autoStatus(task, runs) {
   const linked = runs.filter((run) => run.taskId === task.id);
   const running = linked.filter((run) => run.state === "running");
   if (running.length > 0) {
-    const starts = running.map((run) => run.startedAt).filter((at) => typeof at === "number");
-    const runningSince = starts.length > 0 ? Math.max(...starts) : null;
-    const fresh = runningSince != null && runningSince > task.statusAt;
+    const fresh = running.some((run) => Math.max(run.startedAt ?? 0, run.linkedAt ?? 0) > task.statusAt);
     return fresh && ["backlog", "todo", "in_review"].includes(task.status) ? "in_progress" : null;
   }
-  const finished = linked
-    .filter((run) => run.state === "finished" && typeof run.finishedAt === "number")
-    .map((run) => run.finishedAt);
-  if (finished.length === 0) return null;
-  const latest = Math.max(...finished);
-  return latest > task.statusAt && ["backlog", "todo", "in_progress"].includes(task.status) ? "in_review" : null;
+  if (linked.some((run) => run.linkedAt != null && run.state !== "finished")) return null;
+  const fresh = linked.some((run) => run.state === "finished" && run.finishedAt > Math.max(task.statusAt, run.linkedAt ?? 0));
+  return fresh && ["backlog", "todo", "in_progress"].includes(task.status) ? "in_review" : null;
 }
 
 /** 把对话进展写回任务文件，返回改了几个。 */
@@ -884,7 +1013,7 @@ export function applyAutoStatus(dir, tasks, runs) {
     try {
       // 列表生成后用户可能已经移动了任务，按写回前的最新状态重新判断。
       const latest = readTask(dir, task.id);
-      if (latest.createdAt !== task.createdAt || autoStatus(latest, runs) !== status) continue;
+      if (taskSnapshot(latest) !== taskSnapshot(task)) continue;
       patchTask(dir, latest, { status });
       changed += 1;
     } catch {}
@@ -909,8 +1038,8 @@ function taskJson(task) {
 }
 
 function boardPayload(dir, codexHome) {
-  const runs = linkedRuns(codexHome);
   let tasks = listTasks(dir);
+  const runs = tasks.length ? linkedRuns(codexHome, tasks) : [];
   if (applyAutoStatus(dir, tasks, runs) > 0) tasks = listTasks(dir);
   // 只回传认得出任务的对话。
   const taskIds = new Set(tasks.map((task) => task.id));
@@ -1026,6 +1155,15 @@ export default function createTaskBoardBackend({
       const patch = decodePatch(rawPatch);
       const id = requireId(params);
       updateTask(dir, id, patch);
+      return ok(boardPayload(dir, home));
+    }),
+    searchThreads: method((params = {}) => ok(searchThreads(home, readTask(dir, requireId(params)), params))),
+    linkThreads: method((params = {}) => {
+      changeLinks(dir, home, requireId(params), params.threadIds, false);
+      return ok(boardPayload(dir, home));
+    }),
+    unlinkThread: method((params = {}) => {
+      changeLinks(dir, home, requireId(params), [params.threadId], true);
       return ok(boardPayload(dir, home));
     }),
     delete: method((params = {}) => {

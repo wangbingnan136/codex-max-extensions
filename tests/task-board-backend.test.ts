@@ -615,3 +615,94 @@ test("任务编号写入失败时保留旧索引，不生成意外任务或临�
   assert.deepEqual(fs.readdirSync(dir).sort(), [".tasks.json", "1.md"]);
   assert.equal(readTask(dir, 1).title, "原任务");
 });
+
+test("搜索已有会话按最近活动分页，支持侧栏改名、复合关键词、路径和 ID，排除归档", (t: any) => {
+  const home = workspace(t);
+  const api = createTaskBoardBackend({ dataDir: home, codexHome: home });
+  api.create({ task: newTask("准备发布") });
+  writeThreads(home, [
+    ["hidden", "归档", 300, "", true],
+    ["tagged", "[T-1] 自动识别", 200, "", false],
+    ...Array.from({ length: 21 }, (_, i): [string, string, number, string, boolean] =>
+      ["chat-" + i, "正文 " + i, i, "", false]),
+  ]);
+  fs.writeFileSync(path.join(home, "session_index.jsonl"),
+    '{"id":"chat-0","thread_name":"旧名称"}\nnot json\n{"id":"chat-0","thread_name":"演示文稿 PPT"}\n');
+  const first = api.searchThreads({ id: 1 });
+  assert.equal(first.threads.length, 20);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.threads[0].linked, true);
+  const last = api.searchThreads({ id: 1, page: 1 });
+  assert.equal(last.hasMore, false);
+  assert.deepEqual(last.threads.map((row: any) => row.threadId), ["chat-1", "chat-0"]);
+  const hit = api.searchThreads({ id: 1, query: "演文 ppt /repo chat-0 正文" });
+  assert.equal(hit.threads.length, 1);
+  assert.equal(hit.threads[0].title, "演示文稿 PPT");
+  assert.equal(api.searchThreads({ id: 1, query: "归档" }).threads.length, 0);
+  assert.throws(() => api.searchThreads({ id: 1, page: -1 }), /参数/);
+});
+
+test("批量关联持久化并去重，自动编号会话不重复写入，解除仅影响选中任务", (t: any) => {
+  const home = workspace(t);
+  const dir = path.join(home, "tasks");
+  const api = createTaskBoardBackend({ dataDir: home, codexHome: home });
+  api.create({ task: newTask("发布") });
+  api.create({ task: newTask("另一个任务") });
+  writeThreads(home, [
+    ["one", "未带任务标记", 10, "", false],
+    ["two", "测试", 9, "", false],
+    ["auto", "[T-1] 复核", 8, "", false],
+    ["archived", "已归档", 7, "", true],
+  ]);
+  const dbFile = path.join(home, "state_5.sqlite");
+  const before = fs.readFileSync(dbFile);
+  for (const threadIds of [["one", "archived"], ["one", "missing"], ["../one"], [], ["x".repeat(129)]]) {
+    assert.throws(() => api.linkThreads({ id: 1, threadIds }));
+  }
+  assert.equal(readTask(dir, 1).extra.has("linkedThreads"), false);
+  const board = api.linkThreads({ id: 1, threadIds: ["one", "two", "two", "auto"] });
+  assert.equal(board.runs.length, 3);
+  const links = readTask(dir, 1).extra.get("linkedThreads");
+  assert.deepEqual(Object.keys(links), ["one", "two"]);
+  api.linkThreads({ id: 1, threadIds: ["one"] });
+  api.update({ id: 1, patch: { title: "新标题" } });
+  assert.deepEqual(readTask(dir, 1).extra.get("linkedThreads"), links);
+  api.linkThreads({ id: 2, threadIds: ["one"] });
+  const reopened = createTaskBoardBackend({ dataDir: home, codexHome: home });
+  assert.equal(reopened.searchThreads({ id: 1, query: "one" }).threads[0].linked, true);
+  const unlinked = reopened.unlinkThread({ id: 1, threadId: "one" });
+  assert.deepEqual(unlinked.runs.filter((r: any) => r.threadId === "one").map((r: any) => r.taskId), [2]);
+  assert.deepEqual(fs.readFileSync(dbFile), before);
+  fs.renameSync(dbFile, dbFile + ".offline");
+  assert.ok(reopened.list().runs.every((r: any) => r.state === "unavailable"));
+  reopened.unlinkThread({ id: 1, threadId: "two" });
+  assert.equal(readTask(dir, 1).extra.has("linkedThreads"), false);
+});
+
+test("手动关联旧结果不送验，多个会话全部正常结束才送验，手动状态优先", async (t: any) => {
+  const { zstdCompressSync } = await import("node:zlib");
+  const home = workspace(t);
+  const file = path.join(home, "a.jsonl");
+  const compressed = path.join(home, "b.jsonl.zst");
+  const complete = (year: number) => event(year + "-01-01T00:00:00Z", { type: "task_complete" });
+  fs.writeFileSync(file, complete(2020));
+  fs.writeFileSync(compressed, zstdCompressSync(complete(2021)));
+  writeThreads(home, [["a", "A", 2, file, false], ["b", "B", 1, compressed, false]]);
+  const api = createTaskBoardBackend({ dataDir: home, codexHome: home });
+  api.create({ task: { title: "多条会话", status: "todo" } });
+  const linked = api.linkThreads({ id: 1, threadIds: ["a", "b"] });
+  assert.equal(linked.tasks[0].status, "todo");
+  assert.equal(linked.runs.find((r: any) => r.threadId === "b").state, "finished");
+  fs.writeFileSync(file, event("2090-01-01T00:00:00Z", { type: "task_started" }));
+  assert.equal(api.list().tasks[0].status, "in_progress");
+  fs.writeFileSync(compressed, zstdCompressSync(complete(2091) + "\n"));
+  for (const content of [event("2091-01-01T00:00:00Z", { type: "turn_aborted" }),
+    event("2091-01-01T00:00:00Z", { type: "task_complete", error: "failed" }), ""]) {
+    fs.writeFileSync(file, content);
+    assert.equal(api.list().tasks[0].status, "in_progress");
+  }
+  fs.writeFileSync(file, complete(2092));
+  assert.equal(api.list().tasks[0].status, "in_review");
+  api.update({ id: 1, patch: { status: "done" } });
+  assert.equal(api.list().tasks[0].status, "done");
+});

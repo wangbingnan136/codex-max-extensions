@@ -169,6 +169,7 @@
     failed: { label: "已失败", tone: "warn" },
     aborted: { label: "已中断", tone: "warn" },
     idle: { label: "未开始", tone: "idle" },
+    unavailable: { label: "不可用", tone: "warn" },
   };
 
   /** 认回这个任务的 Codex 对话，最近有动静的在前。 */
@@ -270,7 +271,7 @@
         if (pageActive && own === generation) renderCodexPlusTaskBoard();
       }
     };
-    if (action !== "update") return run();
+    if (!["update", "linkThreads", "unlinkThread"].includes(action)) return run();
     const previous = state.writeQueue || Promise.resolve();
     const write = previous.catch(() => {}).then(run);
     state.writeQueue = write;
@@ -418,9 +419,9 @@
           </div>
         </div>
         ${codexPlusTaskStartSection(task, runs)}
+        ${codexPlusTaskRunList(runs)}
         <div class="codex-plus-task-section-head"><label for="codex-plus-task-body">描述</label>${checklist.total ? `<span title="正文里的 - [ ] 清单">清单 ${checklist.done}/${checklist.total}</span>` : ""}</div>
         <textarea id="codex-plus-task-body" class="codex-plus-task-body-input" data-codex-task-field="body" placeholder="要做什么、为什么、做到什么程度算完。支持 Markdown，- [ ] 写清单。">${escapeHtml(task.body)}</textarea>
-        ${codexPlusTaskRunList(runs)}
       </div>`;
   }
 
@@ -484,20 +485,106 @@
       </div>`;
   }
 
+  function codexPlusTaskThreadPicker(task) {
+    const dialog = document.createElement("dialog");
+    dialog.className = "codex-plus-task-picker";
+    dialog.setAttribute("aria-label", "关联已有会话");
+    dialog.innerHTML = `<header><strong>关联已有会话</strong>
+        <button type="button" class="codex-plus-task-icon-button" aria-label="关闭">${codexPlusTaskIcons.close}</button></header>
+      <p>${codexPlusTaskKey(task.id)} · ${escapeHtml(task.title)}</p>
+      <label class="codex-plus-task-search">${codexPlusTaskIcons.search}<input type="search" autofocus maxlength="200" placeholder="搜索会话名称、首条消息、路径或 ID" aria-label="搜索已有会话" spellcheck="false"></label>
+      <div class="codex-plus-task-options" role="group" aria-label="本机未归档会话"></div>
+      <footer><button type="button" data-prev>上一页</button><span aria-live="polite"></span><button type="button" data-next>下一页</button>
+        <button type="button" class="codex-plus-task-primary" disabled>关联所选</button></footer>`;
+    overlay.appendChild(dialog);
+    const input = dialog.querySelector("input");
+    const results = dialog.querySelector(".codex-plus-task-options");
+    const previous = dialog.querySelector("[data-prev]");
+    const next = dialog.querySelector("[data-next]");
+    const submit = dialog.querySelector(".codex-plus-task-primary");
+    const selected = new Set();
+    let page = 0;
+    let request = 0;
+    let debounce;
+    const refreshCount = () => {
+      submit.disabled = !selected.size;
+      submit.textContent = selected.size ? `关联所选（${selected.size}）` : "关联所选";
+    };
+    const search = async () => {
+      const current = ++request;
+      previous.disabled = next.disabled = true;
+      results.textContent = "正在查找会话…";
+      dialog.querySelector("footer span").textContent = `第 ${page + 1} 页`;
+      try {
+        const data = await codexPlusTaskRequest("searchThreads", { id: task.id, query: input.value, page });
+        if (!dialog.isConnected || current !== request) return;
+        previous.disabled = page === 0;
+        next.disabled = !data.hasMore;
+        results.innerHTML = data.threads.map((thread) => {
+          const key = escapeHtml(thread.threadId);
+          const title = escapeHtml(thread.title);
+          const detail = escapeHtml(thread.cwd || thread.threadId);
+          return `<label title="${title}&#10;${detail}&#10;${key}">
+            <input type="checkbox" value="${key}" ${thread.linked ? "checked disabled" : selected.has(thread.threadId) ? "checked" : ""}>
+            <span><b>${title}</b><small>${detail}</small></span>
+            <small>${thread.linked ? "已关联" : codexPlusTaskAgo(thread.updatedAt)}</small></label>`;
+        }).join("") || (input.value ? "没有匹配的会话" : "没有未归档的本机会话");
+        results.scrollTop = 0;
+      } catch (error) {
+        if (current === request && dialog.isConnected) results.textContent = error.message;
+      }
+    };
+    input.oninput = () => {
+      ++request;
+      page = 0;
+      debounce?.();
+      previous.disabled = next.disabled = true;
+      results.textContent = "正在查找会话…";
+      debounce = ctx.setTimeout(search, 180);
+    };
+    results.onchange = ({ target }) => {
+      if (target.checked) selected.add(target.value);
+      else selected.delete(target.value);
+      refreshCount();
+    };
+    previous.onclick = () => { page--; void search(); };
+    next.onclick = () => { page++; void search(); };
+    submit.onclick = async () => {
+      submit.disabled = true;
+      const saved = await codexPlusTaskRun("linkThreads", { id: task.id, threadIds: [...selected] });
+      if (!dialog.isConnected) return;
+      if (saved) dialog.close();
+      else {
+        refreshCount();
+        results.textContent = codexPlusTaskBoardState.error || "关联失败，请重试";
+      }
+    };
+    dialog.querySelector("header button").onclick = () => dialog.close();
+    dialog.onclose = () => {
+      debounce?.();
+      dialog.remove();
+    };
+    dialog.showModal();
+    void search();
+  }
+
   /** 认回这个任务的 Codex 对话：点一行跳过去。 */
   function codexPlusTaskRunList(runs) {
-    if (!runs.length) return "";
     const rows = runs.map((run) => {
       const state = codexPlusTaskRunStates[run.state] || codexPlusTaskRunStates.idle;
       const at = run.state === "running" ? run.startedAt : (run.finishedAt || run.updatedAt);
       const when = at ? `<span class="codex-plus-task-run-time" title="${escapeHtml(codexPlusTaskFullTime(at))}">${codexPlusTaskAgo(at)}</span>` : "";
       const last = run.lastMessage ? `<span class="codex-plus-task-run-last">${escapeHtml(run.lastMessage)}</span>` : "";
-      return `<button type="button" class="codex-plus-task-run" data-codex-task-thread="${escapeHtml(run.threadId)}" title="打开这个对话${run.cwd ? `（${escapeHtml(run.cwd)}）` : ""}">
+      const key = escapeHtml(run.threadId);
+      const unlink = run.linkedAt != null ? `<button type="button" class="codex-plus-task-link" data-codex-task-unlink="${key}" title="只解除关联，保留会话" aria-label="解除关联 ${escapeHtml(run.title)}">解除</button>` : "";
+      return `<div class="codex-plus-task-run-row"><button type="button" class="codex-plus-task-run" ${run.state === "unavailable" ? "disabled" : `data-codex-task-thread="${key}"`} title="打开这个对话${run.cwd ? `（${escapeHtml(run.cwd)}）` : ""}">
           <span class="codex-plus-task-run-badge" data-tone="${state.tone}">${state.label}</span>
           <span class="codex-plus-task-run-title">${escapeHtml(run.title || run.threadId)}</span>${when}${last}
-        </button>`;
+        </button>${unlink}</div>`;
     }).join("");
-    return `<div class="codex-plus-task-section-head"><span>Codex 对话</span><span>${runs.length}</span></div><div class="codex-plus-task-runs">${rows}</div>`;
+    return `<div class="codex-plus-task-section-head"><span>关联会话 · ${runs.length}</span>
+      <button type="button" class="codex-plus-task-link" data-codex-task-action="linkThreads">关联已有会话</button></div>
+      ${rows ? `<div class="codex-plus-task-runs">${rows}</div>` : ""}`;
   }
 
   function renderCodexPlusTaskStatus() {
@@ -669,6 +756,11 @@
       codexPlusTaskSetFilter(filter.getAttribute("data-codex-task-filter"));
       return;
     }
+    const unlink = target?.closest("[data-codex-task-unlink]");
+    if (unlink && state.selectedId != null) {
+      await codexPlusTaskRun("unlinkThread", { id: state.selectedId, threadId: unlink.getAttribute("data-codex-task-unlink") });
+      return;
+    }
     const thread = target?.closest("[data-codex-task-thread]");
     if (thread) {
       codexPlusTaskOpenThread(thread.getAttribute("data-codex-task-thread"));
@@ -695,6 +787,11 @@
     const button = target?.closest("[data-codex-task-action]");
     if (!button) return;
     switch (button.getAttribute("data-codex-task-action")) {
+      case "linkThreads": {
+        const task = codexPlusTasks().find((item) => item.id === state.selectedId);
+        if (task) codexPlusTaskThreadPicker(task);
+        return;
+      }
       case "reload":
         await codexPlusTaskRun("list");
         return;
@@ -776,7 +873,7 @@
 
   function codexPlusTaskHandleKeydown(event) {
     const target = event.target instanceof Element ? event.target : null;
-    if (event.isComposing) return;
+    if (event.isComposing || target?.closest(".codex-plus-task-picker")) return;
     const quickAdd = target?.closest("[data-codex-task-quick-add]");
     if (quickAdd) {
       if (event.key === "Enter") {
@@ -890,9 +987,11 @@
   function codexPlusTaskPoll() {
     const state = codexPlusTaskBoardState;
     if (!pageActive || document.hidden) return;
+    const lastWrite = state.lastWrite;
+    const writing = state.writes.size > 0;
     const own = generation;
     void codexPlusTaskRequest("list").then((payload) => {
-      if (!pageActive || own !== generation) return;
+      if (!pageActive || own !== generation || writing || lastWrite !== state.lastWrite) return;
       const data = codexPlusTaskApplyDrafts(payload);
       if (JSON.stringify([data.tasks, data.runs]) === JSON.stringify([state.data?.tasks, state.data?.runs])) return;
       state.data = data;
@@ -981,6 +1080,7 @@
       state.onRelease = null;
       const editing = document.activeElement;
       if (editing instanceof Element && editing.matches("[data-codex-task-field]")) codexPlusTaskCommitField(editing);
+      overlay?.querySelector(".codex-plus-task-picker")?.close();
       overlay?.remove();
       overlay = null;
       ctx = null;
