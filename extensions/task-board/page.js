@@ -170,6 +170,7 @@
     aborted: { label: "已中断", tone: "warn" },
     idle: { label: "未开始", tone: "idle" },
     unavailable: { label: "不可用", tone: "warn" },
+    unverified: { label: "无法核实", tone: "warn" },
   };
 
   /** 认回这个任务的 Codex 对话，最近有动静的在前。 */
@@ -504,6 +505,7 @@
     const submit = dialog.querySelector(".codex-plus-task-primary");
     const selected = new Set();
     let page = 0;
+    let token;
     let request = 0;
     let debounce;
     const refreshCount = () => {
@@ -516,8 +518,9 @@
       results.textContent = "正在查找会话…";
       dialog.querySelector("footer span").textContent = `第 ${page + 1} 页`;
       try {
-        const data = await codexPlusTaskRequest("searchThreads", { id: task.id, query: input.value, page });
+        const data = await codexPlusTaskRequest("searchThreads", { id: task.id, query: input.value, page, token });
         if (!dialog.isConnected || current !== request) return;
+        token = data.token;
         previous.disabled = page === 0;
         next.disabled = !data.hasMore;
         results.innerHTML = data.threads.map((thread) => {
@@ -537,6 +540,7 @@
     input.oninput = () => {
       ++request;
       page = 0;
+      token = undefined;
       debounce?.();
       previous.disabled = next.disabled = true;
       results.textContent = "正在查找会话…";

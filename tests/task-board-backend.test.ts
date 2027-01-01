@@ -356,9 +356,11 @@ function writeThreads(home: string, rows: Array<[string, string, number, string,
     "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, cwd TEXT, updated_at INTEGER, archived INTEGER, first_user_message TEXT);",
   );
   const insert = connection.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)");
+  connection.exec("BEGIN");
   for (const [id, message, updatedAt, rollout, archived] of rows) {
     insert.run(id, rollout, "", "/repo", updatedAt, archived ? 1 : 0, message);
   }
+  connection.exec("COMMIT");
   connection.close();
 }
 
@@ -705,4 +707,102 @@ test("手动关联旧结果不送验，多个会话全部正常结束才送验�
   assert.equal(api.list().tasks[0].status, "in_review");
   api.update({ id: 1, patch: { status: "done" } });
   assert.equal(api.list().tasks[0].status, "done");
+});
+
+test("迁移后只读最新会话库，识别新版名称、预览和时间列，忽略子会话", (t: any) => {
+  const home = workspace(t);
+  writeThreads(path.join(home, "sqlite"), [["old", "旧库", 100, "", false]]);
+  const db = new DatabaseSync(path.join(home, "state_5.sqlite"));
+  db.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, name TEXT, preview TEXT,
+    updated_at_ms INTEGER, recency_at_ms INTEGER, source TEXT, first_user_message TEXT);
+    INSERT INTO threads VALUES
+      ('a', '', '部署 ＰＰＴ', '汇报预览', 150000, 300000, 'cli', ''),
+      ('b', '', '', '最近', 200000, NULL, NULL, ''),
+      ('worker', '', '子会话', '', 400000, NULL, '{"subagent":{"thread_spawn":{}}}', '[T-1] 派工');`);
+  db.close();
+  const api = createTaskBoardBackend({ dataDir: home, codexHome: home });
+  assert.deepEqual(api.create({ task: newTask("复核") }).runs, []);
+  const all = api.searchThreads({ id: 1 }).threads;
+  assert.deepEqual(all.map((r: any) => [r.threadId, r.title, r.updatedAt]), [["a", "部署 ＰＰＴ", 300000], ["b", "最近", 200000]]);
+  assert.equal(api.searchThreads({ id: 1, query: "ppt 汇报" }).threads[0].threadId, "a");
+  assert.throws(() => api.linkThreads({ id: 1, threadIds: ["worker"] }), /不可用|不存在/);
+});
+
+test("同一轮搜索翻页不受新消息影响，提交时重新检查归档状态", (t: any) => {
+  const home = workspace(t);
+  writeThreads(home, Array.from({ length: 21 }, (_, i) => ["chat-" + i, "发布", i, "", false]));
+  const api = createTaskBoardBackend({ dataDir: home, codexHome: home });
+  api.create({ task: newTask("发布") });
+  const first = api.searchThreads({ id: 1 });
+  const db = new DatabaseSync(path.join(home, "state_5.sqlite"));
+  db.exec("UPDATE threads SET updated_at=99 WHERE id='chat-0'");
+  const last = api.searchThreads({ id: 1, page: 1, token: first.token });
+  assert.deepEqual(last.threads.map((r: any) => r.threadId), ["chat-0"]);
+  assert.equal(api.searchThreads({ id: 1, token: first.token, query: "无匹配" }).threads.length, 0);
+  assert.equal(api.searchThreads({ id: 1 }).threads[0].threadId, "chat-0");
+  db.exec("UPDATE threads SET archived=1 WHERE id='chat-0'");
+  db.close();
+  assert.throws(() => api.linkThreads({ id: 1, threadIds: ["chat-0"] }), /归档/);
+});
+
+test("较新的中断、失败、时间不明或归属不明的记录挡住送验", () => {
+  const task = sampleTask(1, "in_progress", 100);
+  const success = run(1, "finished", 110, 200);
+  const next = (state: string, at: number | null) => ({ ...run(1, state, 120, at), threadId: "second" });
+  for (const entry of [next("failed", 250), next("aborted", 200), next("aborted", null),
+    next("finished", null), next("unverified", null), { ...next("aborted", 150), linkedAt: 90 }]) {
+    assert.equal(autoStatus(task, [success, entry]), null, entry.state);
+  }
+  assert.equal(autoStatus(task, [success, next("aborted", 150)]), "in_review");
+});
+
+test("按会话核对普通与压缩日志，拒绝借用其他会话的完成状态或正文", async (t: any) => {
+  const { zstdCompressSync } = await import("node:zlib");
+  const home = workspace(t);
+  const text = (id: string) => JSON.stringify({ type: "session_meta", payload: { id } }) + "\n" +
+    event("2099-01-01T00:00:00Z", { type: "task_complete", last_agent_message: "属于 " + id });
+  fs.writeFileSync(path.join(home, "a.jsonl"), text("other"));
+  fs.writeFileSync(path.join(home, "b.jsonl.zst"), zstdCompressSync(text("b")));
+  writeThreads(home, [
+    ["a", "[T-1] 错配", 3, path.join(home, "a.jsonl"), false],
+    ["b", "[T-1] 原地压缩", 2, "b.jsonl", false],
+    ["c", "[T-1] 压缩缓存不能跨会话", 1, "b.jsonl.zst", false],
+  ]);
+  const api = createTaskBoardBackend({ dataDir: home, codexHome: home });
+  const board = api.create({ task: newTask("核对") });
+  assert.deepEqual(board.runs.map((r: any) => [r.state, r.lastMessage]),
+    [["unverified", null], ["finished", "属于 b"], ["unverified", null]]);
+  assert.equal(board.tasks[0].status, "backlog");
+});
+
+test("单独的失败事件、长工具输出和恰好对齐读取边界的回合", (t: any) => {
+  const file = path.join(workspace(t), "a.jsonl");
+  const start = event("2099-01-01T00:00:00Z", { type: "task_started" });
+  fs.writeFileSync(file, start + "\n" + event("2099-01-01T00:00:01Z", { type: "task_failed" }));
+  assert.equal(rolloutRunState(file).state, "failed");
+  for (const size of [256 * 1024, 500 * 1024]) {
+    fs.writeFileSync(file, "{}\n" + (start + "\n").padEnd(size, "x"));
+    assert.equal(rolloutRunState(file).state, "running", "工具输出不应挤掉开始事件");
+  }
+});
+
+test("精确 ID 排在模糊匹配前，其他任务的编号消息不会挤掉当前关联", (t: any) => {
+  const home = workspace(t);
+  writeThreads(home, Array.from({ length: 502 }, (_, i) => ["chat-" + i, i ? "[T-2] 其他" : "[T-1] 当前", i, "", false]));
+  const api = createTaskBoardBackend({ dataDir: home, codexHome: home });
+  api.create({ task: newTask("发布") });
+  const hit = api.searchThreads({ id: 1, query: "chat-0" }).threads[0];
+  assert.equal(hit.threadId, "chat-0");
+  assert.equal(hit.linked, true);
+  assert.deepEqual(api.list().runs.map((row: any) => row.threadId), ["chat-0"]);
+});
+
+test("末尾回合事件还未写完时，不沿用上次的成功结果", (t: any) => {
+  const file = path.join(workspace(t), "a.jsonl");
+  const complete = event("2099-01-01T00:00:00Z", { type: "task_complete" });
+  const started = event("2099-01-01T00:00:01Z", { type: "task_started" });
+  fs.writeFileSync(file, complete + "\n" + started.slice(0, -1));
+  assert.equal(rolloutRunState(file).state, "unverified");
+  fs.appendFileSync(file, "}\n");
+  assert.equal(rolloutRunState(file).state, "running");
 });

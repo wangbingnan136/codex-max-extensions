@@ -1,7 +1,7 @@
 {
   "id": "task-board",
   "name": "任务面板",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "管理任务和进度，搜索并关联多个已有 Codex 会话。解除关联会保留会话。任务和关联记录保存在本机，每个任务一个 Markdown 文件。",
   "engines": {
     "codexpp": 1

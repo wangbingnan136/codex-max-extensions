@@ -17,7 +17,7 @@ const task = (id: number, patch: Partial<Task> = {}): Task => ({ id, title: `任
 
 test("清单声明独立包、后台与全部渲染分片", () => {
   assert.equal(manifest.id, "task-board");
-  assert.equal(manifest.version, "1.2.0");
+  assert.equal(manifest.version, "1.2.1");
   assert.deepEqual(manifest.renderer, ["styles.js", "page.js", "main.js"]);
   assert.deepEqual(manifest.backend, { script: "backend/main.mjs" });
   assert.equal(manifest.permissions, undefined, "业务逻辑在拓展自己的后台里，不再注册宿主路由");
