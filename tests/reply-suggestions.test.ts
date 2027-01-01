@@ -46,7 +46,12 @@ function harness(
   messages: any[] = [],
   paragraphs: any[] = [],
   bubbles: any[] = [],
-  options: { withMutationObserver?: boolean; nodes?: any[]; frames?: Map<number, () => void> } = {},
+  options: {
+    withMutationObserver?: boolean;
+    nodes?: any[];
+    frames?: Map<number, () => void>;
+    now?: () => number;
+  } = {},
 ) {
   const intercepts = new Map<string, Function>();
   const scans: Array<() => void> = [];
@@ -87,7 +92,10 @@ function harness(
       this.record = { callback, disconnected: false, targets: [] };
       observers.push(this.record);
     }
-    observe(target: any) { this.record.targets.push(target); }
+    observe(target: any) {
+      this.record.disconnected = false;
+      this.record.targets.push(target);
+    }
     disconnect() { this.record.disconnected = true; }
   }
   const disposers: Array<() => void> = [];
@@ -111,7 +119,7 @@ function harness(
     },
   };
   const expose = new Function(
-    "codexPlus", "document", "MutationObserver", "requestAnimationFrame", "cancelAnimationFrame",
+    "codexPlus", "document", "MutationObserver", "requestAnimationFrame", "cancelAnimationFrame", "Date",
     `${source}\nreturn { codexPlusReplySuggestionsInject, codexPlusReplySuggestionsParse, codexPlusReplySuggestionsHideMarkers };`,
   )(
     { extension: (apply: (value: typeof ctx) => void) => apply(ctx) },
@@ -122,6 +130,7 @@ function harness(
       fn(); return 0;
     },
     (id: number) => options.frames?.delete(id),
+    { now: options.now ?? Date.now },
   ) as {
     codexPlusReplySuggestionsInject: (params: any) => any;
     codexPlusReplySuggestionsParse: (text: string) => string[];
@@ -746,6 +755,7 @@ function domNode(tag = "div", attrs: Record<string, string> = {}, className = ""
     selector.split(",").some((raw) => {
       const part = raw.trim();
       if (!part) return false;
+      if (part === '[class*="PlainMessage-"]') return node.className.includes("PlainMessage-");
       if (part === ".thread-scroll-container") return String(node.className || "").split(/\s+/).includes("thread-scroll-container");
       if (part === '[contenteditable="true"]') return node.getAttribute("contenteditable") === "true";
       if (part === "textarea:not([disabled]):not([readonly])") {
@@ -787,6 +797,32 @@ function domNode(tag = "div", attrs: Record<string, string> = {}, className = ""
   node.querySelector = (selector: string) => node.querySelectorAll(selector)[0] || null;
   return node;
 }
+
+test("侧边聊天挂载多层纯文本气泡时，只清理正文末尾的完整指令，保留行内代码和展开按钮", () => {
+  const h = harness([], [], [], { withMutationObserver: true });
+  const bubble = domNode("div", { "data-user-message-bubble": "true" });
+  const wrap = bubble.appendChild(domNode());
+  const plain = wrap.appendChild(domNode("div", {}, "PlainMessage-test whitespace-pre-wrap"));
+  const original = "1\n\n" + instructionText();
+  const tail = { nodeType: 3, nodeValue: original, parentElement: plain };
+  plain.childNodes = [tail];
+  Object.defineProperty(bubble, "textContent", { get: () => tail.nodeValue });
+  const update = () => h.observers[0].callback([{ type: "characterData", target: tail }]);
+  update();
+  assert.equal(tail.nodeValue, "1");
+  const code = plain.appendChild(domNode("code"));
+  code.textContent = original;
+  plain.childNodes.unshift(code);
+  bubble.appendChild(domNode("button"));
+  tail.nodeValue = "修改后\n\n" + legacyInstruction;
+  update();
+  assert.equal(tail.nodeValue, "修改后");
+  assert.equal(code.textContent, original);
+  tail.nodeValue = "1\n\n[[codex-max-next-instruction]] 只是示例";
+  update();
+  h.dispose();
+  assert.equal(tail.nodeValue, "1\n\n[[codex-max-next-instruction]] 只是示例");
+});
 
 test("主对话与侧边聊天并存时：建议只在各自分栏显示，点击主对话建议不会飞进侧边聊天", () => {
   const mainSurface = domNode("main", { "data-app-shell-main-surface": "true" });
@@ -1058,4 +1094,125 @@ test("流式正文变化不排刷新，新消息出现和完成时照常刷新",
   draw();
   assert.equal(h.container.children.length, 0, "新消息出现后旧建议立即消失");
   h.dispose();
+});
+
+test("观察器正常且对话根稳定时，空闲不再定时全文扫描，局部新气泡和节点复用照常处理", () => {
+  let now = 100000;
+  const paragraphs: any[] = [];
+  const h = harness([], paragraphs, [], { withMutationObserver: true, now: () => now });
+  const queries: string[] = [];
+  const original = h.document.querySelectorAll;
+  h.document.querySelectorAll = (selector: string) => {
+    queries.push(selector);
+    return original(selector);
+  };
+  const fullScanQueries = () => queries.filter(selector => selector !== ".thread-scroll-container");
+
+  for (const elapsed of [1000, 5000, 5001, 6000, 11000]) {
+    now += elapsed;
+    h.refresh();
+    h.intervals[0]();
+    assert.deepEqual(fullScanQueries(), [], `稳定空闲 ${elapsed}ms 后不应扫描全文或隐藏标签`);
+    queries.length = 0;
+  }
+  assert.equal(h.observers[0].disconnected, false);
+
+  const body = fakeNode("p");
+  body.textContent = "新回复正文";
+  const spacer = fakeNode("span");
+  spacer.setAttribute("data-markdown-copy", "blank-lines");
+  spacer.textContent = "\n\n";
+  const marker = fakeNode("p");
+  marker.textContent = instructionText();
+  const nodes = [body, spacer, marker];
+  for (const [index, node] of nodes.entries()) {
+    node.nodeType = 1;
+    node.previousElementSibling = nodes[index - 1] || null;
+    node.nextElementSibling = nodes[index + 1] || null;
+  }
+  const newReply = fakeNode("div");
+  newReply.nodeType = 1;
+  newReply.setAttribute("data-response-annotation-target", "new-msg");
+  newReply.closest = (selector: string) => selector.includes("data-response-annotation-target") ? newReply : null;
+  newReply.querySelectorAll = (selector: string) => {
+    if (selector.endsWith(" p")) return [body, marker];
+    if (selector === "[data-codex-plus-reply-hidden]" || selector === "[data-codex-plus-reply-before-hidden]") {
+      const match = /^\[([^\]]+)\]$/.exec(selector)![1];
+      return nodes.filter(node => node.hasAttribute(match));
+    }
+    return [];
+  };
+  h.observers[0].callback([{ type: "childList", target: newReply, addedNodes: [newReply], removedNodes: [] }]);
+  assert.equal(marker.hasAttribute("data-codex-plus-reply-hidden"), true, "新气泡里的控制段由局部观察立即隐藏");
+  assert.equal(spacer.hasAttribute("data-codex-plus-reply-hidden"), true);
+  assert.equal(body.getAttribute("data-codex-plus-reply-before-hidden"), "true");
+  assert.deepEqual(fullScanQueries(), [], "局部变更不升级成全文扫描");
+
+  marker.textContent = "虚拟列表复用后的正文";
+  marker.closest = newReply.closest;
+  h.observers[0].callback([{ type: "characterData", target: marker, addedNodes: [], removedNodes: [] }]);
+  assert.equal(marker.hasAttribute("data-codex-plus-reply-hidden"), false, "复用到普通正文后恢复可见");
+  assert.equal(spacer.hasAttribute("data-codex-plus-reply-hidden"), false);
+  assert.equal(body.hasAttribute("data-codex-plus-reply-before-hidden"), false);
+  assert.deepEqual(fullScanQueries(), []);
+  marker.textContent = "[[next:只更新属性]]";
+  newReply.textContent = marker.textContent;
+  h.observers[0].callback([{ type: "attributes", attributeName: "data-response-annotation-target", target: newReply }]);
+  assert.equal(marker.hasAttribute("data-codex-plus-reply-hidden"), true, "后补回复标识时只清理对应气泡");
+  assert.deepEqual(fullScanQueries(), []);
+  h.dispose();
+});
+
+test("没有 MutationObserver 时，扫描和定时器仍兜底隐藏新增控制标记", () => {
+  const paragraphs: any[] = [];
+  const h = harness([], paragraphs, [], { withMutationObserver: false });
+  let hiddenQueries = 0;
+  const original = h.document.querySelectorAll;
+  h.document.querySelectorAll = (selector: string) => {
+    if (selector === "[data-codex-plus-reply-hidden]") hiddenQueries++;
+    return original(selector);
+  };
+  const marker = fakeNode("p");
+  marker.textContent = instructionText();
+  paragraphs.push(marker);
+  h.intervals[0]();
+  assert.equal(marker.hasAttribute("data-codex-plus-reply-hidden"), true);
+  assert.ok(hiddenQueries > 0, "无观察器时仍走全文兜底扫描");
+  h.dispose();
+  assert.equal(marker.hasAttribute("data-codex-plus-reply-hidden"), false);
+});
+
+test("切换对话根、移除所有根和恢复根时，观察器重新连接并补扫，卸载后断开", () => {
+  const paragraphs: any[] = [];
+  const h = harness([], paragraphs, [], { withMutationObserver: true });
+  const firstRoot = h.observers[0].targets[0];
+  const secondRoot = fakeNode("div");
+  let roots = [firstRoot];
+  const original = h.document.querySelectorAll;
+  h.document.querySelectorAll = (selector: string) => {
+    if (selector === ".thread-scroll-container") return roots;
+    return original(selector);
+  };
+  const marker = fakeNode("p");
+  marker.textContent = instructionText();
+  paragraphs.push(marker);
+
+  roots = [secondRoot];
+  h.refresh();
+  assert.equal(h.observers[0].targets.at(-1), secondRoot, "切换后观察新对话根");
+  assert.equal(h.observers[0].disconnected, false);
+  assert.equal(marker.hasAttribute("data-codex-plus-reply-hidden"), true, "换根时补扫新挂载内容");
+
+  roots = [];
+  h.refresh();
+  assert.equal(h.observers[0].disconnected, true, "没有对话根时断开观察器");
+
+  roots = [secondRoot];
+  h.refresh();
+  assert.equal(h.observers[0].targets.at(-1), secondRoot, "对话根恢复后重新观察");
+  assert.equal(h.observers[0].disconnected, false);
+
+  h.dispose();
+  assert.equal(h.observers[0].disconnected, true, "卸载时断开观察器");
+  assert.equal(marker.hasAttribute("data-codex-plus-reply-hidden"), false, "卸载时恢复隐藏标记");
 });

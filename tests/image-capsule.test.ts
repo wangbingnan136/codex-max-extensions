@@ -226,7 +226,7 @@ test("先筛选明确引用的历史图片，早期编号不会被最近的无�
 
 test("manifest declares image-capsule renderer cleanly", () => {
   assert.equal(manifest.id, "image-capsule");
-  assert.equal(manifest.version, "2.0.6");
+  assert.equal(manifest.version, "2.0.7");
   assert.deepEqual(manifest.renderer, ["main.js"]);
 });
 
@@ -470,6 +470,64 @@ test("does not touch structured Codex control envelopes", () => {
     poolEntries: [{ refKey: "k1", num: 1, localPath: "/tmp/a.png", chipConfirmed: true }],
   });
   assert.equal(next, params);
+});
+
+test("PlainMessage 跨文本、行内代码和已渲染胶囊隐藏映射，重复扫描不影响正文和后文", () => {
+  const core = loadCore();
+  const map = core.codexPlusImageCapsuleBuildMapBlock({ currentImages: [{ number: 2, filename: "a.png" }] });
+  const nodes: any[] = [];
+  const element = (tagName: string, textContent: string) => ({
+    tagName, textContent, nodeType: 1, matches: () => false,
+    getAttribute: () => null as string | null,
+  });
+  const text = (nodeValue: string): any => ({
+    nodeType: 3, nodeValue,
+    splitText(at: number) {
+      const rest = text(this.nodeValue.slice(at));
+      this.nodeValue = this.nodeValue.slice(0, at);
+      nodes.splice(nodes.indexOf(this) + 1, 0, rest);
+      return rest;
+    },
+    replaceWith(el: any) { nodes.splice(nodes.indexOf(this), 1, el); },
+  });
+  const plain = {
+    childNodes: nodes, closest: () => null,
+    ownerDocument: { createElement: () => ({
+      ...element("SPAN", ""), matches: (s: string) => s.includes("image-map-text"),
+      setAttribute() {}, append(child: any) { this.textContent = child.nodeValue; },
+    }) },
+  };
+  const bubble = {
+    get textContent() { return nodes.map(n => n.nodeValue ?? n.textContent).join(""); },
+    querySelector: (s: string) => s.includes("PlainMessage-") ? plain : null,
+    querySelectorAll: () => [],
+  };
+  const render = (value: string) => {
+    nodes.length = 0;
+    value.split("`").forEach((s, i) => nodes.push(i % 2 ? element("CODE", s) : text(s)));
+  };
+  const before = "[Image #2] 好的 `行内代码`";
+  const after = "\n保留后文";
+  render(before + "\n\n" + map + after);
+  const row = nodes.find(node => node.nodeValue?.includes("Attached image 1"));
+  const [first, last] = row.nodeValue.split("[Image #1]");
+  nodes.splice(nodes.indexOf(row), 1, text(first), {
+    ...element("SPAN", ""), getAttribute: (name: string) => name === "data-codex-plus-inline-img" ? "1" : null,
+  }, text(last));
+  for (let pass = 0; pass < 2; pass++) {
+    const found = core.codexPlusImageCapsuleFindRenderedMap(bubble);
+    assert.deepEqual(Array.from(core.codexPlusImageCapsuleMappedNumbers(found.text)), [2]);
+    assert.equal(nodes.filter(n => !found.blocks.includes(n)).map(n => n.nodeValue ?? n.textContent).join(""),
+      "[Image #2] 好的 行内代码" + after);
+  }
+  for (const example of [map.slice(0, -1), "```text\n" + map + "\n```", map + " 用户示例"]) {
+    nodes.splice(0, nodes.length, text(example));
+    assert.equal(core.codexPlusImageCapsuleFindRenderedMap(bubble).blocks.length, 0);
+    assert.equal(nodes[0].nodeValue, example);
+  }
+  const [left, right] = map.split("a.png");
+  nodes.splice(0, nodes.length, text(left), element("BUTTON", "用户操作"), text(right));
+  assert.equal(core.codexPlusImageCapsuleFindRenderedMap(bubble).blocks.length, 0);
 });
 
 test("CommonMark 把结束语并入最后一个列表项时仍能识别完整映射，保留混合正文", () => {
