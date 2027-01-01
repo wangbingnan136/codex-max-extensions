@@ -274,9 +274,11 @@ function codexPlusReplySuggestionsQueryAll(root, selector) {
 }
 
 function codexPlusReplySuggestionsCleanPlainTextBubble(bubble, hide) {
-  // Rich-text paragraphs are handled separately. Only edit a plain text node at the end of a bubble.
-  if (bubble.querySelector?.("p, pre, code")) return;
-  const nodes = bubble.childNodes;
+  // 侧聊和新版主对话把正文包在 PlainMessage 里，展开按钮和行内代码都可能与正文并存。
+  const plain = bubble.querySelector?.('[class*="PlainMessage-"]');
+  if (plain?.closest?.("p, pre, code, blockquote, [contenteditable]")) return;
+  if (!plain && bubble.querySelector?.("p, pre, code")) return;
+  const nodes = (plain || bubble).childNodes;
   const tail = nodes?.[nodes.length - 1];
   if (tail?.nodeType !== 3) return;
   const previous = codexPlusReplySuggestionsEditedText.get(tail);

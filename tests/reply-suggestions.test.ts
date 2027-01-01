@@ -746,6 +746,7 @@ function domNode(tag = "div", attrs: Record<string, string> = {}, className = ""
     selector.split(",").some((raw) => {
       const part = raw.trim();
       if (!part) return false;
+      if (part === '[class*="PlainMessage-"]') return node.className.includes("PlainMessage-");
       if (part === ".thread-scroll-container") return String(node.className || "").split(/\s+/).includes("thread-scroll-container");
       if (part === '[contenteditable="true"]') return node.getAttribute("contenteditable") === "true";
       if (part === "textarea:not([disabled]):not([readonly])") {
@@ -787,6 +788,32 @@ function domNode(tag = "div", attrs: Record<string, string> = {}, className = ""
   node.querySelector = (selector: string) => node.querySelectorAll(selector)[0] || null;
   return node;
 }
+
+test("侧边聊天挂载多层纯文本气泡时，只清理正文末尾的完整指令，保留行内代码和展开按钮", () => {
+  const h = harness([], [], [], { withMutationObserver: true });
+  const bubble = domNode("div", { "data-user-message-bubble": "true" });
+  const wrap = bubble.appendChild(domNode());
+  const plain = wrap.appendChild(domNode("div", {}, "PlainMessage-test whitespace-pre-wrap"));
+  const original = "1\n\n" + instructionText();
+  const tail = { nodeType: 3, nodeValue: original, parentElement: plain };
+  plain.childNodes = [tail];
+  Object.defineProperty(bubble, "textContent", { get: () => tail.nodeValue });
+  const update = () => h.observers[0].callback([{ type: "characterData", target: tail }]);
+  update();
+  assert.equal(tail.nodeValue, "1");
+  const code = plain.appendChild(domNode("code"));
+  code.textContent = original;
+  plain.childNodes.unshift(code);
+  bubble.appendChild(domNode("button"));
+  tail.nodeValue = "修改后\n\n" + legacyInstruction;
+  update();
+  assert.equal(tail.nodeValue, "修改后");
+  assert.equal(code.textContent, original);
+  tail.nodeValue = "1\n\n[[codex-max-next-instruction]] 只是示例";
+  update();
+  h.dispose();
+  assert.equal(tail.nodeValue, "1\n\n[[codex-max-next-instruction]] 只是示例");
+});
 
 test("主对话与侧边聊天并存时：建议只在各自分栏显示，点击主对话建议不会飞进侧边聊天", () => {
   const mainSurface = domNode("main", { "data-app-shell-main-surface": "true" });

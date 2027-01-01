@@ -14,6 +14,7 @@ const codexPlusImageCapsuleLegacyMapOpening = `${codexPlusImageCapsuleMapMarker}
 const codexPlusImageCapsuleLegacyMapClosing = "Always resolve every [Image #N], 图片N, or 图N mentioned by the user to its exact mapped image above.";
 const codexPlusImageCapsuleStyleId = "codex-plus-image-capsule-style";
 const codexPlusImageCapsuleHiddenAttr = "data-codex-plus-image-map-hidden";
+const codexPlusImageCapsuleMapTextAttr = "data-codex-plus-image-map-text";
 // 打在被藏掉的映射块的前一个元素上，样式据此去掉它的下边距。不用 :has() 配相邻兄弟的写法选它：
 // 那种写法会被浏览器拿去试页面上每一个元素，之后页面任何一处增删节点都要重算几百个元素的样式。
 const codexPlusImageCapsuleBeforeHiddenAttr = "data-codex-plus-image-map-before-hidden";
@@ -364,8 +365,59 @@ function codexPlusImageCapsuleSyncBeforeHidden(root, hiddenBlocks) {
   }
 }
 
-function codexPlusImageCapsuleFindRenderedMap(bubble) {
+// PlainMessage 把反引号内的文字渲染成 code。按原文校验整段，避免误藏用户写的标记或代码示例。
+function codexPlusImageCapsulePlainMap(root) {
+  if (root.closest?.("p, pre, code, blockquote, [contenteditable]")) return null;
+  let text = "";
+  const parts = [];
+  for (const node of root.childNodes) {
+    const start = text.length;
+    if (node.nodeType === 3) text += node.nodeValue;
+    else if (node.tagName === "CODE") text += "`" + node.textContent + "`";
+    else if (node.matches?.(`[${codexPlusImageCapsuleMapTextAttr}]`)) text += node.textContent;
+    else {
+      const number = node.getAttribute?.(codexPlusImageCapsuleChipAttr);
+      text += number ? `[Image #${number}]` : "\uFFFC";
+    }
+    if (text.length > start) parts.push({ node, start, end: text.length });
+  }
+  const ranges = codexPlusImageCapsuleMapBlockRanges(text)
+    .filter(({ start, end }) => !text.slice(start, end).includes("\uFFFC"));
+  if (!ranges.length) return null;
+  const blocks = [];
+  // 从后向前分割，只包装命中的文字，保持行内节点和正文原位，下一次扫描可复用。
+  for (const range of ranges.toReversed()) {
+    // Codex 拼接文本项时可能额外插入一行分隔。
+    const start = range.start - (text.endsWith("\r\n", range.start) ? 2 : text.endsWith("\n", range.start) ? 1 : 0);
+    for (const part of parts) {
+      if (part.end <= start || part.start >= range.end) continue;
+      if (part.node.nodeType !== 3) {
+        blocks.push(part.node);
+        continue;
+      }
+      const from = Math.max(0, start - part.start);
+      const piece = part.node.splitText(from);
+      const length = range.end - part.start - from;
+      if (piece.nodeValue.length > length) piece.splitText(length);
+      const span = root.ownerDocument.createElement("span");
+      span.setAttribute(codexPlusImageCapsuleMapTextAttr, "");
+      piece.replaceWith(span);
+      span.append(piece);
+      blocks.push(span);
+    }
+  }
+  return { blocks, text: ranges.map(({ start, end }) => text.slice(start, end)).join("\n") };
+}
+
+function codexPlusImageCapsuleFindRenderedMap(bubble, text = bubble.textContent) {
   const none = { blocks: [], text: "" };
+  if (text?.includes(codexPlusImageCapsuleMapMarker)) {
+    const plain = bubble.querySelector('[class*="PlainMessage-"]');
+    if (plain || !bubble.querySelector("p, pre, code")) {
+      const map = codexPlusImageCapsulePlainMap(plain || bubble);
+      if (map) return map;
+    }
+  }
   const normalize = (value) => String(value || "").replaceAll(String.fromCharCode(96), "").replace(/\s+/g, " ").trim();
   const openings = [codexPlusImageCapsuleMapOpening, codexPlusImageCapsuleLegacyMapOpening].map(normalize);
   const closing = normalize(codexPlusImageCapsuleMapClosing);
@@ -923,7 +975,6 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
     const activeComposers = new Set();
     const historyByConv = new Map(); // 每个会话只保留编号、文件名和消息 ID。
     const recentPoolsByConv = new Map(); // convId -> { savedAt, entries: [...] }
-    const editedPlainNodes = new Map();
     const fallbackMarked = new Set();
 
     let hoverPopup = null;
@@ -1393,7 +1444,7 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
         const text = bubble.textContent;
         if (typeof text === "string" && !text.includes(codexPlusImageCapsuleMapMarker)
           && !text.includes("[Image #") && !bubble.querySelector(".codex-plus-sent-img-chip")) continue;
-        const map = codexPlusImageCapsuleFindRenderedMap(bubble);
+        const map = codexPlusImageCapsuleFindRenderedMap(bubble, text);
         const preceding = map.blocks[0]?.previousElementSibling;
         if (preceding?.getAttribute("data-markdown-copy") === "blank-lines") {
           map.blocks.unshift(preceding);
@@ -1403,20 +1454,6 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
             block.setAttribute(codexPlusImageCapsuleHiddenAttr, "true");
           }
           hiddenNow.add(block);
-        }
-
-        // 纯文本气泡兜底隐藏
-        if (!bubble.querySelector("p, pre, code")) {
-          for (const node of [...bubble.childNodes]) {
-            if (node.nodeType !== 3) continue;
-            const prevEdit = editedPlainNodes.get(node);
-            if (prevEdit && node.nodeValue === prevEdit.cleaned) continue;
-            const original = node.nodeValue || "";
-            if (!original.includes(codexPlusImageCapsuleMapMarker)) continue;
-            const cleaned = codexPlusImageCapsuleStripMapLines(original);
-            editedPlainNodes.set(node, { original, cleaned });
-            node.nodeValue = cleaned;
-          }
         }
 
         // 把已发用户气泡里的 [Image #N] 渲染为紧凑胶囊，并关联同条消息的缩略图（点击调用原生放大）
@@ -1728,10 +1765,9 @@ if (typeof codexPlus !== "undefined" && typeof codexPlus.extension === "function
             el.style.removeProperty("--codex-plus-thumb");
           }
         }
-        for (const [node, edit] of editedPlainNodes) {
-          if (node.isConnected && node.nodeValue === edit.cleaned) node.nodeValue = edit.original;
+        for (const span of document.querySelectorAll(`[${codexPlusImageCapsuleMapTextAttr}]`)) {
+          span.replaceWith(...span.childNodes);
         }
-        editedPlainNodes.clear();
         activeComposers.clear();
         recentPoolsByConv.clear();
         historyByConv.clear();
