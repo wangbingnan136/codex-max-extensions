@@ -70,6 +70,7 @@
     lastFingerprint: "",
     cache: new Map(),
     turnUsage: new Map(),
+    turnLabels: new WeakMap(),
     turnUsageInFlight: new Map(),
     turnUsageLiveInFlight: new Map(),
     observer: null,
@@ -1600,6 +1601,8 @@
   /** 把 token 角标放到本轮最后一个已完成 assistant 动作栏，和原生时间提示同一行。 */
   function codexPlusUsageRenderTurnUsage(threadId) {
     if (!threadId) return;
+    const labels = codexPlusUsageState.turnLabels;
+    const lang = document.documentElement?.lang || navigator.language;
     const bundle = codexPlusUsageState.turnUsage.get(threadId);
     const byTurn = bundle?.byTurn instanceof Map ? bundle.byTurn : new Map();
     const rows = [...document.querySelectorAll(".turn-action-controls")]
@@ -1631,17 +1634,28 @@
       if (!badge) {
         badge = document.createElement("span");
         badge.dataset.codexPlusExt = codexPlusUsageOwner;
-        badge.dataset.codexPlusTurnUsage = turnId;
         badge.setAttribute("role", "note");
       }
+      if (badge.dataset.codexPlusTurnUsage !== turnId) badge.dataset.codexPlusTurnUsage = turnId;
       const time = row.querySelector("[data-assistant-message-sent-time]");
       if (badge.parentElement !== row || badge.nextElementSibling !== time) {
         row.insertBefore(badge, time || null);
       }
-      const total = text.turnUsage(codexPlusUsageFormatNumber(usage.total));
-      codexPlusUsageSetText(badge, total);
-      badge.setAttribute("aria-label", total);
-      badge.setAttribute("title", text.turnUsageTitle(usage));
+      let previous = labels.get(badge);
+      if (!previous || previous.lang !== lang || previous.total !== usage.total ||
+          previous.input !== usage.input || previous.cached !== usage.cached ||
+          previous.output !== usage.output || previous.reasoning !== usage.reasoning ||
+          previous.contextLimit !== usage.contextLimit) {
+        previous = {
+          ...usage, lang,
+          label: text.turnUsage(codexPlusUsageFormatNumber(usage.total)),
+          tooltip: text.turnUsageTitle(usage),
+        };
+        labels.set(badge, previous);
+      }
+      codexPlusUsageSetText(badge, previous.label);
+      if (badge.getAttribute("aria-label") !== previous.label) badge.setAttribute("aria-label", previous.label);
+      if (badge.getAttribute("title") !== previous.tooltip) badge.setAttribute("title", previous.tooltip);
     }
   }
 
@@ -1821,7 +1835,7 @@
     const placement = codexPlusUsageSyncPlacement();
     const threadId = placement?.threadId || codexPlusUsageState.threadId;
     if (!threadId) return placement;
-    codexPlusUsageRenderTurnUsage(threadId);
+    if (!placement) codexPlusUsageRenderTurnUsage(threadId);
     if (!codexPlusUsageTurnUsageCurrent(threadId)) {
       void codexPlusUsageRefreshTurnUsage(threadId);
     }

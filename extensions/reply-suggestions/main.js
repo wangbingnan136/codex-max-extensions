@@ -274,9 +274,11 @@ function codexPlusReplySuggestionsQueryAll(root, selector) {
 }
 
 function codexPlusReplySuggestionsCleanPlainTextBubble(bubble, hide) {
-  // Rich-text paragraphs are handled separately. Only edit a plain text node at the end of a bubble.
-  if (bubble.querySelector?.("p, pre, code")) return;
-  const nodes = bubble.childNodes;
+  // 侧聊和新版主对话把正文包在 PlainMessage 里，展开按钮和行内代码都可能与正文并存。
+  const plain = bubble.querySelector?.('[class*="PlainMessage-"]');
+  if (plain?.closest?.("p, pre, code, blockquote, [contenteditable]")) return;
+  if (!plain && bubble.querySelector?.("p, pre, code")) return;
+  const nodes = (plain || bubble).childNodes;
   const tail = nodes?.[nodes.length - 1];
   if (tail?.nodeType !== 3) return;
   const previous = codexPlusReplySuggestionsEditedText.get(tail);
@@ -705,6 +707,8 @@ codexPlus.extension((ctx) => {
         for (const mutation of mutations) {
           if (isOwnNode(mutation.target)) continue;
           if (mutation.type === "attributes") {
+            // 虚拟列表可能在正文挂载后才补上消息标识。
+            dirty.add(messageScope(mutation.target) || mutation.target);
             relevant = true;
             continue;
           }
@@ -741,7 +745,7 @@ codexPlus.extension((ctx) => {
           subtree: true,
           characterData: true,
           attributes: true,
-          attributeFilter: ["data-final-response"],
+          attributeFilter: ["data-final-response", "data-response-annotation-target", "data-markdown-text-style", "data-user-message-bubble"],
         });
       }
       return true;
@@ -751,14 +755,11 @@ codexPlus.extension((ctx) => {
     syncObserver();
     codexPlusReplySuggestionsHideMarkers();
     // 刷新要量气泡可见性（读布局）：扫描与兜底定时器都排到下一帧绘制前，避免流式输出时反复强制重排。
-    let lastSweep = Date.now();
     const resync = () => {
       if (document.hidden) return;
-      // 已观察的对话区会立即处理局部变更。只在换容器、无观察器或低频兜底时遍历全文。
+      // 已观察的对话区会立即处理局部变更。只在换容器、无观察器或没有可观察对话区时遍历全文。
       const changed = syncObserver();
-      const now = Date.now();
-      if (changed || !observer || !observedRoots.length || now - lastSweep >= 5000 || now < lastSweep) {
-        lastSweep = now;
+      if (changed || !observer || !observedRoots.length) {
         codexPlusReplySuggestionsHideMarkers();
       }
       scheduleRefresh();
