@@ -428,6 +428,7 @@ test("composer 标识缺失时用当前可见 assistant 的会话，而不是 co
 });
 
 class FakeTurnBadge {
+  writes = 0;
   parentElement: any = null;
   nextElementSibling: any = null;
   dataset: Record<string, string> = {};
@@ -435,7 +436,9 @@ class FakeTurnBadge {
   textContent = "";
   removed = false;
 
+  getAttribute(name: string) { return this.attributes[name] ?? null; }
   setAttribute(name: string, value: string) {
+    this.writes++;
     this.attributes[name] = value;
   }
 
@@ -560,8 +563,43 @@ test("消息 token 角标只挂在真实 turn 的最后一个 assistant 动作�
   assert.equal(latestRow.children.indexOf(badges[0]), 0, "角标应在原生时间前");
 
   // 重新渲染不能叠出第二个角标。
+  const badge = badges[0] as FakeTurnBadge;
+  const writes = badge.writes;
   runtime.render("thread-1");
   assert.equal(latestRow.querySelectorAll("[data-codex-plus-turn-usage]").length, 1);
+  assert.equal(badge.writes, writes, "数据未变时不重复写入属性");
+  const usage = { total: 1150, input: 100, cached: 900, output: 150, reasoning: 0, contextLimit: 257000 };
+  latestRow.turnId = "turn-3";
+  runtime.state.turnUsage.set("thread-1", { byTurn: new Map([["turn-3", { usage }]]) });
+  runtime.render("thread-1");
+  assert.equal(badge.dataset.codexPlusTurnUsage, "turn-3");
+  assert.match(badge.attributes.title, /input 100\b/);
+  usage.reasoning = 42;
+  runtime.render("thread-1");
+  assert.match(badge.attributes.title, /reasoning 42/);
+  documentStub.documentElement.lang = "zh-CN";
+  runtime.render("thread-1");
+  assert.match(badge.attributes.title, /推理 42/);
+});
+
+test("一次扫描只画一次角标，状态栏挂载失败时仍更新", () => {
+  const renders: string[] = [];
+  let mounted = true;
+  const render = (id: string) => renders.push(id);
+  const sync = new Function("codexPlusUsageState", "codexPlusUsageSyncPlacement",
+    "codexPlusUsageRenderTurnUsage", "codexPlusUsageTurnUsageCurrent",
+    declaration("codexPlusUsageSyncDom") + "\nreturn codexPlusUsageSyncDom;")(
+    { running: true, threadId: "thread-1" },
+    () => {
+      if (!mounted) return null;
+      render("thread-1");
+      return { threadId: "thread-1" };
+    }, render, () => true);
+  sync();
+  assert.deepEqual(renders, ["thread-1"]);
+  mounted = false;
+  sync();
+  assert.deepEqual(renders, ["thread-1", "thread-1"]);
 });
 
 test("新版 Codex 回复没有时间戳节点时，最终回复操作栏按 data-response-update-turn 关联回合显示角标（#3391）", () => {
