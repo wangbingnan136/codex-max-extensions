@@ -17,7 +17,7 @@ const task = (id: number, patch: Partial<Task> = {}): Task => ({ id, title: `任
 
 test("清单声明独立包、后台与全部渲染分片", () => {
   assert.equal(manifest.id, "task-board");
-  assert.equal(manifest.version, "1.1.2");
+  assert.equal(manifest.version, "1.2.1");
   assert.deepEqual(manifest.renderer, ["styles.js", "page.js", "main.js"]);
   assert.deepEqual(manifest.backend, { script: "backend/main.mjs" });
   assert.equal(manifest.permissions, undefined, "业务逻辑在拓展自己的后台里，不再注册宿主路由");
@@ -106,6 +106,17 @@ test("关页与卸载清掉页面、全局监听、轮询和延迟焦点，重�
   assert.equal(listeners.get("keydown")?.size, 1);
   const key = [...listeners.get("keydown")!][0];
   assert.doesNotThrow(() => key({ target: {}, key: "x" }));
+  let closed = 0, prevented = 0;
+  const picker = { close: () => { closed++; } };
+  const search = Object.assign(new context.Element(), {
+    matches: () => true, closest: (selector: string) => selector === ".codex-plus-task-picker" ? picker : null,
+  });
+  root.contains = (node: any) => node === search;
+  const escape = { target: search, key: "Escape", preventDefault() { prevented++; }, stopPropagation() {} };
+  key({ ...escape, isComposing: true });
+  assert.equal(closed, 0, "中文输入法选词时不关闭弹窗");
+  key(escape);
+  assert.deepEqual([closed, prevented], [1, 1], "按一次 Esc 就关闭选择器，不让搜索框先吞掉按键");
   const routes: string[] = [];
   Object.assign(ctx, {navigate(path: string) { routes.push(path); }});
   context.page.render({ container: { appendChild() {} }, close: () => context.page.onCleanup() });
@@ -354,4 +365,30 @@ test("任务页串行保存并在旧响应晚到时保留更新的草稿", async
   assert.equal(opened.length, 1);
   assert.ok(decodeURIComponent(opened[0]).includes("第二版"));
   assert.equal(harness.wasClosed(), true);
+});
+
+test("任务详情可解除手动关联，轮询旧响应不会把会话加回来", async () => {
+  const data = { status: "ok", tasks: [task(1)], runs: [
+    { taskId: 1, threadId: "linked", linkedAt: 15, title: "<已关联>", state: "running" },
+    { taskId: 1, threadId: "auto", title: "自动会话", state: "finished" },
+  ] };
+  const harness = makeTaskPageHarness();
+  let release!: (value: typeof data) => void;
+  const old = new Promise<typeof data>(resolve => { release = resolve; });
+  const calls: any[] = [];
+  harness.reset({ backend: { async call(action: string, args: unknown) {
+    calls.push([action, args]);
+    if (action === "list") return old;
+    return { ...data, runs: data.runs.slice(1) };
+  } } }, data);
+  harness.poll();
+  const unlink = { getAttribute: () => "linked", closest: (selector: string) => selector === "[data-codex-task-unlink]" ? unlink : null };
+  await harness.click({ target: { parentElement: unlink } });
+  release(data);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [["list", {}], ["unlinkThread", { id: 1, threadId: "linked" }]]);
+  assert.equal(harness.state.data.runs.length, 1);
+  assert.match(harness.nodes.aside.innerHTML, /关联已有会话/);
+  assert.match(harness.nodes.aside.innerHTML, /自动会话/);
+  assert.doesNotMatch(harness.nodes.aside.innerHTML, /data-codex-task-unlink/);
 });
