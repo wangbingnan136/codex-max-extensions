@@ -106,6 +106,17 @@ test("关页与卸载清掉页面、全局监听、轮询和延迟焦点，重�
   assert.equal(listeners.get("keydown")?.size, 1);
   const key = [...listeners.get("keydown")!][0];
   assert.doesNotThrow(() => key({ target: {}, key: "x" }));
+  let closed = 0, prevented = 0;
+  const picker = { close: () => { closed++; } };
+  const search = Object.assign(new context.Element(), {
+    matches: () => true, closest: (selector: string) => selector === ".codex-plus-task-picker" ? picker : null,
+  });
+  root.contains = (node: any) => node === search;
+  const escape = { target: search, key: "Escape", preventDefault() { prevented++; }, stopPropagation() {} };
+  key({ ...escape, isComposing: true });
+  assert.equal(closed, 0, "中文输入法选词时不关闭弹窗");
+  key(escape);
+  assert.deepEqual([closed, prevented], [1, 1], "按一次 Esc 就关闭选择器，不让搜索框先吞掉按键");
   const routes: string[] = [];
   Object.assign(ctx, {navigate(path: string) { routes.push(path); }});
   context.page.render({ container: { appendChild() {} }, close: () => context.page.onCleanup() });

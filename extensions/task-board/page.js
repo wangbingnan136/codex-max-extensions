@@ -877,7 +877,15 @@
 
   function codexPlusTaskHandleKeydown(event) {
     const target = event.target instanceof Element ? event.target : null;
-    if (event.isComposing || target?.closest(".codex-plus-task-picker")) return;
+    if (event.isComposing) return;
+    const picker = target?.closest(".codex-plus-task-picker");
+    if (picker) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        picker.close();
+      }
+      return;
+    }
     const quickAdd = target?.closest("[data-codex-task-quick-add]");
     if (quickAdd) {
       if (event.key === "Enter") {
